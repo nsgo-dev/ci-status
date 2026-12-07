@@ -50,8 +50,15 @@ page auth, public deployment, alerts, retention jobs, multi-node scheduling.
 
 ### Environment
 
-- Eva status: Unchecked
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4, Node 26.14.0,
+  npm 11.21.3.
+  - `go build ./...` exit 0
+  - `go test ./...` exit 0 (config package has 3 tests)
+  - `npm ci` exit 0
+  - `npm run build` exit 0
+  - `npm test` exit 0 (1 test file, 1 test passed)
+  - Tests use no database, network, token, or special environment.
 
 ### Rounds
 
