@@ -45,6 +45,7 @@ func main() {
 func Root(cx *core.Scope, source Source) core.Node {
 	state := core.NewSignal(cx, viewState{loading: true})
 	window := core.NewSignal(cx, 1)
+	selected := core.NewSignal(cx, int64(0))
 	clock := core.NewSignal(cx, time.Now())
 	var tickClock func()
 	tickClock = func() {
@@ -76,30 +77,364 @@ func Root(cx *core.Scope, source Source) core.Node {
 	}
 	cx.AfterFunc(time.Millisecond, load)
 
+	page := core.Dynamic(func(cx *core.Scope) core.Node {
+		if cx.Env().Window().Width >= 1000 {
+			return compactPage(cx, state, load, clock, window, selected)
+		}
+		return scrollPage(cx, state, load, clock, window)
+	})
 	return core.View{
-		Style: core.Style{Width: core.Pct(100), Height: core.Pct(100),
+		Style: core.Style{Width: core.Pct(100), Height: core.Pct(100), Position: core.Relative,
 			Background: pageBG, Color: ink},
+		Children: []core.Node{page, projectDrawer(cx, state, selected)},
+	}
+}
+
+func scrollPage(cx *core.Scope, state *core.Signal[viewState], load func(), clock *core.Signal[time.Time], window *core.Signal[int]) core.Node {
+	return ui.ScrollView{
+		Style:        core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
+		ContentStyle: core.Style{Width: core.Pct(100)},
 		Children: []core.Node{
-			ui.ScrollView{
-				Style:        core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
-				ContentStyle: core.Style{Width: core.Pct(100)},
+			core.View{
+				Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(1320), AlignSelf: core.AlignCenter,
+					Padding: core.Symmetric(26, 22), Gap: 18},
 				Children: []core.Node{
-					core.View{
-						Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(1320), AlignSelf: core.AlignCenter,
-							Padding: core.Symmetric(26, 22), Gap: 18},
-						Children: []core.Node{
-							header(state, window, load, clock),
-							core.Show{
-								When: func() bool { return state.Get().snapshot != nil },
-								Then: func(cx *core.Scope) core.Node { return dashboard(cx, state, load) },
-								Else: func(cx *core.Scope) core.Node { return waiting(cx, state, load) },
-							},
-						},
+					header(state, window, load, clock),
+					core.Show{
+						When: func() bool { return state.Get().snapshot != nil },
+						Then: func(cx *core.Scope) core.Node { return dashboard(cx, state, load) },
+						Else: func(cx *core.Scope) core.Node { return waiting(cx, state, load) },
 					},
 				},
 			},
 		},
 	}
+}
+
+func compactPage(cx *core.Scope, state *core.Signal[viewState], load func(), clock *core.Signal[time.Time],
+	window *core.Signal[int], selected *core.Signal[int64]) core.Node {
+	return core.View{Style: core.Style{Width: core.Pct(100), Height: core.Pct(100), Padding: core.Symmetric(14, 18), Gap: 10},
+		Children: []core.Node{
+			header(state, window, load, clock),
+			core.Show{
+				When: func() bool { return state.Get().snapshot != nil },
+				Then: func(cx *core.Scope) core.Node { return compactBody(cx, state, selected) },
+				Else: func(cx *core.Scope) core.Node { return waiting(cx, state, load) },
+			},
+		}}
+}
+
+func compactBody(cx *core.Scope, state *core.Signal[viewState], selected *core.Signal[int64]) core.Node {
+	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Gap: 10},
+		Children: []core.Node{
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				current := state.Get()
+				if current.snapshot == nil {
+					return core.View{}
+				}
+				return compactStats(current.snapshot.Status)
+			}),
+			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 10, Height: core.Pt(334), AlignItems: core.AlignStretch},
+				Children: []core.Node{
+					core.View{Style: core.Style{FlexGrow: 2, FlexBasis: core.Pt(620), MinWidth: core.Pt(320), MinHeight: core.Pt(0)},
+						Children: []core.Node{compactExecutions(cx, state)}},
+					core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(300), MinWidth: core.Pt(250), MinHeight: core.Pt(0)},
+						Children: []core.Node{compactRail(state)}},
+				}},
+			projectsGrid(cx, state, selected),
+		}}
+}
+
+func compactStats(status StatusResponse) core.Node {
+	card := func(color core.Color, title, value, subtitle, testID string) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(220), MinWidth: core.Pt(180),
+			Padding: core.All(12), Background: color, CornerRadius: 14, Gap: 2}, Children: []core.Node{
+			core.Text{Content: title, Style: core.Style{Color: darkInk, FontSize: 11}},
+			core.Text{Content: value, TestID: testID, Style: core.Style{Color: darkInk, FontSize: 28, FontWeight: core.FontWeightSemibold}},
+			core.Text{Content: subtitle, MaxLines: 1, Style: core.Style{Color: darkInk, FontSize: 9}},
+		}}
+	}
+	successColor := orange
+	if rate := status.Totals.SuccessRate; rate != nil {
+		switch {
+		case *rate >= 0.99:
+			successColor = green
+		case *rate >= 0.95:
+			successColor = yellow
+		}
+	}
+	window := windowLabel(status.WindowDays)
+	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 10}, Children: []core.Node{
+		card(successColor, "Success Rate", formatRate(status.Totals.SuccessRate),
+			fmt.Sprintf("%s passed · %s failed · %s", formatCount(status.Totals.Success), formatCount(status.Totals.Failure), window), "success-rate"),
+		card(orange, "Failed Builds", formatCount(status.Totals.Failure),
+			fmt.Sprintf("across %s completed runs", formatCount(status.Totals.Total)), "failed-builds"),
+		card(yellow, "Avg. Duration", formatDuration(status.Totals.AverageSeconds),
+			fmt.Sprintf("Max %s · %s", formatDuration(status.Totals.MaxSeconds), status.Totals.MaxWorkflow), "avg-duration"),
+	}}
+}
+
+func compactExecutions(cx *core.Scope, state *core.Signal[viewState]) core.Node {
+	allRuns := func() []RunInfo {
+		current := state.Get()
+		if current.snapshot == nil {
+			return nil
+		}
+		return current.snapshot.Runs
+	}
+	listRuns := func() []RunInfo {
+		runs := allRuns()
+		if len(runs) > 5 {
+			return runs[:5]
+		}
+		return runs
+	}
+	reveal := core.NewSignal(cx, -1)
+	startReveal(cx, reveal)
+	rows := core.Each(listRuns, func(run RunInfo) string {
+		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
+	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
+		return compactExecutionRow(cx, item, allRuns)
+	})
+	return core.View{Style: core.Style{Background: cardBG, BorderWidth: 1, BorderColor: cardLine, Padding: core.All(12),
+		CornerRadius: 14, Gap: 4, Height: core.Pct(100)}, Children: []core.Node{
+		core.Text{Content: "Recent CI Executions", Style: core.Style{Color: ink, FontSize: 15, FontWeight: core.FontWeightSemibold}},
+		core.Text{Content: "Latest 30 completed runs · duration", Style: mutedText()},
+		durationStrip(allRuns, reveal),
+		rows,
+	}}
+}
+
+func compactExecutionRow(cx *core.Scope, item func() RunInfo, allRuns func() []RunInfo) core.Node {
+	return core.View{TestID: "execution-" + strconv.FormatInt(item().RunID, 10),
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Symmetric(5, 0),
+			Borders: core.Edges{Bottom: 1}, BorderColor: cardLine}, Children: []core.Node{
+			core.View{StyleFunc: func() core.Style {
+				return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4,
+					Background: toneColor(conclusionTone(item().Conclusion))}
+			}},
+			core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Gap: 1}, Children: []core.Node{
+				core.Text{ContentFunc: func() string {
+					if title := item().Title; title != "" {
+						return title
+					}
+					return item().Workflow
+				}, MaxLines: 1, Style: core.Style{Color: ink, FontSize: 12, FontWeight: core.FontWeightSemibold}},
+				core.Text{ContentFunc: func() string {
+					run := item()
+					meta := run.Project + " · " + branchLabel(run)
+					if run.PRNumber != nil {
+						meta += fmt.Sprintf(" · #%d", *run.PRNumber)
+					}
+					return meta
+				}, MaxLines: 1, Style: core.Style{Color: mutedInk, FontSize: 8, FontFamily: ui.Mono}},
+			}},
+			core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 1}, Children: []core.Node{
+				core.Text{ContentFunc: func() string { return formatDuration(runDuration(item())) },
+					Style: core.Style{Color: ink, FontSize: 10}},
+				core.Text{TestID: "delta-" + strconv.FormatInt(item().RunID, 10),
+					ContentFunc: func() string { text, _ := durationDelta(item(), allRuns()); return text },
+					StyleFunc: func() core.Style {
+						_, color := durationDelta(item(), allRuns())
+						return core.Style{Color: color, FontSize: 8}
+					}},
+			}},
+			core.Text{ContentFunc: func() string { return relativeTime(item().CreatedAt, time.Now()) },
+				Style: core.Style{Color: mutedInk, FontSize: 9}},
+		}}
+}
+
+func compactRail(state *core.Signal[viewState]) core.Node {
+	card := func(background core.Color, children ...core.Node) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(11), Background: background,
+			CornerRadius: 12, Gap: 3}, Children: children}
+	}
+	return core.View{Style: core.Style{Gap: 8, Height: core.Pct(100)}, Children: []core.Node{
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			current := state.Get()
+			if current.snapshot == nil {
+				return core.View{}
+			}
+			snapshot := current.snapshot
+			total := len(snapshot.Projects)
+			synced := 0
+			now := time.Now()
+			for _, project := range snapshot.Projects {
+				if project.LastSync != nil && now.Sub(project.LastSync.At) <= 30*time.Minute {
+					synced++
+				}
+			}
+			percent := 0
+			if total > 0 {
+				percent = synced * 100 / total
+			}
+			return card(purple,
+				core.Text{Content: "Ingestion Progress", Style: core.Style{Color: ink, FontSize: 10}},
+				core.Text{Content: fmt.Sprintf("%d%%", percent), TestID: "ingestion-percent",
+					Style: core.Style{Color: ink, FontSize: 24, FontWeight: core.FontWeightSemibold}},
+				core.View{Style: core.Style{Height: core.Pt(5), Background: core.RGBA(0x0b0b0b, 0.55), CornerRadius: 3},
+					Children: []core.Node{core.View{Style: core.Style{Height: core.Pt(5), CornerRadius: 3,
+						Width: core.Pct(float32(percent)), Background: ink}}}},
+				core.Text{Content: fmt.Sprintf("%d of %d projects · 30m", synced, total), Style: core.Style{Color: core.RGBA(0xffffff, 0.78), FontSize: 8}},
+			)
+		}),
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			current := state.Get()
+			if current.snapshot == nil {
+				return core.View{}
+			}
+			status := current.snapshot.Status
+			return card(grayCard,
+				core.Text{Content: "Records Fetched", Style: core.Style{Color: darkInk, FontSize: 10}},
+				core.Text{Content: formatCount(status.StoredRuns), TestID: "stored-runs",
+					Style: core.Style{Color: darkInk, FontSize: 22, FontWeight: core.FontWeightSemibold}},
+				core.Text{Content: "runs stored in PostgreSQL", Style: core.Style{Color: darkInk, FontSize: 8}},
+			)
+		}),
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			current := state.Get()
+			if current.snapshot == nil {
+				return core.View{}
+			}
+			status := current.snapshot.Status
+			last := "No sync yet"
+			if status.LastSync != nil {
+				last = "Last: " + relativeTime(status.LastSync.At, time.Now())
+			}
+			return card(cardBG,
+				core.Text{Content: "Sync Frequency", Style: core.Style{Color: ink, FontSize: 10}},
+				core.View{Style: core.Style{Direction: core.Row, Gap: 6}, Children: []core.Node{
+					syncChip("Auto", true), syncChip("5m", false), syncChip("30s", false),
+				}},
+				core.Text{Content: last, Style: core.Style{Color: mutedInk, FontSize: 8}},
+			)
+		}),
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			current := state.Get()
+			if current.snapshot == nil {
+				return core.View{}
+			}
+			status := current.snapshot.Status
+			return card(cardBG,
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+					core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(9), CornerRadius: 5, Background: toneColor(overallTone(status.Overall))}},
+					core.Text{Content: overallTitle(status.Overall), TestID: "overall",
+						Style: core.Style{Color: ink, FontSize: 13, FontWeight: core.FontWeightSemibold}},
+				}},
+				core.Text{Content: fmt.Sprintf("%d projects · %d CI workflows", status.Projects, status.Workflows),
+					Style: core.Style{Color: mutedInk, FontSize: 8}},
+			)
+		}),
+	}}
+}
+
+func projectsGrid(cx *core.Scope, state *core.Signal[viewState], selected *core.Signal[int64]) core.Node {
+	items := func() []ProjectInfo {
+		current := state.Get()
+		if current.snapshot == nil {
+			return nil
+		}
+		return current.snapshot.Projects
+	}
+	tiles := core.Each(items, func(project ProjectInfo) int64 { return project.ID },
+		func(cx *core.Scope, item func() ProjectInfo, _ func() int) core.Node {
+			return projectTile(cx, item, selected)
+		})
+	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Gap: 6}, Children: []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
+			AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+			core.Text{Content: "Projects · CI workflows only", Style: core.Style{Color: ink, FontSize: 14, FontWeight: core.FontWeightSemibold}},
+			legend(),
+		}},
+		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8, AlignItems: core.AlignStart}, Children: []core.Node{tiles}},
+	}}
+}
+
+func projectTile(cx *core.Scope, item func() ProjectInfo, selected *core.Signal[int64]) core.Node {
+	id := item().ID
+	return core.View{TestID: fmt.Sprintf("project-tile-%d", id), Role: core.RoleButton, Label: item().FullName,
+		OnPress: func(core.PressEvent) { selected.Set(id) },
+		Style: core.Style{FlexBasis: core.Pt(170), FlexGrow: 1, Height: core.Pt(78), Padding: core.All(9),
+			Background: cardBG, BorderWidth: 1, BorderColor: cardLine, CornerRadius: 10, Gap: 2},
+		Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
+				core.Text{Content: item().FullName, MaxLines: 1,
+					Style: core.Style{Color: ink, FontSize: 10, FontWeight: core.FontWeightSemibold, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
+				core.View{StyleFunc: func() core.Style {
+					return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4,
+						Background: toneColor(projectTone(item().Stats))}
+				}},
+			}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignEnd, Gap: 6}, Children: []core.Node{
+				core.Text{ContentFunc: func() string { return formatRate(item().Stats.SuccessRate) },
+					Style: core.Style{Color: ink, FontSize: 17, FontWeight: core.FontWeightSemibold}},
+				core.Text{ContentFunc: func() string { return formatCount(item().Stats.Total) + " runs" },
+					Style: core.Style{Color: mutedInk, FontSize: 8}},
+			}},
+			compactBars(item),
+			core.Text{ContentFunc: func() string {
+				project := item()
+				last := "no runs"
+				if project.LastRun != nil {
+					last = relativeTime(project.LastRun.CreatedAt, time.Now())
+				}
+				return fmt.Sprintf("%d CI workflows · %s", len(project.Workflows), last)
+			}, Style: core.Style{Color: mutedInk, FontSize: 8}},
+		}}
+}
+
+func compactBars(item func() ProjectInfo) core.Node {
+	bars := core.Each(func() []DayBucket { return item().Daily },
+		func(day DayBucket) string { return day.Date },
+		func(cx *core.Scope, day func() DayBucket, _ func() int) core.Node {
+			return core.View{StyleFunc: func() core.Style {
+				d := day()
+				return core.Style{FlexGrow: 1, MinWidth: core.Pt(1), Height: core.Pt(6), CornerRadius: 1,
+					Background: barColor(dailyTone(d.SuccessRate, d.Total))}
+			}}
+		})
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 1, Height: core.Pt(6)}, Children: []core.Node{bars}}
+}
+
+func projectDrawer(cx *core.Scope, state *core.Signal[viewState], selected *core.Signal[int64]) core.Node {
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		id := selected.Get()
+		if id == 0 {
+			return core.View{}
+		}
+		current := state.Get()
+		if current.snapshot == nil {
+			return core.View{}
+		}
+		var chosen *ProjectInfo
+		for i := range current.snapshot.Projects {
+			if current.snapshot.Projects[i].ID == id {
+				project := current.snapshot.Projects[i]
+				chosen = &project
+				break
+			}
+		}
+		if chosen == nil {
+			return core.View{}
+		}
+		item := func() ProjectInfo { return *chosen }
+		return core.View{TestID: "project-drawer", Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
+			Direction: core.Row, ZIndex: 20}, Children: []core.Node{
+			core.View{OnPress: func(core.PressEvent) { selected.Set(0) },
+				Style: core.Style{FlexGrow: 1, Background: core.RGBA(0x0b0b0b, 0.55)}},
+			core.View{Style: core.Style{Width: core.Pt(560), MaxWidth: core.Pct(100), Height: core.Pct(100),
+				Background: cardBG, Borders: core.Edges{Left: 1}, BorderColor: cardLine, Padding: core.All(14), Gap: 10},
+				Children: []core.Node{
+					core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter}, Children: []core.Node{
+						core.Text{Content: item().FullName, Style: core.Style{Color: ink, FontSize: 15, FontWeight: core.FontWeightSemibold}},
+						ui.Button{Text: "Close", OnPress: func() { selected.Set(0) }, Variant: ui.ButtonSecondary},
+					}},
+					ui.ScrollView{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
+						ContentStyle: core.Style{Width: core.Pct(100), Padding: core.Edges{Right: 6}},
+						Children:     []core.Node{projectCard(cx, item)}},
+				}},
+		}}
+	})
 }
 
 func header(state *core.Signal[viewState], window *core.Signal[int], load func(), clock *core.Signal[time.Time]) core.Node {

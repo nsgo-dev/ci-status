@@ -94,19 +94,14 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 		t.Errorf("updated = %q", got)
 	}
 	for _, selector := range []string{
-		"id:project-1",
-		"id:project-name-1",
-		"id:project-state-1",
-		"id:workflow-1-42",
+		"id:project-tile-1",
 		"id:execution-9",
 		"id:stored-runs",
 		"id:ingestion-percent",
-		"text:Fix: memory leak",
-		"text:Daily data",
-		"text:Duration & trend",
 		"id:recent-trend",
 		"id:delta-9",
 		"id:clock",
+		"text:Fix: memory leak",
 	} {
 		if !app.Exists(selector) {
 			t.Errorf("missing %s", selector)
@@ -114,6 +109,20 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 	}
 	if got := app.Find("id:delta-9").Text; !strings.Contains(got, "35s slower") {
 		t.Errorf("delta = %q", got)
+	}
+
+	app.Press("id:project-tile-1")
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:project-drawer") })
+	for _, selector := range []string{
+		"id:project-name-1",
+		"id:project-state-1",
+		"id:workflow-1-42",
+		"text:Daily data",
+		"text:Duration & trend",
+	} {
+		if !app.Exists(selector) {
+			t.Errorf("missing in drawer: %s", selector)
+		}
 	}
 	app.Press(`label:Duration & trend`)
 	for _, selector := range []string{

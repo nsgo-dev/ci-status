@@ -412,7 +412,7 @@ Out: data, API, layout, or other cards.
 
 ## CI-008 — Fit the dashboard into one viewport
 
-- Status: In Progress
+- Status: Done (PR #8)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -450,9 +450,16 @@ Out: data and API changes; removing any feature, which stays in the drawer.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Verified zero page scroll at
+  1440x900, the project drawer and duration panel, the under-1000 px
+  fallback, tests, and security. Commands and results are recorded in
+  PR #8. No follow-up rounds.
