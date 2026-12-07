@@ -409,3 +409,50 @@ Out: data, API, layout, or other cards.
   absence of looping motion (identical frames 1.5 s apart), reduced-motion
   path, and 1440/375/dark rendering. Commands and results are recorded in
   PR #7. No follow-up rounds.
+
+## CI-008 — Fit the dashboard into one viewport
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+The dashboard needs scrolling to reach projects and ingestion. Condense it
+into a single desktop viewport: compact header, stat cards, executions and
+right rail, then a project grid. Move project details into a right drawer.
+
+### Scope
+
+In: fixed-height desktop layout without page scrolling; compact execution
+rows; compact rail cards; project tiles with status, rate, runs, and a
+30-day strip; a click-to-open project drawer with workflows and duration
+panels; a scrollable fallback for narrow windows; tests.
+
+Out: data and API changes; removing any feature, which stays in the drawer.
+
+### Acceptance criteria
+
+1. At 1440x900 the page has no vertical scrolling; header, stats,
+   executions, rail cards, and all projects are visible.
+2. Project tiles show name, status, success rate, runs, workflow count,
+   and a 30-day strip.
+3. Clicking a tile opens a right drawer with the project's full card,
+   including workflow duration panels; clicking the scrim or Close closes
+   it.
+4. Narrow windows (under 1000 px) fall back to the previous scrollable
+   page.
+5. Existing data, deltas, dot matrix, clock, and duration panels are
+   unchanged.
+6. Root and web tests pass; NSGo build passes; 1440, 375, dark render.
+7. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
