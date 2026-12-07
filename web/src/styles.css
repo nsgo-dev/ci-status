@@ -1,0 +1,23 @@
+:root {
+  color-scheme: light dark;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: #f7f8f8;
+  color: #1c1d1f;
+}
+
+.page {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 48px 24px;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    background: #111315;
+    color: #eceef0;
+  }
+}

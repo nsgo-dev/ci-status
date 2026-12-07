@@ -1,0 +1,58 @@
+# Tasks
+
+## CI-001 — CI status visualization MVP
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+Pull GitHub Actions runs for the public `nsgo-dev` org into PostgreSQL on a
+schedule, and show a status page with 30-day success rates, run volume,
+durations, recent runs, and ingestion health.
+
+### Scope
+
+In: org/project discovery, paginated run ingestion with watermark and budgets,
+raw payload storage, per-run metrics, sync telemetry, JSON API, independent
+web status page, local Docker PostgreSQL, live demo.
+
+Out: non-Actions providers, private repos, webhooks, raw log text download,
+page auth, public deployment, alerts, retention jobs, multi-node scheduling.
+
+### Acceptance criteria
+
+1. `docker compose up -d` leaves PostgreSQL healthy; migrations create
+   `orgs`, `projects`, `ci_logs`, `ci_metrics`, `sync_runs`; `\dt` lists them.
+2. `go build ./... && go test ./...` exit 0; also green under
+   `env -u GITHUB_TOKEN` with no database, network, or token.
+3. `cd web && npm ci && npm run build && npm test` exit 0; no network needed.
+4. Pagination/watermark test: fake GitHub returns 3 pages (100/100/23);
+   assert requested pages and stop condition; second sync is idempotent and
+   does not duplicate `ci_metrics` or `ci_logs`.
+5. Metrics test: fixed fixture asserts exact success rate, durations, p50/p95.
+6. Live pull: `GITHUB_TOKEN=$(gh auth token) make sync-demo` syncs the demo
+   project set under `nsgo-dev`; covers high volume (`nsgo`, `nsgo-game`),
+   low volume (`kiln-app`, `homebrew-tap`), and zero runs (`nsgo-website`
+   shows "no data"); `psql` counts match `sync_runs`.
+7. Page evidence: screenshot of http://localhost:8099 shows overall status,
+   30-day bars per project, run counts, success rate, durations, recent runs,
+   and ingestion health; numbers match step 6 database queries.
+8. Sync does not block reads: with a fake GitHub that sleeps 5s,
+   `/api/status` still answers in under 1s; page/time budgets are recorded
+   and end the sync cleanly.
+9. Security: `git grep -nE 'ghp_|gho_|github_pat_|postgres://[^ ]*:[^ ]*@'`
+   finds nothing; `.env` is ignored; `.env.example` has placeholders only;
+   PostgreSQL binds to `127.0.0.1` only.
+10. README reproduces the page from a fresh shell.
+
+### Environment
+
+- Eva status: Unchecked
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
