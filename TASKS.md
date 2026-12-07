@@ -463,3 +463,45 @@ Out: data and API changes; removing any feature, which stays in the drawer.
   1440x900, the project drawer and duration panel, the under-1000 px
   fallback, tests, and security. Commands and results are recorded in
   PR #8. No follow-up rounds.
+
+## CI-009 — Move secondary data into hover tips
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+The single viewport is dense. Keep only the primary number on project
+tiles and execution rows; move run counts, workflow counts, branch, PR,
+and last-sync details into hover tips. The drawer keeps full details.
+
+### Scope
+
+In: hover tip component; slimmer project tiles; slimmer execution rows;
+wider tile grid; tests; screenshots including a hovered tip.
+
+Out: data, API, drawer content, statistics.
+
+### Acceptance criteria
+
+1. Project tiles show name, status, success rate, and run count; workflow
+   count and last run appear in a hover tip.
+2. Execution rows show title, project, duration, delta, and time; branch,
+   PR, workflow, conclusion, and full time appear in a hover tip.
+3. Hover tips appear on desktop and are not required on touch; the drawer
+   still opens on click.
+4. No page scroll at 1440x900; the grid uses wider tiles and fills more of
+   the viewport.
+5. Root and web tests pass; NSGo build passes; 1440/375/dark render.
+6. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
