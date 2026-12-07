@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,6 +341,72 @@ func TestWebServesAssetsAndFallsBackToIndex(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
+	}
+
+	resp, err := http.Get(server.URL + "/assets/missing.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("missing asset status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestWebServesPrecompressedAssets(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("index.html", "<html>status</html>")
+	write("nsgo.json", "{}")
+	write("app.deadbeef.wasm", "raw-wasm")
+	write("app.deadbeef.wasm.br", "br-wasm")
+	write("app.deadbeef.wasm.gz", "gz-wasm")
+
+	server := newServer(&fakeStore{}, dir)
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/app.deadbeef.wasm", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "br")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "br-wasm" {
+		t.Errorf("body = %q, want br-wasm", body)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "br" {
+		t.Errorf("Content-Encoding = %q, want br", got)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/wasm" {
+		t.Errorf("Content-Type = %q, want application/wasm", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Errorf("Cache-Control = %q, want immutable", got)
+	}
+
+	resp, err = http.Get(server.URL + "/nsgo.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Errorf("nsgo.json Cache-Control = %q, want no-cache", got)
 	}
 }
 

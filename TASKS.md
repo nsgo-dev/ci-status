@@ -69,7 +69,7 @@ page auth, public deployment, alerts, retention jobs, multi-node scheduling.
 
 ## CI-002 — Replace the React frontend with an NSGo web app
 
-- Status: In Progress
+- Status: Done (PR #2)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -117,9 +117,17 @@ TSX or React; pixel-perfect parity.
 
 ### Environment
 
-- Eva status: Pending re-check after the NSGo module exists
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0
+  (pinned by the web module's tool line). No Node, database, network, or
+  token was needed.
+  - root `go build ./...` exit 0; `go test -count=1 ./...` exit 0
+  - `cd web && go build ./...` exit 0; `go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` exit 0 in 3.0 s, 33.6 MB output
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Acceptance items 1-10
+  verified against build and test output, live data, static headers,
+  screenshots at 1440/375/dark, and database counts. Commands and results
+  are recorded in PR #2. No follow-up rounds.

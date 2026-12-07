@@ -47,7 +47,7 @@ func main() {
 
 	webDir := os.Getenv("WEB_DIR")
 	if webDir == "" {
-		webDir = "web/dist"
+		webDir = "web/dist/site"
 	}
 	if _, err := os.Stat(webDir); err != nil {
 		log.Printf("web dir %q not found; build the frontend with make web-build", webDir)

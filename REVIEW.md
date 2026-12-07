@@ -10,4 +10,4 @@ following in addition to the shared checklist.
   never block API reads.
 - GitHub input is untrusted: validate response sizes, handle 403/429, and do
   not build shell commands or filesystem paths from it.
-- Frontend renders API data through React escaping; do not inject raw HTML.
+- Frontend renders API data as text; do not inject HTML.

@@ -1,11 +1,10 @@
 GO ?= go
-NPM ?= npm
 DEMO_ORG ?= nsgo-dev
 
 -include .env
 export
 
-.PHONY: build test web-install web-build web-test check migrate dev sync-demo sync-project
+.PHONY: build test web-build web-test check migrate dev sync-demo sync-project
 
 build:
 	$(GO) build ./...
@@ -13,14 +12,12 @@ build:
 test:
 	$(GO) test ./...
 
-web-install:
-	cd web && $(NPM) ci
-
 web-build:
-	cd web && $(NPM) run build
+	cd web && $(GO) tool nsgo build -target web
+	cd web && site=$$(ls -d dist/ci-status-*-web 2>/dev/null | head -1) && test -n "$$site" && rm -rf dist/site && ln -s "$$(basename $$site)" dist/site
 
 web-test:
-	cd web && $(NPM) test
+	cd web && $(GO) test ./...
 
 check: build test web-build web-test
 

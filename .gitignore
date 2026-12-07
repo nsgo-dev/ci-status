@@ -2,6 +2,6 @@
 .DS_Store
 *.log
 bin/
-web/node_modules/
 web/dist/
-node_modules/
+web/.nsgo/
+web/web

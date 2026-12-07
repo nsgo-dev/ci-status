@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -309,6 +311,8 @@ func (s *Server) handleSyncs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"syncs": rows})
 }
 
+var hashedAsset = regexp.MustCompile(`\.[0-9a-f]{8,}\.`)
+
 func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 	if s.webDir == "" {
 		http.NotFound(w, r)
@@ -325,7 +329,12 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if info, err := os.Stat(target); err == nil && !info.IsDir() {
-		http.ServeFile(w, r, target)
+		serveStatic(w, r, target)
+		return
+	}
+	// A missing path with an extension is an asset, not an app route.
+	if filepath.Ext(clean) != "" {
+		http.NotFound(w, r)
 		return
 	}
 	index := filepath.Join(s.webDir, "index.html")
@@ -333,7 +342,72 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, index)
+	serveStatic(w, r, index)
+}
+
+func serveStatic(w http.ResponseWriter, r *http.Request, target string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	contentType := mime.TypeByExtension(filepath.Ext(target))
+	switch filepath.Ext(target) {
+	case ".wasm":
+		contentType = "application/wasm"
+	case ".webmanifest":
+		contentType = "application/manifest+json"
+	}
+	if hashedAsset.MatchString(filepath.Base(target)) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	if encoding, path := precompressed(r, target); encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+		w.Header().Add("Vary", "Accept-Encoding")
+		serveContent(w, r, path, contentType)
+		return
+	}
+	serveContent(w, r, target, contentType)
+}
+
+func precompressed(r *http.Request, target string) (encoding, path string) {
+	candidates := []struct{ encoding, suffix string }{{"br", ".br"}, {"gzip", ".gz"}}
+	for _, candidate := range candidates {
+		path := target + candidate.suffix
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if acceptsEncoding(r.Header.Get("Accept-Encoding"), candidate.encoding) {
+			return candidate.encoding, path
+		}
+	}
+	return "", ""
+}
+
+func acceptsEncoding(header, encoding string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+		if part == encoding {
+			return true
+		}
+	}
+	return false
+}
+
+func serveContent(w http.ResponseWriter, r *http.Request, path, contentType string) {
+	file, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
 }
 
 func (s *Server) serverError(w http.ResponseWriter, action string, err error) {

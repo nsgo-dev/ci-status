@@ -1,8 +1,8 @@
 # ci-status
 
 A status page for the CI runs of public GitHub projects. A poller pulls
-workflow runs from the GitHub Actions API into PostgreSQL, and a web page
-shows success rates, run volume, durations, recent runs, and ingestion
+workflow runs from the GitHub Actions API into PostgreSQL, and an NSGo web
+app shows success rates, run volume, durations, recent runs, and ingestion
 health.
 
 ## Layout
@@ -13,8 +13,8 @@ health.
 - `internal/ingest` — discovery, paginated run ingestion, budgets, telemetry
 - `internal/store` — PostgreSQL storage and embedded migrations
 - `internal/metrics` — success rate, percentiles, daily buckets
-- `internal/api` — JSON API and static page hosting
-- `web` — independent Vite + React + TypeScript frontend
+- `internal/api` — JSON API and static hosting
+- `web` — independent NSGo app (Go to WebAssembly) for the web target
 - `docker-compose.yml` — local PostgreSQL service
 
 ## Data model
@@ -69,10 +69,27 @@ Banner thresholds use the 24-hour success rate over `success + failure`:
 rate. Ingestion is flagged unhealthy when the latest sync is older than
 15 minutes or failed.
 
+## Frontend
+
+`web` is an NSGo app module. Its `go.mod` requires NSGo v0.5.0 and pins
+`github.com/nsgo-dev/nsgo/cmd/nsgo` as a tool, so `go tool nsgo` builds the
+project's exact version without a global install. The app fetches the API
+from its own origin and refreshes every 30 seconds.
+
+The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
+links it as `web/dist/site`, which the Go server serves. Hashed assets are
+cached as immutable, `index.html` and `nsgo.json` are revalidated, and
+`.br`/`.gz` files are served with their `Content-Encoding` when the browser
+accepts them.
+
+The build output is about 30 MB, mostly WebAssembly; the browser downloads it
+once. NSGo's web target is an app platform, not a static site generator: the
+page is one app entry, as this dashboard needs.
+
 ## Quick start
 
-Prerequisites: Go 1.27+, Node 24+, Docker (OrbStack or Docker Desktop),
-and a GitHub token for live sync.
+Prerequisites: Go 1.27.4+ and Docker (OrbStack or Docker Desktop). No Node
+installation is needed; the first build downloads the pinned NSGo module.
 
 ```sh
 cp .env.example .env
@@ -83,22 +100,20 @@ GITHUB_TOKEN=$(gh auth token) make sync-demo
 make dev
 ```
 
-Open http://localhost:8099. `make dev` builds `web/dist` and serves it from
-the Go server. Use `make sync-project PROJECT=owner/repo` for a single
-repository, and `make web-build && make dev` after frontend changes.
+Open http://localhost:8099. `make dev` builds the NSGo web app and serves it
+from the Go server. Use `make sync-project PROJECT=owner/repo` for a single
+repository.
 
 ## Checks
 
 ```sh
 make build
 make test
-make web-install
 make web-build
 make web-test
 ```
 
 `make test` and `make web-test` do not need a database, network, or token.
-Database and API integration checks run as part of the local demo.
 
 ## Configuration
 
@@ -112,7 +127,7 @@ Database and API integration checks run as part of the local demo.
 | `SYNC_MAX_PAGES` | `3` | page budget per project per sync |
 | `SYNC_TIMEOUT` | `60s` | time budget per project sync |
 | `DEMO_ORG` | `nsgo-dev` | org discovered by the scheduler and `make sync-demo` |
-| `WEB_DIR` | `web/dist` | built frontend directory |
+| `WEB_DIR` | `web/dist/site` | built NSGo app directory |
 
 The token is read from the environment only. It is never written to the
 database, logs, or the page. PostgreSQL binds to `127.0.0.1` only.
