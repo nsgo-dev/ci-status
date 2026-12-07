@@ -27,11 +27,17 @@ func TestSummarize(t *testing.T) {
 	if stats.SuccessRate == nil || *stats.SuccessRate != 2.0/3.0 {
 		t.Errorf("SuccessRate = %v, want 2/3", stats.SuccessRate)
 	}
-	if stats.P50Seconds == nil || *stats.P50Seconds != 10 {
-		t.Errorf("P50 = %v, want 10", stats.P50Seconds)
+	if stats.P50Seconds == nil || *stats.P50Seconds != 20 {
+		t.Errorf("P50 = %v, want 20", stats.P50Seconds)
 	}
 	if stats.P95Seconds == nil || *stats.P95Seconds != 30 {
 		t.Errorf("P95 = %v, want 30", stats.P95Seconds)
+	}
+	if stats.AverageSeconds == nil || *stats.AverageSeconds != 20 {
+		t.Errorf("average = %v, want 20", stats.AverageSeconds)
+	}
+	if stats.MaxSeconds == nil || *stats.MaxSeconds != 30 {
+		t.Errorf("max = %v, want 30", stats.MaxSeconds)
 	}
 }
 

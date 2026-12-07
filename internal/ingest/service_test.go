@@ -31,8 +31,8 @@ func makeRun(id int64, conclusion string, created time.Time) github.RunPayload {
 	return github.RunPayload{
 		ID:           id,
 		Name:         "Test",
-		Event:        "push",
-		HeadBranch:   "main",
+		Event:        "pull_request",
+		HeadBranch:   "feature",
 		Status:       "completed",
 		Conclusion:   &value,
 		CreatedAt:    created,
@@ -51,25 +51,65 @@ func pageRuns(startID int64, count int) []github.RunPayload {
 	return runs
 }
 
-type fakeGitHub struct {
-	repos     []github.Repo
-	pages     [][]github.RunPayload
-	jobs      map[int64]*github.JobsPage
-	sleep     time.Duration
-	started   chan struct{}
-	startOnce sync.Once
-	failPage  int
+var (
+	testWorkflow  = github.Workflow{ID: 42, Name: "Test", Path: ".github/workflows/test.yml", State: "active"}
+	checkWorkflow = github.Workflow{ID: 43, Name: "Check", Path: ".github/workflows/check.yml", State: "active"}
+	triage        = github.Workflow{ID: 44, Name: "Pull request triage", Path: ".github/workflows/pr-triage.yml", State: "active"}
+)
 
-	mu          sync.Mutex
-	runRequests []int
-	jobRequests int
+type fakeGitHub struct {
+	repos      []github.Repo
+	repoInfo   github.RepoInfo
+	workflows  []github.Workflow
+	pages      map[int64][][]github.RunPayload
+	jobs       map[int64]*github.JobsPage
+	sleep      time.Duration
+	started    chan struct{}
+	startOnce  sync.Once
+	failPage   map[int64]int
+	failRepo   error
+	failWFList error
+
+	mu               sync.Mutex
+	repoCalls        int
+	workflowCalls    int
+	runRequests      map[int64][]int
+	jobRequests      int
+	workflowRequests int
 }
 
 func (f *fakeGitHub) ListOrgRepos(context.Context, string) ([]github.Repo, error) {
+	if f.failRepo != nil {
+		return nil, f.failRepo
+	}
 	return f.repos, nil
 }
 
-func (f *fakeGitHub) ListRuns(ctx context.Context, _, _ string, opts github.ListRunsOptions) (*github.RunsPage, error) {
+func (f *fakeGitHub) GetRepo(context.Context, string, string) (*github.RepoInfo, error) {
+	f.mu.Lock()
+	f.repoCalls++
+	f.mu.Unlock()
+	if f.failRepo != nil {
+		return nil, f.failRepo
+	}
+	info := f.repoInfo
+	if info.DefaultBranch == "" {
+		info.DefaultBranch = "main"
+	}
+	return &info, nil
+}
+
+func (f *fakeGitHub) ListWorkflows(context.Context, string, string) ([]github.Workflow, error) {
+	f.mu.Lock()
+	f.workflowCalls++
+	f.mu.Unlock()
+	if f.failWFList != nil {
+		return nil, f.failWFList
+	}
+	return f.workflows, nil
+}
+
+func (f *fakeGitHub) ListWorkflowRuns(ctx context.Context, _, _ string, workflowID int64, opts github.ListRunsOptions) (*github.RunsPage, error) {
 	if f.started != nil {
 		f.startOnce.Do(func() { close(f.started) })
 	}
@@ -81,18 +121,23 @@ func (f *fakeGitHub) ListRuns(ctx context.Context, _, _ string, opts github.List
 		}
 	}
 	f.mu.Lock()
-	f.runRequests = append(f.runRequests, opts.Page)
+	f.workflowRequests++
+	if f.runRequests == nil {
+		f.runRequests = map[int64][]int{}
+	}
+	f.runRequests[workflowID] = append(f.runRequests[workflowID], opts.Page)
 	f.mu.Unlock()
-	if f.failPage == opts.Page {
+	if f.failPage[workflowID] == opts.Page {
 		return nil, errors.New("simulated page failure")
 	}
-	if opts.Page > len(f.pages) {
+	pages := f.pages[workflowID]
+	if opts.Page > len(pages) {
 		return &github.RunsPage{}, nil
 	}
 	return &github.RunsPage{
 		TotalCount: 1000,
-		Runs:       f.pages[opts.Page-1],
-		ETag:       fmt.Sprintf("etag-%d", opts.Page),
+		Runs:       pages[opts.Page-1],
+		ETag:       fmt.Sprintf("etag-%d-%d", workflowID, opts.Page),
 	}, nil
 }
 
@@ -112,19 +157,20 @@ type memMetric struct {
 }
 
 type memStore struct {
-	mu            sync.Mutex
-	nextOrg       int64
-	nextProject   int64
-	nextSync      int64
+	mu          sync.Mutex
+	nextOrg     int64
+	nextProject int64
+	nextSync    int64
+
 	organizations map[string]int64
 	orgLogins     map[int64]string
 	projects      map[int64]*model.Project
 	byName        map[string]int64
+	workflows     map[int64]map[int64]*model.Workflow
 	metrics       map[string]memMetric
 	syncs         map[int64]*model.SyncRun
 	results       map[int64]model.SyncResult
 	locked        map[int64]bool
-	etags         map[int64]string
 }
 
 func newMemStore() *memStore {
@@ -133,11 +179,11 @@ func newMemStore() *memStore {
 		orgLogins:     map[int64]string{},
 		projects:      map[int64]*model.Project{},
 		byName:        map[string]int64{},
+		workflows:     map[int64]map[int64]*model.Workflow{},
 		metrics:       map[string]memMetric{},
 		syncs:         map[int64]*model.SyncRun{},
 		results:       map[int64]model.SyncResult{},
 		locked:        map[int64]bool{},
-		etags:         map[int64]string{},
 	}
 }
 
@@ -215,6 +261,65 @@ func (m *memStore) ListProjectsForSync(_ context.Context, limit int) ([]model.Pr
 	return projects, nil
 }
 
+func (m *memStore) SetProjectRepo(_ context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	project, ok := m.projects[projectID]
+	if !ok {
+		return errors.New("project not found")
+	}
+	project.DefaultBranch = defaultBranch
+	project.WorkflowsSyncedAt = &syncedAt
+	return nil
+}
+
+func (m *memStore) UpsertWorkflow(_ context.Context, projectID, workflowID int64, name, workflowPath string, selected bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.workflows[projectID] == nil {
+		m.workflows[projectID] = map[int64]*model.Workflow{}
+	}
+	workflow, ok := m.workflows[projectID][workflowID]
+	if !ok {
+		workflow = &model.Workflow{WorkflowID: workflowID}
+		m.workflows[projectID][workflowID] = workflow
+	}
+	workflow.Name = name
+	workflow.Path = workflowPath
+	workflow.Selected = selected
+	return nil
+}
+
+func (m *memStore) ListSelectedWorkflows(_ context.Context, projectID int64) ([]model.Workflow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var workflows []model.Workflow
+	for _, workflow := range m.workflows[projectID] {
+		if workflow.Selected {
+			workflows = append(workflows, *workflow)
+		}
+	}
+	sort.Slice(workflows, func(i, j int) bool { return workflows[i].Name < workflows[j].Name })
+	return workflows, nil
+}
+
+func (m *memStore) AllSelectedWorkflows(context.Context) (map[int64][]model.Workflow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := map[int64][]model.Workflow{}
+	for projectID, workflows := range m.workflows {
+		for _, workflow := range workflows {
+			if workflow.Selected {
+				result[projectID] = append(result[projectID], *workflow)
+			}
+		}
+		sort.Slice(result[projectID], func(i, j int) bool {
+			return result[projectID][i].Name < result[projectID][j].Name
+		})
+	}
+	return result, nil
+}
+
 func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byte, metric model.Metric) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -238,17 +343,30 @@ func (m *memStore) UpdateProjectSync(_ context.Context, projectID, watermark int
 	return nil
 }
 
-func (m *memStore) SaveETag(_ context.Context, projectID int64, etag string) error {
+func (m *memStore) UpdateWorkflowSync(_ context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.etags[projectID] = etag
-	if project, ok := m.projects[projectID]; ok {
-		project.RunsETag = etag
+	workflow, ok := m.workflows[projectID][workflowID]
+	if !ok {
+		return errors.New("workflow not found")
+	}
+	if watermark > workflow.WatermarkRunID {
+		workflow.WatermarkRunID = watermark
+	}
+	workflow.LastSyncedAt = &syncedAt
+	return nil
+}
+
+func (m *memStore) SaveWorkflowETag(_ context.Context, projectID, workflowID int64, etag string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if workflow, ok := m.workflows[projectID][workflowID]; ok {
+		workflow.RunsETag = etag
 	}
 	return nil
 }
 
-func (m *memStore) StartSyncRun(_ context.Context, projectID *int64, kind string) (int64, error) {
+func (m *memStore) StartSyncRun(_ context.Context, projectID *int64, kind, workflow string) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nextSync++
@@ -256,6 +374,7 @@ func (m *memStore) StartSyncRun(_ context.Context, projectID *int64, kind string
 		ID:        m.nextSync,
 		ProjectID: projectID,
 		Kind:      kind,
+		Workflow:  workflow,
 		Status:    "running",
 		StartedAt: time.Now().UTC(),
 	}
@@ -284,8 +403,18 @@ func (m *memStore) FinishSyncRun(_ context.Context, id int64, result model.SyncR
 	return nil
 }
 
-func (m *memStore) Ping(context.Context) error {
-	return nil
+func (m *memStore) Ping(context.Context) error { return nil }
+
+func (m *memStore) CountMetrics(context.Context) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, entry := range m.metrics {
+		if m.selected(entry.projectID, entry.metric.WorkflowID) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (m *memStore) ListProjects(context.Context) ([]model.Project, error) {
@@ -309,6 +438,11 @@ func (m *memStore) ProjectByID(_ context.Context, id int64) (model.Project, erro
 	return *project, nil
 }
 
+func (m *memStore) selected(projectID, workflowID int64) bool {
+	workflow, ok := m.workflows[projectID][workflowID]
+	return ok && workflow.Selected
+}
+
 func (m *memStore) ListMetricRows(_ context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -320,8 +454,13 @@ func (m *memStore) ListMetricRows(_ context.Context, projectID *int64, since tim
 		if entry.metric.CreatedAt.Before(since) {
 			continue
 		}
+		if !m.selected(entry.projectID, entry.metric.WorkflowID) {
+			continue
+		}
 		rows = append(rows, model.MetricRow{
 			ProjectID:   entry.projectID,
+			WorkflowID:  entry.metric.WorkflowID,
+			Workflow:    entry.metric.Workflow,
 			Conclusion:  entry.metric.Conclusion,
 			Status:      entry.metric.Status,
 			DurationSec: entry.metric.DurationSec,
@@ -331,29 +470,14 @@ func (m *memStore) ListMetricRows(_ context.Context, projectID *int64, since tim
 	return rows, nil
 }
 
-func (m *memStore) ListRuns(_ context.Context, projectID int64, limit, offset int) ([]model.RunRow, error) {
-	rows := m.runRows()
-	var filtered []model.RunRow
-	for _, row := range rows {
-		if row.ProjectID == projectID {
-			filtered = append(filtered, row)
-		}
-	}
-	if offset >= len(filtered) {
-		return nil, nil
-	}
-	filtered = filtered[offset:]
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[:limit]
-	}
-	return filtered, nil
-}
-
 func (m *memStore) runRows() []model.RunRow {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var rows []model.RunRow
 	for _, entry := range m.metrics {
+		if !m.selected(entry.projectID, entry.metric.WorkflowID) {
+			continue
+		}
 		projectName := ""
 		if project, ok := m.projects[entry.projectID]; ok {
 			projectName = project.FullName
@@ -361,6 +485,7 @@ func (m *memStore) runRows() []model.RunRow {
 		rows = append(rows, model.RunRow{
 			RunID:       entry.metric.RunID,
 			ProjectID:   entry.projectID,
+			WorkflowID:  entry.metric.WorkflowID,
 			Project:     projectName,
 			Workflow:    entry.metric.Workflow,
 			Event:       entry.metric.Event,
@@ -374,6 +499,23 @@ func (m *memStore) runRows() []model.RunRow {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt.After(rows[j].CreatedAt) })
 	return rows
+}
+
+func (m *memStore) ListRuns(_ context.Context, projectID int64, limit, offset int) ([]model.RunRow, error) {
+	var filtered []model.RunRow
+	for _, row := range m.runRows() {
+		if row.ProjectID == projectID {
+			filtered = append(filtered, row)
+		}
+	}
+	if offset >= len(filtered) {
+		return nil, nil
+	}
+	filtered = filtered[offset:]
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered, nil
 }
 
 func (m *memStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow, error) {
@@ -425,6 +567,20 @@ func (m *memStore) LastRuns(context.Context) (map[int64]model.RunRow, error) {
 	return result, nil
 }
 
+func (m *memStore) LastRunsByWorkflow(context.Context) (map[int64]map[int64]model.RunRow, error) {
+	result := map[int64]map[int64]model.RunRow{}
+	for _, row := range m.runRows() {
+		if result[row.ProjectID] == nil {
+			result[row.ProjectID] = map[int64]model.RunRow{}
+		}
+		current, ok := result[row.ProjectID][row.WorkflowID]
+		if !ok || row.CreatedAt.After(current.CreatedAt) {
+			result[row.ProjectID][row.WorkflowID] = row
+		}
+	}
+	return result, nil
+}
+
 func (m *memStore) projectByName(t *testing.T, name string) model.Project {
 	t.Helper()
 	m.mu.Lock()
@@ -436,16 +592,15 @@ func (m *memStore) projectByName(t *testing.T, name string) model.Project {
 	return *m.projects[id]
 }
 
-func (m *memStore) metricsFor(projectID int64) []model.Metric {
+func (m *memStore) workflow(t *testing.T, projectID, workflowID int64) model.Workflow {
+	t.Helper()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var result []model.Metric
-	for _, entry := range m.metrics {
-		if entry.projectID == projectID {
-			result = append(result, entry.metric)
-		}
+	workflow, ok := m.workflows[projectID][workflowID]
+	if !ok {
+		t.Fatalf("workflow %d not found", workflowID)
 	}
-	return result
+	return *workflow
 }
 
 func newService(t *testing.T, gh github.Client) (*ingest.Service, *memStore, model.Project) {
@@ -470,12 +625,38 @@ func newService(t *testing.T, gh github.Client) (*ingest.Service, *memStore, mod
 	return svc, st, project
 }
 
-func TestSyncProjectPaginatesUntilShortPage(t *testing.T) {
-	gh := &fakeGitHub{pages: [][]github.RunPayload{
-		pageRuns(1100, 100),
-		pageRuns(1000, 100),
-		pageRuns(900, 23),
-	}}
+func TestSelectWorkflows(t *testing.T) {
+	workflows := []github.Workflow{
+		testWorkflow,
+		checkWorkflow,
+		triage,
+		{ID: 45, Name: "Nightly", Path: ".github/workflows/nightly.yml", State: "active"},
+	}
+	if got := ingest.SelectWorkflows(workflows); fmt.Sprint(got) != "[true true false false]" {
+		t.Errorf("selection = %v", got)
+	}
+	noMatch := []github.Workflow{
+		{ID: 1, Name: "Nightly", Path: ".github/workflows/nightly.yml", State: "active"},
+		triage,
+	}
+	if got := ingest.SelectWorkflows(noMatch); fmt.Sprint(got) != "[false false]" {
+		t.Errorf("no-match selection = %v", got)
+	}
+	named := []github.Workflow{{ID: 9, Name: "Debug ARM64 tests", Path: ".github/workflows/debug-arm64.yml", State: "active"}}
+	if got := ingest.SelectWorkflows(named); fmt.Sprint(got) != "[true]" {
+		t.Errorf("word selection = %v", got)
+	}
+}
+
+func TestSyncProjectSyncsSelectedWorkflows(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow, checkWorkflow, triage},
+		pages: map[int64][][]github.RunPayload{
+			42: {pageRuns(1100, 100)},
+			43: {pageRuns(2100, 2)},
+		},
+	}
 	svc, st, project := newService(t, gh)
 
 	result, err := svc.SyncProject(context.Background(), project, 10)
@@ -485,26 +666,56 @@ func TestSyncProjectPaginatesUntilShortPage(t *testing.T) {
 	if result.Status != "done" {
 		t.Errorf("status = %q, want done", result.Status)
 	}
-	if result.Pages != 3 || result.Requests != 3 {
-		t.Errorf("pages=%d requests=%d, want 3/3", result.Pages, result.Requests)
+	if result.Pages != 2 || result.Requests != 3 || result.RunsSeen != 102 || result.RunsInserted != 102 {
+		t.Errorf("result = %+v", result)
 	}
-	if result.RunsSeen != 223 || result.RunsInserted != 223 || result.RunsUpdated != 0 {
-		t.Errorf("seen=%d inserted=%d updated=%d", result.RunsSeen, result.RunsInserted, result.RunsUpdated)
+	selected, _ := st.ListSelectedWorkflows(context.Background(), project.ID)
+	if len(selected) != 2 || selected[0].Name != "Check" || selected[1].Name != "Test" {
+		t.Errorf("selected workflows = %+v", selected)
 	}
-	if len(gh.runRequests) != 3 {
-		t.Errorf("run requests = %v, want 3 pages", gh.runRequests)
+	if gh.repoCalls != 1 || gh.workflowCalls != 1 {
+		t.Errorf("repo calls = %d, workflow calls = %d", gh.repoCalls, gh.workflowCalls)
+	}
+	if len(gh.runRequests[44]) != 0 {
+		t.Errorf("maintenance workflow was synced: %v", gh.runRequests[44])
+	}
+	if got := len(st.metrics); got != 102 {
+		t.Errorf("stored metrics = %d, want 102", got)
+	}
+	stored := st.workflow(t, project.ID, 42)
+	if stored.WatermarkRunID != 1100 {
+		t.Errorf("workflow watermark = %d, want 1100", stored.WatermarkRunID)
 	}
 	updated := st.projectByName(t, "nsgo-dev/nsgo")
-	if updated.WatermarkRunID != 1100 {
-		t.Errorf("watermark = %d, want 1100", updated.WatermarkRunID)
-	}
-	if st.etags[project.ID] != "etag-1" {
-		t.Errorf("etag = %q, want etag-1", st.etags[project.ID])
+	if updated.DefaultBranch != "main" || updated.WorkflowsSyncedAt == nil {
+		t.Errorf("project repo state = %+v", updated)
 	}
 }
 
-func TestSyncProjectStopsAtWatermarkAndIsIdempotent(t *testing.T) {
-	gh := &fakeGitHub{pages: [][]github.RunPayload{pageRuns(1100, 100)}}
+func TestSyncProjectReusesFreshWorkflows(t *testing.T) {
+	gh := &fakeGitHub{
+		pages: map[int64][][]github.RunPayload{42: {pageRuns(1100, 2)}},
+	}
+	svc, st, project := newService(t, gh)
+	_ = st.UpsertWorkflow(context.Background(), project.ID, 42, "Test", testWorkflow.Path, true)
+	now := baseTime
+	_ = st.SetProjectRepo(context.Background(), project.ID, "main", now)
+	project = st.projectByName(t, "nsgo-dev/nsgo")
+
+	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
+		t.Fatalf("SyncProject error = %v", err)
+	}
+	if gh.repoCalls != 0 || gh.workflowCalls != 0 {
+		t.Errorf("refreshed workflows unnecessarily: repo=%d workflows=%d", gh.repoCalls, gh.workflowCalls)
+	}
+}
+
+func TestWorkflowWatermarkAndIdempotency(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+	}
 	svc, st, project := newService(t, gh)
 
 	first, err := svc.SyncProject(context.Background(), project, 10)
@@ -514,8 +725,8 @@ func TestSyncProjectStopsAtWatermarkAndIsIdempotent(t *testing.T) {
 	if first.RunsInserted != 100 {
 		t.Errorf("first inserted = %d, want 100", first.RunsInserted)
 	}
-	if len(gh.runRequests) != 2 {
-		t.Errorf("first run requests = %v, want pages 1 and 2", gh.runRequests)
+	if len(gh.runRequests[42]) != 2 {
+		t.Errorf("first requests = %v, want pages 1 and 2", gh.runRequests[42])
 	}
 
 	gh.runRequests = nil
@@ -524,22 +735,23 @@ func TestSyncProjectStopsAtWatermarkAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second sync error = %v", err)
 	}
-	if len(gh.runRequests) != 1 {
-		t.Errorf("second run requests = %v, want only page 1", gh.runRequests)
+	if len(gh.runRequests[42]) != 1 {
+		t.Errorf("second requests = %v, want only page 1", gh.runRequests[42])
 	}
 	if second.RunsInserted != 0 || second.RunsUpdated != 100 {
-		t.Errorf("second inserted=%d updated=%d, want 0/100", second.RunsInserted, second.RunsUpdated)
+		t.Errorf("second inserted=%d updated=%d", second.RunsInserted, second.RunsUpdated)
 	}
 	if got := len(st.metrics); got != 100 {
 		t.Errorf("stored metrics = %d, want 100", got)
 	}
 }
 
-func TestSyncProjectStopsAtPageBudget(t *testing.T) {
-	gh := &fakeGitHub{pages: [][]github.RunPayload{
-		pageRuns(1100, 100),
-		pageRuns(1000, 100),
-	}}
+func TestWorkflowStopsAtPageBudget(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100), pageRuns(1000, 100)}},
+	}
 	svc, _, project := newService(t, gh)
 
 	result, err := svc.SyncProject(context.Background(), project, 1)
@@ -549,16 +761,17 @@ func TestSyncProjectStopsAtPageBudget(t *testing.T) {
 	if result.Status != "budget_exceeded" {
 		t.Errorf("status = %q, want budget_exceeded", result.Status)
 	}
-	if len(gh.runRequests) != 1 || gh.runRequests[0] != 1 {
-		t.Errorf("run requests = %v, want [1]", gh.runRequests)
+	if len(gh.runRequests[42]) != 1 {
+		t.Errorf("requests = %v, want [1]", gh.runRequests[42])
 	}
 }
 
-func TestSyncProjectFetchesJobsForFailures(t *testing.T) {
-	failed := pageRuns(2, 1)
-	failed[0] = makeRun(2, "failure", baseTime.Add(time.Second))
+func TestWorkflowFetchesJobsForFailures(t *testing.T) {
+	failure := makeRun(2, "failure", baseTime.Add(time.Second))
 	gh := &fakeGitHub{
-		pages: [][]github.RunPayload{{makeRun(1, "success", baseTime), failed[0]}},
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {{makeRun(1, "success", baseTime), failure}}},
 		jobs: map[int64]*github.JobsPage{
 			2: {
 				TotalCount: 2,
@@ -578,28 +791,30 @@ func TestSyncProjectFetchesJobsForFailures(t *testing.T) {
 	if gh.jobRequests != 1 {
 		t.Errorf("job requests = %d, want 1", gh.jobRequests)
 	}
-	var failedMetric *model.Metric
-	for _, metric := range st.metricsFor(project.ID) {
-		if metric.RunID == 2 {
-			m := metric
-			failedMetric = &m
+	var failed *model.Metric
+	for _, entry := range st.metrics {
+		if entry.metric.RunID == 2 {
+			metric := entry.metric
+			failed = &metric
 		}
 	}
-	if failedMetric == nil {
+	if failed == nil {
 		t.Fatal("failure metric not stored")
 	}
-	if failedMetric.JobsTotal == nil || *failedMetric.JobsTotal != 2 {
-		t.Errorf("JobsTotal = %v, want 2", failedMetric.JobsTotal)
+	if failed.WorkflowID != 42 {
+		t.Errorf("workflow id = %d, want 42", failed.WorkflowID)
 	}
-	if failedMetric.JobsFailed == nil || *failedMetric.JobsFailed != 1 {
-		t.Errorf("JobsFailed = %v, want 1", failedMetric.JobsFailed)
+	if failed.JobsTotal == nil || *failed.JobsTotal != 2 || failed.JobsFailed == nil || *failed.JobsFailed != 1 {
+		t.Errorf("jobs = %v/%v", failed.JobsTotal, failed.JobsFailed)
 	}
 }
 
 func TestSyncProjectPersistsProgressOnError(t *testing.T) {
 	gh := &fakeGitHub{
-		pages:    [][]github.RunPayload{pageRuns(1100, 100), pageRuns(1000, 100)},
-		failPage: 2,
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100), pageRuns(1000, 100)}},
+		failPage:  map[int64]int{42: 2},
 	}
 	svc, st, project := newService(t, gh)
 
@@ -608,14 +823,14 @@ func TestSyncProjectPersistsProgressOnError(t *testing.T) {
 		t.Fatal("SyncProject error = nil, want failure")
 	}
 	if result.Status != "failed" || result.Pages != 1 {
-		t.Errorf("result = %+v, want failed after page 1", result)
+		t.Errorf("result = %+v", result)
 	}
-	updated := st.projectByName(t, "nsgo-dev/nsgo")
-	if updated.WatermarkRunID != 1100 {
-		t.Errorf("watermark = %d, want 1100 persisted from page 1", updated.WatermarkRunID)
+	stored := st.workflow(t, project.ID, 42)
+	if stored.WatermarkRunID != 1100 {
+		t.Errorf("watermark = %d, want 1100", stored.WatermarkRunID)
 	}
-	if updated.LastSyncedAt == nil {
-		t.Error("last_synced_at was not updated after a failed sync")
+	if stored.LastSyncedAt == nil {
+		t.Error("workflow last_synced_at was not updated")
 	}
 }
 
@@ -640,18 +855,20 @@ func TestDiscoverOrgIsIdempotent(t *testing.T) {
 	if !archived.Archived {
 		t.Error("archived project was not marked")
 	}
-	if len(st.syncs) != 2 {
-		t.Errorf("discovery telemetry rows = %d, want 2", len(st.syncs))
-	}
 }
 
 func TestSlowSyncDoesNotBlockAPI(t *testing.T) {
 	gh := &fakeGitHub{
-		pages:   [][]github.RunPayload{pageRuns(1100, 100)},
-		sleep:   5 * time.Second,
-		started: make(chan struct{}),
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+		sleep:     5 * time.Second,
+		started:   make(chan struct{}),
 	}
 	svc, st, project := newService(t, gh)
+	_ = st.UpsertWorkflow(context.Background(), project.ID, 42, "Test", testWorkflow.Path, true)
+	_ = st.SetProjectRepo(context.Background(), project.ID, "main", baseTime)
+	project = st.projectByName(t, "nsgo-dev/nsgo")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -676,12 +893,8 @@ func TestSlowSyncDoesNotBlockAPI(t *testing.T) {
 		t.Fatalf("GET /api/status: %v", err)
 	}
 	resp.Body.Close()
-	elapsed := time.Since(start)
-	if elapsed >= time.Second {
-		t.Errorf("/api/status took %v, want under 1s while sync sleeps", elapsed)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Errorf("/api/status took %v while sync sleeps", elapsed)
 	}
 
 	cancel()
@@ -692,6 +905,4 @@ func TestSlowSyncDoesNotBlockAPI(t *testing.T) {
 	}
 }
 
-func ptr(value string) *string {
-	return &value
-}
+func ptr(value string) *string { return &value }

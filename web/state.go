@@ -10,13 +10,16 @@ import (
 
 // WindowStats mirrors the API's aggregate block.
 type WindowStats struct {
-	Total       int      `json:"total"`
-	Success     int      `json:"success"`
-	Failure     int      `json:"failure"`
-	Other       int      `json:"other"`
-	SuccessRate *float64 `json:"success_rate"`
-	P50Seconds  *int64   `json:"p50_s"`
-	P95Seconds  *int64   `json:"p95_s"`
+	Total          int      `json:"total"`
+	Success        int      `json:"success"`
+	Failure        int      `json:"failure"`
+	Other          int      `json:"other"`
+	SuccessRate    *float64 `json:"success_rate"`
+	AverageSeconds *int64   `json:"average_s"`
+	P50Seconds     *int64   `json:"p50_s"`
+	P95Seconds     *int64   `json:"p95_s"`
+	MaxSeconds     *int64   `json:"max_s"`
+	MaxWorkflow    string   `json:"max_workflow"`
 }
 
 // DayBucket mirrors one UTC day of counts.
@@ -45,6 +48,9 @@ type RunInfo struct {
 	RunID       int64     `json:"run_id"`
 	Project     string    `json:"project"`
 	Workflow    string    `json:"workflow"`
+	Title       string    `json:"title"`
+	SHA         string    `json:"sha"`
+	PRNumber    *int      `json:"pr_number"`
 	Event       string    `json:"event"`
 	Branch      string    `json:"branch"`
 	Status      string    `json:"status"`
@@ -54,34 +60,47 @@ type RunInfo struct {
 	HTMLURL     string    `json:"html_url"`
 }
 
+// WorkflowInfo mirrors one CI workflow of a project.
+type WorkflowInfo struct {
+	WorkflowID int64       `json:"workflow_id"`
+	Name       string      `json:"name"`
+	Path       string      `json:"path"`
+	Stats      WindowStats `json:"stats"`
+	LastRun    *RunInfo    `json:"last_run"`
+}
+
 // ProjectInfo mirrors one project card.
 type ProjectInfo struct {
-	ID       int64       `json:"id"`
-	Org      string      `json:"org"`
-	FullName string      `json:"full_name"`
-	Enabled  bool        `json:"enabled"`
-	Archived bool        `json:"archived"`
-	Stats24h WindowStats `json:"stats_24h"`
-	Stats30d WindowStats `json:"stats_30d"`
-	Daily    []DayBucket `json:"daily"`
-	LastRun  *RunInfo    `json:"last_run"`
-	LastSync *SyncInfo   `json:"last_sync"`
+	ID        int64          `json:"id"`
+	Org       string         `json:"org"`
+	FullName  string         `json:"full_name"`
+	Enabled   bool           `json:"enabled"`
+	Archived  bool           `json:"archived"`
+	Stats     WindowStats    `json:"stats"`
+	Daily     []DayBucket    `json:"daily"`
+	Workflows []WorkflowInfo `json:"workflows"`
+	LastRun   *RunInfo       `json:"last_run"`
+	LastSync  *SyncInfo      `json:"last_sync"`
 }
 
 // StatusResponse mirrors the banner response.
 type StatusResponse struct {
 	Overall          string      `json:"overall"`
 	GeneratedAt      time.Time   `json:"generated_at"`
-	Totals24h        WindowStats `json:"totals_24h"`
-	Totals30d        WindowStats `json:"totals_30d"`
+	WindowDays       int         `json:"window_days"`
+	Totals           WindowStats `json:"totals"`
 	IngestionHealthy bool        `json:"ingestion_healthy"`
 	LastSync         *SyncInfo   `json:"last_sync"`
+	StoredRuns       int         `json:"stored_runs"`
+	Projects         int         `json:"projects"`
+	Workflows        int         `json:"workflows"`
 }
 
 // SyncRow mirrors one ingestion table row.
 type SyncRow struct {
 	ID           int64      `json:"id"`
 	Project      string     `json:"project"`
+	Workflow     string     `json:"workflow"`
 	Kind         string     `json:"kind"`
 	At           time.Time  `json:"at"`
 	FinishedAt   *time.Time `json:"finished_at"`
@@ -104,9 +123,9 @@ type Snapshot struct {
 	FetchedAt time.Time
 }
 
-// Source loads a snapshot. Tests replace the HTTP client with a fixture.
+// Source loads a snapshot for a time window in days.
 type Source interface {
-	Load(ctx context.Context) (Snapshot, error)
+	Load(ctx context.Context, days int) (Snapshot, error)
 }
 
 // HTTPClient reads the status API over HTTP.
@@ -121,15 +140,18 @@ func NewHTTPClient(baseURL string) *HTTPClient {
 }
 
 // Load fetches the four API documents in sequence.
-func (c *HTTPClient) Load(ctx context.Context) (Snapshot, error) {
+func (c *HTTPClient) Load(ctx context.Context, days int) (Snapshot, error) {
+	if days <= 0 {
+		days = 1
+	}
 	var snap Snapshot
-	if err := c.get(ctx, "/api/status", &snap.Status); err != nil {
+	if err := c.get(ctx, fmt.Sprintf("/api/status?days=%d", days), &snap.Status); err != nil {
 		return Snapshot{}, err
 	}
 	var projects struct {
 		Projects []ProjectInfo `json:"projects"`
 	}
-	if err := c.get(ctx, "/api/projects", &projects); err != nil {
+	if err := c.get(ctx, fmt.Sprintf("/api/projects?days=%d", days), &projects); err != nil {
 		return Snapshot{}, err
 	}
 	var runs struct {

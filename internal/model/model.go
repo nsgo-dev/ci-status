@@ -6,38 +6,57 @@ import "time"
 
 // Project is a repository included in the metrics.
 type Project struct {
-	ID             int64
-	OrgID          int64
-	OrgLogin       string
-	FullName       string
-	Enabled        bool
-	Archived       bool
-	LastSyncedAt   *time.Time
+	ID                int64
+	OrgID             int64
+	OrgLogin          string
+	FullName          string
+	Enabled           bool
+	Archived          bool
+	DefaultBranch     string
+	WorkflowsSyncedAt *time.Time
+	LastSyncedAt      *time.Time
+	WatermarkRunID    int64
+	RunsETag          string
+}
+
+// Workflow is one GitHub Actions workflow of a project.
+type Workflow struct {
+	WorkflowID     int64
+	Name           string
+	Path           string
+	Selected       bool
 	WatermarkRunID int64
 	RunsETag       string
+	LastSyncedAt   *time.Time
 }
 
 // Metric is one derived row for a workflow run.
 type Metric struct {
-	RunID       int64
-	Workflow    string
-	Event       string
-	Branch      string
-	Status      string
-	Conclusion  string
-	CreatedAt   time.Time
-	StartedAt   *time.Time
-	CompletedAt *time.Time
-	DurationSec int64
-	JobsTotal   *int
-	JobsFailed  *int
-	PRNumber    *int
-	HTMLURL     string
+	RunID        int64
+	WorkflowID   int64
+	WorkflowPath string
+	Workflow     string
+	DisplayTitle string
+	HeadSHA      string
+	Event        string
+	Branch       string
+	Status       string
+	Conclusion   string
+	CreatedAt    time.Time
+	StartedAt    *time.Time
+	CompletedAt  *time.Time
+	DurationSec  int64
+	JobsTotal    *int
+	JobsFailed   *int
+	PRNumber     *int
+	HTMLURL      string
 }
 
 // MetricRow is the read model used for aggregation.
 type MetricRow struct {
 	ProjectID   int64
+	WorkflowID  int64
+	Workflow    string
 	Conclusion  string
 	Status      string
 	DurationSec int64
@@ -46,17 +65,21 @@ type MetricRow struct {
 
 // RunRow is the read model for the recent runs table.
 type RunRow struct {
-	RunID       int64
-	ProjectID   int64
-	Project     string
-	Workflow    string
-	Event       string
-	Branch      string
-	Status      string
-	Conclusion  string
-	CreatedAt   time.Time
-	DurationSec int64
-	HTMLURL     string
+	RunID        int64
+	ProjectID    int64
+	WorkflowID   int64
+	Project      string
+	Workflow     string
+	Event        string
+	Branch       string
+	Status       string
+	Conclusion   string
+	CreatedAt    time.Time
+	DurationSec  int64
+	HTMLURL      string
+	DisplayTitle string
+	HeadSHA      string
+	PRNumber     *int
 }
 
 // SyncRun records one pull attempt.
@@ -64,6 +87,7 @@ type SyncRun struct {
 	ID           int64
 	ProjectID    *int64
 	Project      string
+	Workflow     string
 	Kind         string
 	StartedAt    time.Time
 	FinishedAt   *time.Time
@@ -80,6 +104,7 @@ type SyncRun struct {
 // SyncResult is the outcome of syncing one project.
 type SyncResult struct {
 	ProjectFullName string
+	Workflow        string
 	Status          string
 	Pages           int
 	Requests        int

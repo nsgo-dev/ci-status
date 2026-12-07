@@ -20,16 +20,28 @@ import (
 )
 
 type fakeStore struct {
-	projects  []model.Project
-	rows      []model.MetricRow
-	runs      map[int64][]model.RunRow
-	syncs     []model.SyncRun
-	latest    map[int64]model.SyncRun
-	lastRuns  map[int64]model.RunRow
-	pingError error
+	projects       []model.Project
+	rows           []model.MetricRow
+	runs           map[int64][]model.RunRow
+	syncs          []model.SyncRun
+	latest         map[int64]model.SyncRun
+	lastRuns       map[int64]model.RunRow
+	workflows      map[int64][]model.Workflow
+	lastByWorkflow map[int64]map[int64]model.RunRow
+	pingError      error
+}
+
+func (f *fakeStore) AllSelectedWorkflows(context.Context) (map[int64][]model.Workflow, error) {
+	return f.workflows, nil
+}
+
+func (f *fakeStore) LastRunsByWorkflow(context.Context) (map[int64]map[int64]model.RunRow, error) {
+	return f.lastByWorkflow, nil
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingError }
+
+func (f *fakeStore) CountMetrics(context.Context) (int, error) { return len(f.rows), nil }
 
 func (f *fakeStore) ListProjects(context.Context) ([]model.Project, error) {
 	return f.projects, nil
@@ -137,16 +149,16 @@ func TestStatusAggregatesAndFlagsFreshSync(t *testing.T) {
 	var response struct {
 		Overall          string `json:"overall"`
 		IngestionHealthy bool   `json:"ingestion_healthy"`
-		Totals24h        struct {
+		WindowDays       int    `json:"window_days"`
+		Totals           struct {
 			Total   int      `json:"total"`
 			Success int      `json:"success"`
 			Failure int      `json:"failure"`
 			Rate    *float64 `json:"success_rate"`
 			P50     *int64   `json:"p50_s"`
-		} `json:"totals_24h"`
-		Totals30d struct {
-			Total int `json:"total"`
-		} `json:"totals_30d"`
+			Average *int64   `json:"average_s"`
+			Max     *int64   `json:"max_s"`
+		} `json:"totals"`
 		LastSync *struct {
 			Status string `json:"status"`
 		} `json:"last_sync"`
@@ -160,11 +172,26 @@ func TestStatusAggregatesAndFlagsFreshSync(t *testing.T) {
 	if !response.IngestionHealthy {
 		t.Error("ingestion_healthy = false, want true")
 	}
-	if response.Totals24h.Total != 100 || response.Totals24h.Success != 99 || response.Totals24h.Failure != 1 {
-		t.Errorf("totals_24h = %+v", response.Totals24h)
+	if response.WindowDays != 1 {
+		t.Errorf("window_days = %d, want 1", response.WindowDays)
 	}
-	if response.Totals30d.Total != 101 {
-		t.Errorf("totals_30d = %+v", response.Totals30d)
+	if response.Totals.Total != 100 || response.Totals.Success != 99 || response.Totals.Failure != 1 {
+		t.Errorf("totals = %+v", response.Totals)
+	}
+	if response.Totals.Average == nil || response.Totals.Max == nil {
+		t.Errorf("duration stats = %+v", response.Totals)
+	}
+
+	var month struct {
+		Totals struct {
+			Total int `json:"total"`
+		} `json:"totals"`
+	}
+	if code := getJSON(t, server, "/api/status?days=30", &month); code != http.StatusOK {
+		t.Fatalf("30d status = %d", code)
+	}
+	if month.Totals.Total != 101 {
+		t.Errorf("30d totals = %+v", month.Totals)
 	}
 	if response.LastSync == nil || response.LastSync.Status != "done" {
 		t.Errorf("last_sync = %+v", response.LastSync)
@@ -197,14 +224,20 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 	store := &fakeStore{
 		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", Enabled: true}},
 		rows: []model.MetricRow{
-			{ProjectID: 1, Conclusion: "success", Status: "completed", DurationSec: 30, CreatedAt: now},
-			{ProjectID: 1, Conclusion: "failure", Status: "completed", DurationSec: 40, CreatedAt: now},
+			{ProjectID: 1, WorkflowID: 42, Workflow: "Test", Conclusion: "success", Status: "completed", DurationSec: 30, CreatedAt: now},
+			{ProjectID: 1, WorkflowID: 42, Workflow: "Test", Conclusion: "failure", Status: "completed", DurationSec: 40, CreatedAt: now},
 		},
 		lastRuns: map[int64]model.RunRow{
-			1: {RunID: 9, ProjectID: 1, Project: "nsgo-dev/nsgo", Workflow: "Test", Conclusion: "success", CreatedAt: now, DurationSec: 30, HTMLURL: "https://example.invalid/9"},
+			1: {RunID: 9, ProjectID: 1, WorkflowID: 42, Project: "nsgo-dev/nsgo", Workflow: "Test", Conclusion: "success", CreatedAt: now, DurationSec: 30, HTMLURL: "https://example.invalid/9"},
+		},
+		workflows: map[int64][]model.Workflow{
+			1: {{WorkflowID: 42, Name: "Test", Path: ".github/workflows/test.yml", Selected: true}},
+		},
+		lastByWorkflow: map[int64]map[int64]model.RunRow{
+			1: {42: {RunID: 9, ProjectID: 1, WorkflowID: 42, Project: "nsgo-dev/nsgo", Workflow: "Test", Conclusion: "success", CreatedAt: now, DurationSec: 30, HTMLURL: "https://example.invalid/9"}},
 		},
 		latest: map[int64]model.SyncRun{
-			1: {ID: 5, ProjectID: ptrInt(1), Project: "nsgo-dev/nsgo", Kind: "runs", Status: "done", StartedAt: now, Pages: 1},
+			1: {ID: 5, ProjectID: ptrInt(1), Project: "nsgo-dev/nsgo", Kind: "workflow", Workflow: "Test", Status: "done", StartedAt: now, Pages: 1},
 		},
 	}
 	server := newServer(store, "")
@@ -218,15 +251,24 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 				Date  string `json:"date"`
 				Total int    `json:"total"`
 			} `json:"daily"`
-			Stats30d struct {
+			Stats struct {
 				Total int `json:"total"`
-			} `json:"stats_30d"`
+			} `json:"stats"`
+			Workflows []struct {
+				Name  string `json:"name"`
+				Stats struct {
+					Total int `json:"total"`
+				} `json:"stats"`
+				LastRun *struct {
+					Workflow string `json:"workflow"`
+				} `json:"last_run"`
+			} `json:"workflows"`
 			LastRun *struct {
 				Workflow string `json:"workflow"`
 			} `json:"last_run"`
 		} `json:"projects"`
 	}
-	getJSON(t, server, "/api/projects", &response)
+	getJSON(t, server, "/api/projects?days=30", &response)
 	if len(response.Projects) != 1 {
 		t.Fatalf("projects = %d", len(response.Projects))
 	}
@@ -234,11 +276,14 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 	if len(project.Daily) != 30 {
 		t.Errorf("daily buckets = %d, want 30", len(project.Daily))
 	}
-	if project.Stats30d.Total != 2 {
-		t.Errorf("stats_30d total = %d, want 2", project.Stats30d.Total)
+	if project.Stats.Total != 2 {
+		t.Errorf("stats total = %d, want 2", project.Stats.Total)
 	}
 	if project.LastRun == nil || project.LastRun.Workflow != "Test" {
 		t.Errorf("last_run = %+v", project.LastRun)
+	}
+	if len(project.Workflows) != 1 || project.Workflows[0].Name != "Test" || project.Workflows[0].Stats.Total != 2 {
+		t.Errorf("workflows = %+v", project.Workflows)
 	}
 	if project.Daily[29].Date != now.UTC().Format("2006-01-02") {
 		t.Errorf("last bucket = %q", project.Daily[29].Date)

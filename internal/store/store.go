@@ -106,13 +106,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 const projectColumns = `p.id, p.org_id, o.login, p.full_name, p.enabled, p.archived,
-	p.last_synced_at, p.watermark_run_id, p.runs_etag`
+	p.default_branch, p.workflows_synced_at, p.last_synced_at, p.watermark_run_id, p.runs_etag`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var project model.Project
 	err := row.Scan(&project.ID, &project.OrgID, &project.OrgLogin, &project.FullName,
-		&project.Enabled, &project.Archived, &project.LastSyncedAt,
-		&project.WatermarkRunID, &project.RunsETag)
+		&project.Enabled, &project.Archived, &project.DefaultBranch, &project.WorkflowsSyncedAt,
+		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag)
 	return project, err
 }
 
@@ -134,11 +134,12 @@ func (s *Store) UpsertProject(ctx context.Context, orgID int64, fullName string,
 		`INSERT INTO projects (org_id, full_name, archived) VALUES ($1, $2, $3)
 		 ON CONFLICT (full_name) DO UPDATE
 		 SET org_id = EXCLUDED.org_id, archived = EXCLUDED.archived
-		 RETURNING id, org_id, full_name, enabled, archived, last_synced_at,
-		           watermark_run_id, runs_etag`,
+		 RETURNING id, org_id, full_name, enabled, archived, default_branch,
+		           workflows_synced_at, last_synced_at, watermark_run_id, runs_etag`,
 		orgID, fullName, archived,
 	).Scan(&project.ID, &project.OrgID, &project.FullName, &project.Enabled,
-		&project.Archived, &project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag)
+		&project.Archived, &project.DefaultBranch, &project.WorkflowsSyncedAt,
+		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag)
 	return project, err
 }
 
@@ -234,12 +235,18 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 	var inserted bool
 	if err := tx.QueryRow(ctx,
 		`INSERT INTO ci_metrics (
-		    project_id, run_id, workflow, event, branch, status, conclusion,
-		    run_created_at, run_started_at, run_completed_at, duration_s,
-		    jobs_total, jobs_failed, pr_number, html_url)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		    project_id, run_id, workflow_id, workflow_path, workflow, display_title,
+		    head_sha, event, branch, status, conclusion, run_created_at,
+		    run_started_at, run_completed_at, duration_s, jobs_total, jobs_failed,
+		    pr_number, html_url)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+		         $15, $16, $17, $18, $19)
 		 ON CONFLICT (project_id, run_id) DO UPDATE
-		 SET workflow = EXCLUDED.workflow,
+		 SET workflow_id = EXCLUDED.workflow_id,
+		     workflow_path = EXCLUDED.workflow_path,
+		     workflow = EXCLUDED.workflow,
+		     display_title = EXCLUDED.display_title,
+		     head_sha = EXCLUDED.head_sha,
 		     event = EXCLUDED.event,
 		     branch = EXCLUDED.branch,
 		     status = EXCLUDED.status,
@@ -253,9 +260,10 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		     pr_number = COALESCE(EXCLUDED.pr_number, ci_metrics.pr_number),
 		     html_url = EXCLUDED.html_url
 		 RETURNING (xmax = 0)`,
-		projectID, m.RunID, m.Workflow, m.Event, m.Branch, m.Status, m.Conclusion,
-		m.CreatedAt, m.StartedAt, m.CompletedAt, m.DurationSec,
-		m.JobsTotal, m.JobsFailed, m.PRNumber, m.HTMLURL,
+		projectID, m.RunID, m.WorkflowID, m.WorkflowPath, m.Workflow,
+		m.DisplayTitle, m.HeadSHA, m.Event, m.Branch, m.Status, m.Conclusion,
+		m.CreatedAt, m.StartedAt, m.CompletedAt, m.DurationSec, m.JobsTotal,
+		m.JobsFailed, m.PRNumber, m.HTMLURL,
 	).Scan(&inserted); err != nil {
 		return false, err
 	}
@@ -307,12 +315,102 @@ func (s *Store) SaveETag(ctx context.Context, projectID int64, etag string) erro
 	return err
 }
 
+// SetProjectRepo records the default branch and when workflows were read.
+func (s *Store) SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE projects SET default_branch = $2, workflows_synced_at = $3 WHERE id = $1`,
+		projectID, defaultBranch, syncedAt)
+	return err
+}
+
+// UpsertWorkflow stores a workflow and whether it counts as CI.
+func (s *Store) UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, path string, selected bool) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO project_workflows (project_id, workflow_id, name, path, selected)
+		 VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (project_id, workflow_id) DO UPDATE
+		 SET name = EXCLUDED.name, path = EXCLUDED.path, selected = EXCLUDED.selected`,
+		projectID, workflowID, name, path, selected)
+	return err
+}
+
+// ListSelectedWorkflows returns the CI workflows of one project.
+func (s *Store) ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT workflow_id, name, path, selected, watermark_run_id, runs_etag, last_synced_at
+		 FROM project_workflows
+		 WHERE project_id = $1 AND selected
+		 ORDER BY name, workflow_id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var workflows []model.Workflow
+	for rows.Next() {
+		var workflow model.Workflow
+		if err := rows.Scan(&workflow.WorkflowID, &workflow.Name, &workflow.Path,
+			&workflow.Selected, &workflow.WatermarkRunID, &workflow.RunsETag,
+			&workflow.LastSyncedAt); err != nil {
+			return nil, err
+		}
+		workflows = append(workflows, workflow)
+	}
+	return workflows, rows.Err()
+}
+
+// AllSelectedWorkflows returns the selected workflows of every project.
+func (s *Store) AllSelectedWorkflows(ctx context.Context) (map[int64][]model.Workflow, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT project_id, workflow_id, name, path, selected, watermark_run_id,
+		        runs_etag, last_synced_at
+		 FROM project_workflows
+		 WHERE selected
+		 ORDER BY project_id, name, workflow_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[int64][]model.Workflow)
+	for rows.Next() {
+		var projectID int64
+		var workflow model.Workflow
+		if err := rows.Scan(&projectID, &workflow.WorkflowID, &workflow.Name,
+			&workflow.Path, &workflow.Selected, &workflow.WatermarkRunID,
+			&workflow.RunsETag, &workflow.LastSyncedAt); err != nil {
+			return nil, err
+		}
+		result[projectID] = append(result[projectID], workflow)
+	}
+	return result, rows.Err()
+}
+
+// UpdateWorkflowSync advances one workflow's watermark.
+func (s *Store) UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE project_workflows
+		 SET last_synced_at = $4, watermark_run_id = GREATEST(watermark_run_id, $3)
+		 WHERE project_id = $1 AND workflow_id = $2`,
+		projectID, workflowID, watermark, syncedAt)
+	return err
+}
+
+// SaveWorkflowETag stores the conditional request tag for a workflow's first page.
+func (s *Store) SaveWorkflowETag(ctx context.Context, projectID, workflowID int64, etag string) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE project_workflows SET runs_etag = $3 WHERE project_id = $1 AND workflow_id = $2`,
+		projectID, workflowID, etag)
+	return err
+}
+
 // StartSyncRun opens a telemetry row.
-func (s *Store) StartSyncRun(ctx context.Context, projectID *int64, kind string) (int64, error) {
+func (s *Store) StartSyncRun(ctx context.Context, projectID *int64, kind, workflow string) (int64, error) {
 	var id int64
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO sync_runs (project_id, kind, status) VALUES ($1, $2, 'running')
-		 RETURNING id`, projectID, kind,
+		`INSERT INTO sync_runs (project_id, kind, workflow, status)
+		 VALUES ($1, $2, $3, 'running')
+		 RETURNING id`, projectID, kind, workflow,
 	).Scan(&id)
 	return id, err
 }
@@ -330,14 +428,29 @@ func (s *Store) FinishSyncRun(ctx context.Context, id int64, result model.SyncRe
 	return err
 }
 
-// ListMetricRows returns metric rows since the given time, optionally for one
-// project.
+// CountMetrics returns how many selected-workflow runs are stored.
+func (s *Store) CountMetrics(ctx context.Context) (int, error) {
+	var count int
+	err := s.pool.QueryRow(ctx,
+		`SELECT count(*)
+		 FROM ci_metrics m
+		 JOIN project_workflows w ON w.project_id = m.project_id
+		      AND w.workflow_id = m.workflow_id AND w.selected`).Scan(&count)
+	return count, err
+}
+
+// ListMetricRows returns metric rows for selected CI workflows since the given
+// time, optionally for one project.
 func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
-	query := `SELECT project_id, conclusion, status, duration_s, run_created_at
-	          FROM ci_metrics WHERE run_created_at >= $1`
+	query := `SELECT m.project_id, m.workflow_id, m.workflow, m.conclusion,
+	                 m.status, m.duration_s, m.run_created_at
+	          FROM ci_metrics m
+	          JOIN project_workflows w ON w.project_id = m.project_id
+	               AND w.workflow_id = m.workflow_id AND w.selected
+	          WHERE m.run_created_at >= $1`
 	args := []any{since}
 	if projectID != nil {
-		query += ` AND project_id = $2`
+		query += ` AND m.project_id = $2`
 		args = append(args, *projectID)
 	}
 	rows, err := s.pool.Query(ctx, query, args...)
@@ -349,8 +462,8 @@ func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time
 	var result []model.MetricRow
 	for rows.Next() {
 		var row model.MetricRow
-		if err := rows.Scan(&row.ProjectID, &row.Conclusion, &row.Status,
-			&row.DurationSec, &row.CreatedAt); err != nil {
+		if err := rows.Scan(&row.ProjectID, &row.WorkflowID, &row.Workflow,
+			&row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -361,10 +474,13 @@ func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time
 // ListRuns returns recent runs for one project.
 func (s *Store) ListRuns(ctx context.Context, projectID int64, limit, offset int) ([]model.RunRow, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT m.run_id, m.project_id, p.full_name, m.workflow, m.event,
-		        m.branch, m.status, m.conclusion, m.run_created_at, m.duration_s,
-		        m.html_url
-		 FROM ci_metrics m JOIN projects p ON p.id = m.project_id
+		`SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
+		        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
+		        m.duration_s, m.html_url, m.pr_number, m.display_title, m.head_sha
+		 FROM ci_metrics m
+		 JOIN projects p ON p.id = m.project_id
+		 JOIN project_workflows w ON w.project_id = m.project_id
+		      AND w.workflow_id = m.workflow_id AND w.selected
 		 WHERE m.project_id = $1
 		 ORDER BY m.run_created_at DESC
 		 LIMIT $2 OFFSET $3`, projectID, limit, offset)
@@ -376,9 +492,10 @@ func (s *Store) ListRuns(ctx context.Context, projectID int64, limit, offset int
 	var runs []model.RunRow
 	for rows.Next() {
 		var run model.RunRow
-		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.Project, &run.Workflow,
-			&run.Event, &run.Branch, &run.Status, &run.Conclusion,
-			&run.CreatedAt, &run.DurationSec, &run.HTMLURL); err != nil {
+		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.WorkflowID, &run.Project,
+			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
+			&run.CreatedAt, &run.DurationSec, &run.HTMLURL, &run.PRNumber,
+			&run.DisplayTitle, &run.HeadSHA); err != nil {
 			return nil, err
 		}
 		runs = append(runs, run)
@@ -389,10 +506,14 @@ func (s *Store) ListRuns(ctx context.Context, projectID int64, limit, offset int
 // ListRecentRuns returns the latest runs across all projects.
 func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT m.run_id, m.project_id, p.full_name, m.workflow, m.event,
-		        m.branch, m.status, m.conclusion, m.run_created_at, m.duration_s,
-		        m.html_url
-		 FROM ci_metrics m JOIN projects p ON p.id = m.project_id
+		`SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
+		        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
+		        m.duration_s, m.html_url, m.pr_number, m.display_title, m.head_sha
+		 FROM ci_metrics m
+		 JOIN projects p ON p.id = m.project_id
+		 JOIN project_workflows w ON w.project_id = m.project_id
+		      AND w.workflow_id = m.workflow_id AND w.selected
+		 WHERE m.status = 'completed'
 		 ORDER BY m.run_created_at DESC
 		 LIMIT $1`, limit)
 	if err != nil {
@@ -403,9 +524,10 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 	var runs []model.RunRow
 	for rows.Next() {
 		var run model.RunRow
-		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.Project, &run.Workflow,
-			&run.Event, &run.Branch, &run.Status, &run.Conclusion,
-			&run.CreatedAt, &run.DurationSec, &run.HTMLURL); err != nil {
+		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.WorkflowID, &run.Project,
+			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
+			&run.CreatedAt, &run.DurationSec, &run.HTMLURL, &run.PRNumber,
+			&run.DisplayTitle, &run.HeadSHA); err != nil {
 			return nil, err
 		}
 		runs = append(runs, run)
@@ -416,9 +538,9 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 // ListSyncs returns recent sync telemetry for all projects.
 func (s *Store) ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT s.id, s.project_id, COALESCE(p.full_name, ''), s.kind, s.started_at,
-		        s.finished_at, s.status, s.pages, s.requests, s.runs_seen,
-		        s.runs_inserted, s.runs_updated, s.duration_ms, s.error
+		`SELECT s.id, s.project_id, COALESCE(p.full_name, ''), s.workflow, s.kind,
+		        s.started_at, s.finished_at, s.status, s.pages, s.requests,
+		        s.runs_seen, s.runs_inserted, s.runs_updated, s.duration_ms, s.error
 		 FROM sync_runs s LEFT JOIN projects p ON p.id = s.project_id
 		 ORDER BY s.started_at DESC
 		 LIMIT $1`, limit)
@@ -430,8 +552,8 @@ func (s *Store) ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, erro
 	var syncs []model.SyncRun
 	for rows.Next() {
 		var run model.SyncRun
-		if err := rows.Scan(&run.ID, &run.ProjectID, &run.Project, &run.Kind,
-			&run.StartedAt, &run.FinishedAt, &run.Status, &run.Pages,
+		if err := rows.Scan(&run.ID, &run.ProjectID, &run.Project, &run.Workflow,
+			&run.Kind, &run.StartedAt, &run.FinishedAt, &run.Status, &run.Pages,
 			&run.Requests, &run.RunsSeen, &run.RunsInserted, &run.RunsUpdated,
 			&run.DurationMS, &run.Error); err != nil {
 			return nil, err
@@ -445,9 +567,9 @@ func (s *Store) ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, erro
 func (s *Store) LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT DISTINCT ON (s.project_id)
-		        s.id, s.project_id, COALESCE(p.full_name, ''), s.kind, s.started_at,
-		        s.finished_at, s.status, s.pages, s.requests, s.runs_seen,
-		        s.runs_inserted, s.runs_updated, s.duration_ms, s.error
+		        s.id, s.project_id, COALESCE(p.full_name, ''), s.workflow, s.kind,
+		        s.started_at, s.finished_at, s.status, s.pages, s.requests,
+		        s.runs_seen, s.runs_inserted, s.runs_updated, s.duration_ms, s.error
 		 FROM sync_runs s LEFT JOIN projects p ON p.id = s.project_id
 		 WHERE s.project_id IS NOT NULL
 		 ORDER BY s.project_id, s.started_at DESC`)
@@ -459,8 +581,8 @@ func (s *Store) LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error
 	result := make(map[int64]model.SyncRun)
 	for rows.Next() {
 		var run model.SyncRun
-		if err := rows.Scan(&run.ID, &run.ProjectID, &run.Project, &run.Kind,
-			&run.StartedAt, &run.FinishedAt, &run.Status, &run.Pages,
+		if err := rows.Scan(&run.ID, &run.ProjectID, &run.Project, &run.Workflow,
+			&run.Kind, &run.StartedAt, &run.FinishedAt, &run.Status, &run.Pages,
 			&run.Requests, &run.RunsSeen, &run.RunsInserted, &run.RunsUpdated,
 			&run.DurationMS, &run.Error); err != nil {
 			return nil, err
@@ -476,10 +598,13 @@ func (s *Store) LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error
 func (s *Store) LastRuns(ctx context.Context) (map[int64]model.RunRow, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT DISTINCT ON (m.project_id)
-		        m.run_id, m.project_id, p.full_name, m.workflow, m.event,
-		        m.branch, m.status, m.conclusion, m.run_created_at, m.duration_s,
-		        m.html_url
-		 FROM ci_metrics m JOIN projects p ON p.id = m.project_id
+		        m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
+		        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
+		        m.duration_s, m.html_url, m.pr_number, m.display_title, m.head_sha
+		 FROM ci_metrics m
+		 JOIN projects p ON p.id = m.project_id
+		 JOIN project_workflows w ON w.project_id = m.project_id
+		      AND w.workflow_id = m.workflow_id AND w.selected
 		 ORDER BY m.project_id, m.run_created_at DESC`)
 	if err != nil {
 		return nil, err
@@ -489,12 +614,47 @@ func (s *Store) LastRuns(ctx context.Context) (map[int64]model.RunRow, error) {
 	result := make(map[int64]model.RunRow)
 	for rows.Next() {
 		var run model.RunRow
-		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.Project, &run.Workflow,
-			&run.Event, &run.Branch, &run.Status, &run.Conclusion,
-			&run.CreatedAt, &run.DurationSec, &run.HTMLURL); err != nil {
+		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.WorkflowID, &run.Project,
+			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
+			&run.CreatedAt, &run.DurationSec, &run.HTMLURL, &run.PRNumber,
+			&run.DisplayTitle, &run.HeadSHA); err != nil {
 			return nil, err
 		}
 		result[run.ProjectID] = run
+	}
+	return result, rows.Err()
+}
+
+// LastRunsByWorkflow returns the most recent run per project and workflow.
+func (s *Store) LastRunsByWorkflow(ctx context.Context) (map[int64]map[int64]model.RunRow, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT DISTINCT ON (m.project_id, m.workflow_id)
+		        m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
+		        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
+		        m.duration_s, m.html_url, m.pr_number, m.display_title, m.head_sha
+		 FROM ci_metrics m
+		 JOIN projects p ON p.id = m.project_id
+		 JOIN project_workflows w ON w.project_id = m.project_id
+		      AND w.workflow_id = m.workflow_id AND w.selected
+		 ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[int64]map[int64]model.RunRow)
+	for rows.Next() {
+		var run model.RunRow
+		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.WorkflowID, &run.Project,
+			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
+			&run.CreatedAt, &run.DurationSec, &run.HTMLURL, &run.PRNumber,
+			&run.DisplayTitle, &run.HeadSHA); err != nil {
+			return nil, err
+		}
+		if result[run.ProjectID] == nil {
+			result[run.ProjectID] = make(map[int64]model.RunRow)
+		}
+		result[run.ProjectID][run.WorkflowID] = run
 	}
 	return result, rows.Err()
 }

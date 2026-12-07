@@ -1,14 +1,17 @@
-// Package ingest pulls GitHub Actions runs into the store.
+// Package ingest pulls GitHub Actions runs into the store, one workflow at a
+// time.
 package ingest
 
 import (
 	"context"
 	"errors"
 	"log"
+	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/laotree/ci-status/internal/github"
 	"github.com/laotree/ci-status/internal/metrics"
@@ -26,10 +29,14 @@ type Store interface {
 	UpsertOrg(ctx context.Context, login string) (int64, error)
 	UpsertProject(ctx context.Context, orgID int64, fullName string, archived bool) (model.Project, error)
 	ListProjectsForSync(ctx context.Context, limit int) ([]model.Project, error)
+	SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error
+	UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, workflowPath string, selected bool) error
+	ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error)
 	UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs []byte, m model.Metric) (bool, error)
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
-	SaveETag(ctx context.Context, projectID int64, etag string) error
-	StartSyncRun(ctx context.Context, projectID *int64, kind string) (int64, error)
+	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
+	SaveWorkflowETag(ctx context.Context, projectID, workflowID int64, etag string) error
+	StartSyncRun(ctx context.Context, projectID *int64, kind, workflow string) (int64, error)
 	FinishSyncRun(ctx context.Context, id int64, result model.SyncResult) error
 }
 
@@ -39,11 +46,12 @@ type Options struct {
 	ProjectTimeout  time.Duration
 	ProjectsPerTick int
 	JobsPerSync     int
+	WorkflowRefresh time.Duration
 	Now             func() time.Time
 	Logf            func(format string, args ...any)
 }
 
-// Service coordinates discovery and run ingestion.
+// Service coordinates discovery and workflow ingestion.
 type Service struct {
 	gh  github.Client
 	st  Store
@@ -64,6 +72,9 @@ func New(gh github.Client, st Store, opt Options) *Service {
 	if opt.JobsPerSync <= 0 {
 		opt.JobsPerSync = 20
 	}
+	if opt.WorkflowRefresh <= 0 {
+		opt.WorkflowRefresh = 24 * time.Hour
+	}
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
@@ -75,7 +86,7 @@ func New(gh github.Client, st Store, opt Options) *Service {
 
 // DiscoverOrg upserts the org and its public repositories.
 func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
-	syncID, err := s.st.StartSyncRun(ctx, nil, "discovery")
+	syncID, err := s.st.StartSyncRun(ctx, nil, "discovery", "")
 	if err != nil {
 		return 0, err
 	}
@@ -156,8 +167,8 @@ func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult
 	return results
 }
 
-// SyncProject pulls pages of runs for one project until the watermark, an
-// empty page, or the page budget.
+// SyncProject refreshes the project's workflows when stale, then syncs each
+// selected workflow.
 func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPages int) (model.SyncResult, error) {
 	if maxPages <= 0 {
 		maxPages = s.opt.MaxPages
@@ -177,6 +188,144 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 	}
 	defer release()
 
+	runCtx, cancel := context.WithTimeout(ctx, s.opt.ProjectTimeout)
+	defer cancel()
+
+	if s.workflowsStale(project) {
+		if err := s.refreshWorkflows(runCtx, &project); err != nil {
+			result.Status = "failed"
+			result.Error = err.Error()
+			s.touchProject(ctx, project.ID)
+			return result, err
+		}
+	}
+
+	workflows, err := s.st.ListSelectedWorkflows(runCtx, project.ID)
+	if err != nil {
+		result.Status = "failed"
+		result.Error = err.Error()
+		s.touchProject(ctx, project.ID)
+		return result, err
+	}
+	if len(workflows) == 0 {
+		result.Status = "no_workflows"
+		s.touchProject(ctx, project.ID)
+		return result, nil
+	}
+
+	jobsBudget := s.opt.JobsPerSync
+	var syncErr error
+	for _, workflow := range workflows {
+		if err := runCtx.Err(); err != nil {
+			result.Status = "failed"
+			result.Error = err.Error()
+			syncErr = err
+			break
+		}
+		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, maxPages, &jobsBudget)
+		mergeResult(&result, workflowResult)
+		if err != nil && syncErr == nil {
+			syncErr = err
+		}
+	}
+	s.touchProject(ctx, project.ID)
+	return result, syncErr
+}
+
+func (s *Service) workflowsStale(project model.Project) bool {
+	if project.DefaultBranch == "" || project.WorkflowsSyncedAt == nil {
+		return true
+	}
+	return s.opt.Now().Sub(*project.WorkflowsSyncedAt) > s.opt.WorkflowRefresh
+}
+
+func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) error {
+	owner, repo, ok := splitFullName(project.FullName)
+	if !ok {
+		return errors.New("invalid project name")
+	}
+	syncID, err := s.st.StartSyncRun(ctx, &project.ID, "workflows", "")
+	if err != nil {
+		return err
+	}
+	result := model.SyncResult{Status: "done"}
+	defer func() {
+		if err := s.st.FinishSyncRun(ctx, syncID, result); err != nil {
+			s.opt.Logf("finish workflows telemetry %d: %v", syncID, err)
+		}
+	}()
+
+	repoInfo, err := s.gh.GetRepo(ctx, owner, repo)
+	if err != nil {
+		result.Status = "failed"
+		result.Error = err.Error()
+		return err
+	}
+	result.Requests++
+	workflows, err := s.gh.ListWorkflows(ctx, owner, repo)
+	if err != nil {
+		result.Status = "failed"
+		result.Error = err.Error()
+		return err
+	}
+	result.Requests++
+	result.RunsSeen = len(workflows)
+
+	selections := SelectWorkflows(workflows)
+	for i, workflow := range workflows {
+		active := strings.EqualFold(workflow.State, "active")
+		if err := s.st.UpsertWorkflow(ctx, project.ID, workflow.ID, workflow.Name,
+			workflow.Path, active && selections[i]); err != nil {
+			result.Status = "failed"
+			result.Error = err.Error()
+			return err
+		}
+	}
+	now := s.opt.Now()
+	if err := s.st.SetProjectRepo(ctx, project.ID, repoInfo.DefaultBranch, now); err != nil {
+		result.Status = "failed"
+		result.Error = err.Error()
+		return err
+	}
+	project.DefaultBranch = repoInfo.DefaultBranch
+	project.WorkflowsSyncedAt = &now
+	return nil
+}
+
+// SelectWorkflows marks a workflow as CI by its file path or by a word in
+// its name. A project with no match selects none, and the page says so.
+func SelectWorkflows(workflows []github.Workflow) []bool {
+	selected := make([]bool, len(workflows))
+	for i, workflow := range workflows {
+		selected[i] = isCIWorkflow(workflow)
+	}
+	return selected
+}
+
+func isCIWorkflow(workflow github.Workflow) bool {
+	base := strings.ToLower(path.Base(workflow.Path))
+	switch base {
+	case "ci.yml", "ci.yaml",
+		"test.yml", "test.yaml",
+		"tests.yml", "tests.yaml",
+		"check.yml", "check.yaml",
+		"build.yml", "build.yaml",
+		"lint.yml", "lint.yaml":
+		return true
+	}
+	for _, word := range strings.FieldsFunc(strings.ToLower(workflow.Name), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		switch word {
+		case "ci", "test", "tests", "check", "build", "lint", "verify":
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, maxPages int, jobsBudget *int) (model.SyncResult, error) {
+	result := model.SyncResult{ProjectFullName: project.FullName, Workflow: workflow.Name, Status: "done"}
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
 		err := errors.New("invalid project name")
@@ -185,36 +334,32 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 		return result, err
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, s.opt.ProjectTimeout)
-	defer cancel()
-
-	syncID, err := s.st.StartSyncRun(runCtx, &project.ID, "runs")
+	syncID, err := s.st.StartSyncRun(ctx, &project.ID, "workflow", workflow.Name)
 	if err != nil {
 		result.Status = "failed"
 		result.Error = err.Error()
 		return result, err
 	}
 	defer func() {
-		// Telemetry must close even when the sync context ends.
-		finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancelFinish()
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
 		if err := s.st.FinishSyncRun(finishCtx, syncID, result); err != nil {
 			s.opt.Logf("finish sync telemetry %d: %v", syncID, err)
 		}
 	}()
 
-	watermark := project.WatermarkRunID
+	watermark := workflow.WatermarkRunID
 	pageOneMax := int64(0)
-	jobsBudget := s.opt.JobsPerSync
-
 	var syncErr error
+
 syncLoop:
 	for page := 1; page <= maxPages; page++ {
 		etag := ""
 		if page == 1 {
-			etag = project.RunsETag
+			etag = workflow.RunsETag
 		}
-		pageData, err := s.gh.ListRuns(runCtx, owner, repo, github.ListRunsOptions{Page: page, ETag: etag})
+		pageData, err := s.gh.ListWorkflowRuns(ctx, owner, repo, workflow.WorkflowID,
+			github.ListRunsOptions{Page: page, ETag: etag})
 		if err != nil {
 			result.Status = "failed"
 			result.Error = err.Error()
@@ -231,8 +376,8 @@ syncLoop:
 		}
 		result.Pages++
 		if page == 1 && pageData.ETag != "" {
-			if err := s.st.SaveETag(runCtx, project.ID, pageData.ETag); err != nil {
-				s.opt.Logf("save etag for %s: %v", project.FullName, err)
+			if err := s.st.SaveWorkflowETag(ctx, project.ID, workflow.WorkflowID, pageData.ETag); err != nil {
+				s.opt.Logf("save etag for %s %s: %v", project.FullName, workflow.Name, err)
 			}
 		}
 
@@ -241,12 +386,14 @@ syncLoop:
 			if run.ID > pageMaxID {
 				pageMaxID = run.ID
 			}
-			metric, rawJobs, err := s.buildMetric(runCtx, owner, repo, run, &jobsBudget)
+			metric, rawJobs, err := s.buildMetric(ctx, owner, repo, run, jobsBudget)
 			if err != nil {
 				// Jobs are auxiliary; keep the run metric.
-				s.opt.Logf("jobs for %s#%d: %v", project.FullName, run.ID, err)
+				s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
 			}
-			inserted, err := s.st.UpsertRun(runCtx, project.ID, run.Raw, rawJobs, metric)
+			metric.WorkflowID = workflow.WorkflowID
+			metric.WorkflowPath = workflow.Path
+			inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, rawJobs, metric)
 			if err != nil {
 				result.Status = "failed"
 				result.Error = err.Error()
@@ -275,17 +422,14 @@ syncLoop:
 		}
 	}
 
-	// Persist progress even when the sync fails, so the next attempt does not
-	// re-fetch pages that are already stored. The watermark is the newest run
-	// seen, so later syncs stop as soon as a page is entirely older.
 	persistWatermark := watermark
 	if pageOneMax > persistWatermark {
 		persistWatermark = pageOneMax
 	}
 	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
-	if err := s.st.UpdateProjectSync(finishCtx, project.ID, persistWatermark, s.opt.Now()); err != nil {
-		s.opt.Logf("update project %d: %v", project.ID, err)
+	if err := s.st.UpdateWorkflowSync(finishCtx, project.ID, workflow.WorkflowID, persistWatermark, s.opt.Now()); err != nil {
+		s.opt.Logf("update workflow %s %s: %v", project.FullName, workflow.Name, err)
 		if result.Status == "done" {
 			result.Status = "failed"
 			result.Error = err.Error()
@@ -318,17 +462,19 @@ func (s *Service) buildMetric(ctx context.Context, owner, repo string, run githu
 	}
 
 	metric := model.Metric{
-		RunID:       run.ID,
-		Workflow:    run.Name,
-		Event:       run.Event,
-		Branch:      run.HeadBranch,
-		Status:      run.Status,
-		Conclusion:  conclusion,
-		CreatedAt:   run.CreatedAt,
-		StartedAt:   started,
-		CompletedAt: completed,
-		DurationSec: duration,
-		HTMLURL:     run.HTMLURL,
+		RunID:        run.ID,
+		Workflow:     run.Name,
+		DisplayTitle: run.DisplayTitle,
+		HeadSHA:      run.HeadSHA,
+		Event:        run.Event,
+		Branch:       run.HeadBranch,
+		Status:       run.Status,
+		Conclusion:   conclusion,
+		CreatedAt:    run.CreatedAt,
+		StartedAt:    started,
+		CompletedAt:  completed,
+		DurationSec:  duration,
+		HTMLURL:      run.HTMLURL,
 	}
 	if len(run.PullRequests) > 0 {
 		number := run.PullRequests[0].Number
@@ -354,6 +500,34 @@ func (s *Service) buildMetric(ctx context.Context, owner, repo string, run githu
 		rawJobs, _ = jobs.RawJSON()
 	}
 	return metric, rawJobs, nil
+}
+
+func (s *Service) touchProject(ctx context.Context, projectID int64) {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.st.UpdateProjectSync(finishCtx, projectID, 0, s.opt.Now()); err != nil {
+		s.opt.Logf("touch project %d: %v", projectID, err)
+	}
+}
+
+func mergeResult(dst *model.SyncResult, src model.SyncResult) {
+	dst.Pages += src.Pages
+	dst.Requests += src.Requests
+	dst.RunsSeen += src.RunsSeen
+	dst.RunsInserted += src.RunsInserted
+	dst.RunsUpdated += src.RunsUpdated
+	if src.Error != "" {
+		if dst.Error != "" {
+			dst.Error += "; "
+		}
+		dst.Error += src.Workflow + ": " + src.Error
+	}
+	switch {
+	case src.Status == "failed":
+		dst.Status = "failed"
+	case src.Status == "budget_exceeded" && dst.Status == "done":
+		dst.Status = "budget_exceeded"
+	}
 }
 
 func splitFullName(fullName string) (owner, repo string, ok bool) {

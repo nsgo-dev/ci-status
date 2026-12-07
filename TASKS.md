@@ -134,7 +134,7 @@ TSX or React; pixel-perfect parity.
 
 ## CI-003 — Scope the stats to each project's CI workflows
 
-- Status: In Progress
+- Status: Done (PR #3)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -159,20 +159,27 @@ GitHub client's retry policy; deleting existing rows.
 
 1. A project's selected workflows are stored and default to `ci.yml`,
    `test.yml`, `tests.yml`, `check.yml`, `build.yml`, or `lint.yml` by
-   path, with a meta-workflow fallback when none match.
+   path, or to a name word (`ci`, `test`, `tests`, `check`, `build`,
+   `lint`, `verify`); a project with no match selects none and the page
+   says so.
 2. Runs are fetched through the workflow-scoped endpoint and each workflow
    keeps its own watermark and ETag; a test asserts the endpoint, pages,
    and stop condition.
 3. Statistics, the banner, daily buckets, and recent runs include only
    selected workflows; a fixture with unrelated workflow failures does not
    change them.
-4. The page shows each project's workflows with latest status, 30-day
+4. The page shows each project's workflows with latest status, window
    success rate, and duration; numbers match database queries.
+   The dashboard follows the supplied reference: colored success, failed
+   build, and duration cards; a recent completed executions list; ingestion
+   progress, stored records, and sync cards; tracked projects, workflow
+   count, and overall status cards; 24h/7d/30d window tabs.
 5. A project with no matching CI workflow shows that state explicitly.
 6. The migration is additive and idempotent; existing rows remain, and
    reverting the change restores the previous scope.
 7. Live demo: `nsgo` shows Test and Check; `kiln-app`, `homebrew-tap`,
-   and `nsgo-game` show CI; the banner is computed from those runs only.
+   and `nsgo-game` show CI; projects without a matching workflow say so;
+   the banner is computed from selected workflow runs only.
 8. Root and web builds and tests pass; the NSGo web build passes; the page
    renders at 1440, 375, and dark.
 9. No credentials or local absolute paths enter the commit.
@@ -180,9 +187,16 @@ GitHub client's retry policy; deleting existing rows.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` exit 0; `go test -count=1 ./...` exit 0
+  - `cd web && go build ./...` exit 0; `go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` exit 0 in 3.3 s, 33.7 MB output
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Acceptance items 1-10
+  verified against unit tests, live workflow selection, API and database
+  counts, migration reruns, and 1440/375/dark screenshots. Commands and
+  results are recorded in PR #3. No follow-up rounds.

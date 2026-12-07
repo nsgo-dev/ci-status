@@ -30,7 +30,7 @@ func runRaw(id int64) json.RawMessage {
 func TestListRunsSendsETagAndReadsHeaders(t *testing.T) {
 	var gotETag, gotPage string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/owner/repo/actions/runs" {
+		if r.URL.Path != "/repos/owner/repo/actions/workflows/42/runs" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer token" {
@@ -48,7 +48,7 @@ func TestListRunsSendsETagAndReadsHeaders(t *testing.T) {
 	client.baseURL = server.URL
 	client.backoff = time.Millisecond
 
-	page, err := client.ListRuns(context.Background(), "owner", "repo", ListRunsOptions{Page: 1, ETag: `"old"`})
+	page, err := client.ListWorkflowRuns(context.Background(), "owner", "repo", 42, ListRunsOptions{Page: 1, ETag: `"old"`})
 	if err != nil {
 		t.Fatalf("ListRuns error = %v", err)
 	}
@@ -78,7 +78,7 @@ func TestListRunsNotModified(t *testing.T) {
 	client := New("token")
 	client.baseURL = server.URL
 
-	page, err := client.ListRuns(context.Background(), "owner", "repo", ListRunsOptions{Page: 1, ETag: `"same"`})
+	page, err := client.ListWorkflowRuns(context.Background(), "owner", "repo", 42, ListRunsOptions{Page: 1, ETag: `"same"`})
 	if err != nil {
 		t.Fatalf("ListRuns error = %v", err)
 	}
@@ -103,7 +103,7 @@ func TestListRunsRetriesServerErrors(t *testing.T) {
 	client.baseURL = server.URL
 	client.backoff = time.Millisecond
 
-	page, err := client.ListRuns(context.Background(), "owner", "repo", ListRunsOptions{Page: 1})
+	page, err := client.ListWorkflowRuns(context.Background(), "owner", "repo", 42, ListRunsOptions{Page: 1})
 	if err != nil {
 		t.Fatalf("ListRuns error = %v", err)
 	}
@@ -180,5 +180,44 @@ func TestListJobsKeepsRawPayload(t *testing.T) {
 	var decoded []map[string]any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("raw json invalid: %v", err)
+	}
+}
+
+func TestGetRepoAndListWorkflows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo":
+			fmt.Fprint(w, `{"default_branch":"main"}`)
+		case "/repos/owner/repo/actions/workflows":
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("per_page = %q", r.URL.Query().Get("per_page"))
+			}
+			fmt.Fprint(w, `{"workflows":[
+				{"id": 42, "name": "Test", "path": ".github/workflows/test.yml", "state": "active"},
+				{"id": 43, "name": "Check", "path": ".github/workflows/check.yml", "state": "active"}
+			]}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := New("")
+	client.baseURL = server.URL
+
+	repo, err := client.GetRepo(context.Background(), "owner", "repo")
+	if err != nil {
+		t.Fatalf("GetRepo error = %v", err)
+	}
+	if repo.DefaultBranch != "main" {
+		t.Errorf("default branch = %q", repo.DefaultBranch)
+	}
+
+	workflows, err := client.ListWorkflows(context.Background(), "owner", "repo")
+	if err != nil {
+		t.Fatalf("ListWorkflows error = %v", err)
+	}
+	if len(workflows) != 2 || workflows[0].ID != 42 || workflows[1].Path != ".github/workflows/check.yml" {
+		t.Errorf("workflows = %+v", workflows)
 	}
 }

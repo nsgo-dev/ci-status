@@ -23,6 +23,8 @@ import (
 
 const (
 	defaultDays      = 30
+	defaultWindow    = 1
+	days30           = 30 * 24 * time.Hour
 	maxDays          = 90
 	defaultRunLimit  = 20
 	maxRunLimit      = 100
@@ -42,6 +44,9 @@ type Store interface {
 	ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, error)
 	LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error)
 	LastRuns(ctx context.Context) (map[int64]model.RunRow, error)
+	LastRunsByWorkflow(ctx context.Context) (map[int64]map[int64]model.RunRow, error)
+	AllSelectedWorkflows(ctx context.Context) (map[int64][]model.Workflow, error)
+	CountMetrics(ctx context.Context) (int, error)
 }
 
 // Server serves the JSON API and static assets.
@@ -83,16 +88,22 @@ type syncInfo struct {
 type statusResponse struct {
 	Overall          string              `json:"overall"`
 	GeneratedAt      time.Time           `json:"generated_at"`
-	Totals24h        metrics.WindowStats `json:"totals_24h"`
-	Totals30d        metrics.WindowStats `json:"totals_30d"`
+	WindowDays       int                 `json:"window_days"`
+	Totals           metrics.WindowStats `json:"totals"`
 	IngestionHealthy bool                `json:"ingestion_healthy"`
 	LastSync         *syncInfo           `json:"last_sync"`
+	StoredRuns       int                 `json:"stored_runs"`
+	Projects         int                 `json:"projects"`
+	Workflows        int                 `json:"workflows"`
 }
 
 type runInfo struct {
 	RunID       int64     `json:"run_id"`
 	Project     string    `json:"project"`
 	Workflow    string    `json:"workflow"`
+	Title       string    `json:"title"`
+	SHA         string    `json:"sha"`
+	PRNumber    *int      `json:"pr_number"`
 	Event       string    `json:"event"`
 	Branch      string    `json:"branch"`
 	Status      string    `json:"status"`
@@ -102,17 +113,25 @@ type runInfo struct {
 	HTMLURL     string    `json:"html_url"`
 }
 
+type workflowInfo struct {
+	WorkflowID int64               `json:"workflow_id"`
+	Name       string              `json:"name"`
+	Path       string              `json:"path"`
+	Stats      metrics.WindowStats `json:"stats"`
+	LastRun    *runInfo            `json:"last_run"`
+}
+
 type projectInfo struct {
-	ID       int64               `json:"id"`
-	Org      string              `json:"org"`
-	FullName string              `json:"full_name"`
-	Enabled  bool                `json:"enabled"`
-	Archived bool                `json:"archived"`
-	Stats24h metrics.WindowStats `json:"stats_24h"`
-	Stats30d metrics.WindowStats `json:"stats_30d"`
-	Daily    []metrics.DayBucket `json:"daily"`
-	LastRun  *runInfo            `json:"last_run"`
-	LastSync *syncInfo           `json:"last_sync"`
+	ID        int64               `json:"id"`
+	Org       string              `json:"org"`
+	FullName  string              `json:"full_name"`
+	Enabled   bool                `json:"enabled"`
+	Archived  bool                `json:"archived"`
+	Stats     metrics.WindowStats `json:"stats"`
+	Daily     []metrics.DayBucket `json:"daily"`
+	Workflows []workflowInfo      `json:"workflows"`
+	LastRun   *runInfo            `json:"last_run"`
+	LastSync  *syncInfo           `json:"last_sync"`
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -127,18 +146,37 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
-	rows, err := s.st.ListMetricRows(r.Context(), nil, metrics.WindowStart(now, defaultDays))
+	days := queryInt(r, "days", defaultWindow, 1, maxDays)
+	rows, err := s.st.ListMetricRows(r.Context(), nil, now.Add(-time.Duration(days)*24*time.Hour))
 	if err != nil {
 		s.serverError(w, "list metric rows", err)
 		return
 	}
-	rows24 := filterSince(rows, now.Add(-24*time.Hour))
-
 	syncs, err := s.st.ListSyncs(r.Context(), 1)
 	if err != nil {
 		s.serverError(w, "list syncs", err)
 		return
 	}
+	projects, err := s.st.ListProjects(r.Context())
+	if err != nil {
+		s.serverError(w, "list projects", err)
+		return
+	}
+	workflows, err := s.st.AllSelectedWorkflows(r.Context())
+	if err != nil {
+		s.serverError(w, "selected workflows", err)
+		return
+	}
+	storedRuns, err := s.st.CountMetrics(r.Context())
+	if err != nil {
+		s.serverError(w, "count metrics", err)
+		return
+	}
+	workflowCount := 0
+	for _, list := range workflows {
+		workflowCount += len(list)
+	}
+
 	var lastSync *syncInfo
 	if len(syncs) > 0 {
 		info := syncInfoFrom(syncs[0], now)
@@ -146,32 +184,48 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	healthy := lastSync != nil && lastSync.Status != "failed" && lastSync.AgeSeconds <= int64(maxSyncAge.Seconds())
+	totals := metrics.Summarize(rows)
 	response := statusResponse{
-		Overall:          metrics.Overall(metrics.Summarize(rows24)),
+		Overall:          metrics.Overall(totals),
 		GeneratedAt:      now.UTC(),
-		Totals24h:        metrics.Summarize(rows24),
-		Totals30d:        metrics.Summarize(rows),
+		WindowDays:       days,
+		Totals:           totals,
 		IngestionHealthy: healthy,
 		LastSync:         lastSync,
+		StoredRuns:       storedRuns,
+		Projects:         len(projects),
+		Workflows:        workflowCount,
 	}
 	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
+	days := queryInt(r, "days", defaultWindow, 1, maxDays)
 	projects, err := s.st.ListProjects(r.Context())
 	if err != nil {
 		s.serverError(w, "list projects", err)
 		return
 	}
-	rows, err := s.st.ListMetricRows(r.Context(), nil, metrics.WindowStart(now, defaultDays))
+	rows, err := s.st.ListMetricRows(r.Context(), nil, now.Add(-1*days30))
 	if err != nil {
 		s.serverError(w, "list metric rows", err)
 		return
 	}
+	windowRows := filterSince(rows, now.Add(-time.Duration(days)*24*time.Hour))
 	lastRuns, err := s.st.LastRuns(r.Context())
 	if err != nil {
 		s.serverError(w, "last runs", err)
+		return
+	}
+	lastByWorkflow, err := s.st.LastRunsByWorkflow(r.Context())
+	if err != nil {
+		s.serverError(w, "last runs by workflow", err)
+		return
+	}
+	workflows, err := s.st.AllSelectedWorkflows(r.Context())
+	if err != nil {
+		s.serverError(w, "selected workflows", err)
 		return
 	}
 	latestSyncs, err := s.st.LatestSyncs(r.Context())
@@ -181,18 +235,19 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 
 	byProject := groupRows(rows)
+	windowByProject := groupRows(windowRows)
 	infos := make([]projectInfo, 0, len(projects))
 	for _, project := range projects {
-		projectRows := byProject[project.ID]
+		projectRows := windowByProject[project.ID]
 		info := projectInfo{
-			ID:       project.ID,
-			Org:      project.OrgLogin,
-			FullName: project.FullName,
-			Enabled:  project.Enabled,
-			Archived: project.Archived,
-			Stats24h: metrics.Summarize(filterSince(projectRows, now.Add(-24*time.Hour))),
-			Stats30d: metrics.Summarize(projectRows),
-			Daily:    metrics.DailyBuckets(projectRows, now, defaultDays),
+			ID:        project.ID,
+			Org:       project.OrgLogin,
+			FullName:  project.FullName,
+			Enabled:   project.Enabled,
+			Archived:  project.Archived,
+			Stats:     metrics.Summarize(projectRows),
+			Daily:     metrics.DailyBuckets(byProject[project.ID], now, 30),
+			Workflows: workflowInfos(workflows[project.ID], projectRows, lastByWorkflow[project.ID]),
 		}
 		if run, ok := lastRuns[project.ID]; ok {
 			converted := runInfoFrom(run)
@@ -204,7 +259,7 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		infos = append(infos, info)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"projects": infos, "generated_at": now.UTC()})
+	writeJSON(w, http.StatusOK, map[string]any{"projects": infos, "days": days, "generated_at": now.UTC()})
 }
 
 func (s *Server) handleProjectMetrics(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +344,7 @@ func (s *Server) handleSyncs(w http.ResponseWriter, r *http.Request) {
 		syncInfo
 		ID           int64      `json:"id"`
 		Project      string     `json:"project"`
+		Workflow     string     `json:"workflow"`
 		Kind         string     `json:"kind"`
 		FinishedAt   *time.Time `json:"finished_at"`
 		RunsSeen     int        `json:"runs_seen"`
@@ -301,6 +357,7 @@ func (s *Server) handleSyncs(w http.ResponseWriter, r *http.Request) {
 			syncInfo:     syncInfoFrom(sync, now),
 			ID:           sync.ID,
 			Project:      sync.Project,
+			Workflow:     sync.Workflow,
 			Kind:         sync.Kind,
 			FinishedAt:   sync.FinishedAt,
 			RunsSeen:     sync.RunsSeen,
@@ -415,6 +472,30 @@ func (s *Server) serverError(w http.ResponseWriter, action string, err error) {
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
+func workflowInfos(workflows []model.Workflow, rows []model.MetricRow, last map[int64]model.RunRow) []workflowInfo {
+	infos := make([]workflowInfo, 0, len(workflows))
+	for _, workflow := range workflows {
+		var workflowRows []model.MetricRow
+		for _, row := range rows {
+			if row.WorkflowID == workflow.WorkflowID {
+				workflowRows = append(workflowRows, row)
+			}
+		}
+		info := workflowInfo{
+			WorkflowID: workflow.WorkflowID,
+			Name:       workflow.Name,
+			Path:       workflow.Path,
+			Stats:      metrics.Summarize(workflowRows),
+		}
+		if run, ok := last[workflow.WorkflowID]; ok {
+			converted := runInfoFrom(run)
+			info.LastRun = &converted
+		}
+		infos = append(infos, info)
+	}
+	return infos
+}
+
 func groupRows(rows []model.MetricRow) map[int64][]model.MetricRow {
 	grouped := make(map[int64][]model.MetricRow)
 	for _, row := range rows {
@@ -438,6 +519,9 @@ func runInfoFrom(run model.RunRow) runInfo {
 		RunID:       run.RunID,
 		Project:     run.Project,
 		Workflow:    run.Workflow,
+		Title:       run.DisplayTitle,
+		SHA:         run.HeadSHA,
+		PRNumber:    run.PRNumber,
 		Event:       run.Event,
 		Branch:      run.Branch,
 		Status:      run.Status,

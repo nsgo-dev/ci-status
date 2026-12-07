@@ -22,7 +22,8 @@ health.
 | Table | Scope |
 |---|---|
 | `orgs` | organizations included in the metrics |
-| `projects` | repositories, sync state, and the newest run ID seen |
+| `projects` | repositories, default branch, and repository sync state |
+| `project_workflows` | CI workflows, selection, and per-workflow sync state |
 | `ci_logs` | raw GitHub API payload for each run (jobs for failed runs) |
 | `ci_metrics` | one derived row per run: status, conclusion, duration, and counters |
 | `sync_runs` | one row per pull attempt: pages, requests, rows seen/inserted/updated, duration |
@@ -34,15 +35,28 @@ enabled projects, least recently synced first. Each project sync:
 
 - takes a PostgreSQL advisory lock, so the server and the CLI cannot sync the
   same project at the same time;
-- fetches page 1 with an ETag; a `304` ends the sync without writes;
+- reads the repository's default branch and workflows once per day, and
+  selects CI workflows by file path (`ci.yml`, `test.yml`, `tests.yml`,
+  `check.yml`, `build.yml`, `lint.yml`) or by a name word (`ci`, `test`,
+  `tests`, `check`, `build`, `lint`, `verify`); a project with no match
+  selects none and the page says so;
+- syncs each selected workflow through its own runs endpoint, with its own
+  ETag and watermark;
 - pages through runs until a short page, a page entirely older than the
-  project watermark, or the page budget (default 3 pages per tick);
+  workflow watermark, or the page budget (default 3 pages per tick);
 - upserts each run into `ci_logs` and `ci_metrics` under
   `(project_id, run_id)`, so repeated syncs do not duplicate rows;
 - fetches jobs only for failed runs, capped per sync, to keep request counts
   bounded;
-- records the attempt in `sync_runs` and advances `last_synced_at` even when
-  it fails, so one bad project cannot starve the others.
+- records each attempt in `sync_runs` and advances the workflow's
+  `last_synced_at` even when it fails, so one bad project cannot starve the
+  others.
+
+Statistics, the banner, daily bars, and recent runs use selected workflows
+only. Workflow-scoped paging also keeps the newest 1,000 runs of a CI workflow
+instead of sharing the repository-wide limit with triage and deployment
+workflows. The selection is stored in `project_workflows.selected`; update it
+there to add or remove a workflow.
 
 The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does
 not backfill further back than that; the watermark keeps new runs flowing.
@@ -56,25 +70,33 @@ CLI defaults to a 5 minute budget for backfills.
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/healthz` | database liveness |
-| `GET /api/status` | overall banner, 24h and 30d totals, sync freshness |
-| `GET /api/projects` | per-project 24h/30d stats, daily buckets, last run, last sync |
+| `GET /api/status?days=1` | overall banner, window totals, sync freshness, stored counts |
+| `GET /api/projects?days=1` | per-project window stats, 30-day buckets, CI workflows, last run |
 | `GET /api/projects/{id}/metrics?days=30` | daily buckets and stats for one project |
 | `GET /api/projects/{id}/runs?limit=20&offset=0` | recent runs for one project |
 | `GET /api/runs?limit=20` | latest runs across projects |
 | `GET /api/syncs?limit=20` | pull telemetry |
 
-Banner thresholds use the 24-hour success rate over `success + failure`:
-`>= 99%` operational, `>= 95%` degraded, otherwise outage. `cancelled`,
-`skipped`, `neutral`, and `stale` runs count as other and do not enter the
-rate. Ingestion is flagged unhealthy when the latest sync is older than
-15 minutes or failed.
+Banner thresholds use the selected window's success rate over
+`success + failure`: `>= 99%` operational, `>= 95%` degraded, otherwise
+outage. `cancelled`, `skipped`, `neutral`, and `stale` runs count as other
+and do not enter the rate or duration statistics. `days` accepts 1, 7, or 30.
+Recent runs list completed runs from selected workflows only. Ingestion is
+flagged unhealthy when the latest sync is older than 15 minutes or failed.
 
 ## Frontend
 
 `web` is an NSGo app module. Its `go.mod` requires NSGo v0.5.0 and pins
 `github.com/nsgo-dev/nsgo/cmd/nsgo` as a tool, so `go tool nsgo` builds the
 project's exact version without a global install. The app fetches the API
-from its own origin and refreshes every 30 seconds.
+from its own origin, refreshes every 30 seconds, and has 24h, 7d, and 30d
+windows.
+
+The page is a dark dashboard: success rate, failed builds, and average
+duration cards; the latest completed CI executions; ingestion progress,
+stored records, and sync cadence; tracked projects, CI workflow count, and
+the overall status; then one card per project with its CI workflows, daily
+bars, and a daily table.
 
 The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
 links it as `web/dist/site`, which the Go server serves. Hashed assets are

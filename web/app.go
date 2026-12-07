@@ -14,9 +14,17 @@ import (
 const refreshInterval = 30 * time.Second
 
 var (
-	statusGood     = core.RGB(0x0aac23)
-	statusWarning  = core.RGB(0xfbb315)
-	statusCritical = core.RGB(0xdc3c3d)
+	pageBG   = core.RGB(0x231b2c)
+	cardBG   = core.RGB(0x17121d)
+	cardLine = core.RGB(0x2e2638)
+	ink      = core.RGB(0xf5f2f8)
+	mutedInk = core.RGB(0xa79fb2)
+	green    = core.RGB(0x7ee2a8)
+	orange   = core.RGB(0xff8a66)
+	yellow   = core.RGB(0xf2e05c)
+	purple   = core.RGB(0xa78bfa)
+	grayCard = core.RGB(0xb7bcb4)
+	darkInk  = core.RGB(0x1c1722)
 )
 
 type viewState struct {
@@ -28,20 +36,22 @@ type viewState struct {
 func main() {
 	nsgo.Run(func(cx *core.Scope) core.Node {
 		return Root(cx, NewHTTPClient(apiBaseURL()))
-	}, nsgo.WindowSize(1080, 900))
+	}, nsgo.WindowSize(1280, 1000))
 }
 
-// Root builds the page once and keeps its bindings on state and API data.
+// Root builds the dashboard once and keeps its bindings on state, data, and
+// the selected time window.
 func Root(cx *core.Scope, source Source) core.Node {
-	colors := ui.ColorsOf(cx)
 	state := core.NewSignal(cx, viewState{loading: true})
+	window := core.NewSignal(cx, 1)
 
 	var load func()
 	load = func() {
+		days := window.Get()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			snapshot, err := source.Load(ctx)
+			snapshot, err := source.Load(ctx, days)
 			cx.Post(func() {
 				current := state.Get()
 				current.loading = false
@@ -60,23 +70,22 @@ func Root(cx *core.Scope, source Source) core.Node {
 
 	return core.View{
 		Style: core.Style{Width: core.Pct(100), Height: core.Pct(100),
-			Background: colors.Background(), Color: colors.Text()},
+			Background: pageBG, Color: ink},
 		Children: []core.Node{
 			ui.ScrollView{
 				Style:        core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
 				ContentStyle: core.Style{Width: core.Pct(100)},
 				Children: []core.Node{
 					core.View{
-						Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(1080), AlignSelf: core.AlignCenter,
-							Padding: core.Symmetric(28, 20), Gap: 20},
+						Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(1320), AlignSelf: core.AlignCenter,
+							Padding: core.Symmetric(26, 22), Gap: 18},
 						Children: []core.Node{
-							pageHeader(colors, state),
+							header(state, window, load),
 							core.Show{
 								When: func() bool { return state.Get().snapshot != nil },
-								Then: func(cx *core.Scope) core.Node { return pageBody(cx, colors, state, load) },
-								Else: func(cx *core.Scope) core.Node { return waiting(cx, colors, state, load) },
+								Then: func(cx *core.Scope) core.Node { return dashboard(cx, state, load) },
+								Else: func(cx *core.Scope) core.Node { return waiting(cx, state, load) },
 							},
-							pageFooter(colors),
 						},
 					},
 				},
@@ -85,125 +94,331 @@ func Root(cx *core.Scope, source Source) core.Node {
 	}
 }
 
-func pageHeader(colors ui.Colors, state *core.Signal[viewState]) core.Node {
+func header(state *core.Signal[viewState], window *core.Signal[int], load func()) core.Node {
+	chip := func(label string) core.Node {
+		return core.View{Style: core.Style{Padding: core.Symmetric(6, 12), Background: cardBG,
+			CornerRadius: 999, BorderWidth: 1, BorderColor: cardLine}, Children: []core.Node{
+			core.Text{Content: label, Style: core.Style{Color: mutedInk, FontSize: 12}},
+		}}
+	}
 	return core.View{
 		Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
-			AlignItems: core.AlignEnd, Gap: 12},
+			AlignItems: core.AlignCenter, Gap: 12},
 		Children: []core.Node{
-			core.View{Style: core.Style{Gap: 2, MinWidth: core.Pt(0)}, Children: []core.Node{
-				core.Text{Content: "CI Status", Role: core.RoleHeader, AccessibilityLevel: func() int { return 1 },
-					Style: core.Style{FontSize: 28, FontWeight: core.FontWeightSemibold}},
-				core.Text{Content: "GitHub Actions health for the tracked organization",
-					Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)},
+			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10,
+				FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+				Children: []core.Node{
+					core.Text{Content: "CI Status", Role: core.RoleHeader, AccessibilityLevel: func() int { return 1 },
+						Style: core.Style{Color: ink, FontSize: 24, FontWeight: core.FontWeightSemibold}},
+					chip("GitHub: nsgo-dev"),
+					chip("CI workflows only"),
+				}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14}, Children: []core.Node{
+				core.Text{TestID: "updated",
+					ContentFunc: func() string {
+						current := state.Get()
+						if current.snapshot == nil {
+							return ""
+						}
+						return "Updated " + relativeTime(current.snapshot.FetchedAt, time.Now())
+					},
+					Style: core.Style{Color: mutedInk, FontSize: 12}},
+				windowTabs(window, load),
 			}},
-			core.Text{TestID: "updated",
-				ContentFunc: func() string {
-					current := state.Get()
-					if current.snapshot == nil {
-						return ""
-					}
-					return "Updated " + relativeTime(current.snapshot.FetchedAt, time.Now()) + " · auto refresh 30s"
-				},
-				Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
 		},
 	}
 }
 
-func pageBody(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState], load func()) core.Node {
-	return core.View{Style: core.Style{Width: core.Pct(100), Gap: 20}, Children: []core.Node{
+func windowTabs(window *core.Signal[int], load func()) core.Node {
+	tabs := []struct {
+		label string
+		days  int
+	}{{"24h", 1}, {"7d", 7}, {"30d", 30}}
+	children := make([]core.Node, 0, len(tabs))
+	for _, tab := range tabs {
+		days := tab.days
+		children = append(children, core.View{
+			Role: core.RoleButton, Label: tab.label + " window",
+			OnPress: func(core.PressEvent) {
+				if window.Get() != days {
+					window.Set(days)
+					load()
+				}
+			},
+			StyleFunc: func() core.Style {
+				background, color := cardBG, mutedInk
+				if window.Get() == days {
+					background, color = ink, darkInk
+				}
+				return core.Style{Padding: core.Symmetric(6, 13), Background: background,
+					CornerRadius: 999, Color: color}
+			},
+			Children: []core.Node{core.Text{Content: tab.label, StyleFunc: func() core.Style {
+				if window.Get() == days {
+					return core.Style{Color: darkInk, FontSize: 12, FontWeight: core.FontWeightSemibold}
+				}
+				return core.Style{Color: mutedInk, FontSize: 12}
+			}}},
+		})
+	}
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: children}
+}
+
+func dashboard(cx *core.Scope, state *core.Signal[viewState], load func()) core.Node {
+	return core.View{Style: core.Style{Width: core.Pct(100), Gap: 18}, Children: []core.Node{
 		core.Show{When: func() bool { return state.Get().err != "" },
-			Then: func(cx *core.Scope) core.Node { return refreshAlert(colors, state, load) }},
+			Then: func(cx *core.Scope) core.Node { return refreshAlert(state, load) }},
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			current := state.Get()
 			if current.snapshot == nil {
 				return core.View{}
 			}
-			return banner(colors, current.snapshot.Status)
+			return statCards(current.snapshot.Status)
 		}),
+		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 18, AlignItems: core.AlignStretch},
+			Children: []core.Node{
+				core.View{Style: core.Style{FlexGrow: 2, FlexBasis: core.Pt(680), MinWidth: core.Pt(320)},
+					Children: []core.Node{executionsCard(cx, state)}},
+				core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(320), MinWidth: core.Pt(260), Gap: 12},
+					Children: []core.Node{
+						core.Dynamic(func(cx *core.Scope) core.Node {
+							current := state.Get()
+							if current.snapshot == nil {
+								return core.View{}
+							}
+							return ingestionCard(current.snapshot)
+						}),
+						core.Dynamic(func(cx *core.Scope) core.Node {
+							current := state.Get()
+							if current.snapshot == nil {
+								return core.View{}
+							}
+							return recordsCard(current.snapshot.Status)
+						}),
+						core.Dynamic(func(cx *core.Scope) core.Node {
+							current := state.Get()
+							if current.snapshot == nil {
+								return core.View{}
+							}
+							return syncCard(current.snapshot.Status)
+						}),
+					}},
+			}},
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			current := state.Get()
 			if current.snapshot == nil {
 				return core.View{}
 			}
-			return tiles(colors, current.snapshot.Status)
+			return bottomCards(current.snapshot.Status)
 		}),
-		projectsSection(cx, colors, state),
-		runsSection(cx, colors, state),
-		syncsSection(cx, colors, state),
+		projectsSection(cx, state),
+		syncsSection(cx, state),
 	}}
 }
 
-func waiting(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState], load func()) core.Node {
-	return core.Dynamic(func(cx *core.Scope) core.Node {
-		current := state.Get()
-		if current.err == "" {
-			return core.View{Style: core.Style{AlignItems: core.AlignCenter, Padding: core.All(48), Gap: 8}, Children: []core.Node{
-				core.Text{Content: "Loading CI status…", Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)},
-			}}
-		}
-		return core.View{Style: cardStyle(colors), Children: []core.Node{
-			core.Text{Content: "Unable to load CI status", TestID: "error-title",
-				Style: core.Style{FontSize: 18, FontWeight: core.FontWeightSemibold}},
-			core.Text{Content: current.err, TestID: "error", Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)},
-			ui.Button{Text: "Retry", OnPress: load, Variant: ui.ButtonSecondary, Style: core.Style{AlignSelf: core.AlignStart}},
+func statCards(status StatusResponse) core.Node {
+	card := func(color core.Color, title, value, subtitle string, testID string) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(280), MinWidth: core.Pt(240),
+			Padding: core.All(20), Background: color, CornerRadius: 18, Gap: 10}, Children: []core.Node{
+			core.Text{Content: title, Style: core.Style{Color: darkInk, FontSize: 14}},
+			core.Text{Content: value, TestID: testID,
+				Style: core.Style{Color: darkInk, FontSize: 40, FontWeight: core.FontWeightSemibold}},
+			core.Text{Content: subtitle, MaxLines: 2, Style: core.Style{Color: darkInk, FontSize: 12}},
 		}}
+	}
+	window := windowLabel(status.WindowDays)
+	successSubtitle := fmt.Sprintf("%s passed · %s failed · last %s",
+		formatCount(status.Totals.Success), formatCount(status.Totals.Failure), window)
+	failSubtitle := fmt.Sprintf("across %s completed CI runs", formatCount(status.Totals.Total))
+	durationSubtitle := "No completed runs"
+	if status.Totals.MaxSeconds != nil {
+		workflow := status.Totals.MaxWorkflow
+		if workflow == "" {
+			workflow = "unknown workflow"
+		}
+		durationSubtitle = fmt.Sprintf("Max: %s (%s)", formatDuration(status.Totals.MaxSeconds), workflow)
+	}
+	successColor := orange
+	if rate := status.Totals.SuccessRate; rate != nil {
+		switch {
+		case *rate >= 0.99:
+			successColor = green
+		case *rate >= 0.95:
+			successColor = yellow
+		}
+	}
+	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 14}, Children: []core.Node{
+		card(successColor, "Success Rate", formatRate(status.Totals.SuccessRate), successSubtitle, "success-rate"),
+		card(orange, "Failed Builds", formatCount(status.Totals.Failure), failSubtitle, "failed-builds"),
+		card(yellow, "Avg. Duration", formatDuration(status.Totals.AverageSeconds), durationSubtitle, "avg-duration"),
+	}}
+}
+
+func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
+	runs := func() []RunInfo {
+		current := state.Get()
+		if current.snapshot == nil {
+			return nil
+		}
+		if len(current.snapshot.Runs) > 8 {
+			return current.snapshot.Runs[:8]
+		}
+		return current.snapshot.Runs
+	}
+	rows := core.Each(runs, func(run RunInfo) string {
+		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
+	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
+		return executionRow(cx, item)
 	})
-}
-
-func refreshAlert(colors ui.Colors, state *core.Signal[viewState], load func()) core.Node {
-	return core.View{Style: cardStyle(colors), Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5, Background: statusWarning}},
-			core.Text{Content: "Refresh failed", TestID: "refresh-error-title", Style: ui.TypeTitle},
-		}},
-		core.Text{TestID: "refresh-error", ContentFunc: func() string { return state.Get().err },
-			Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)},
-		core.Text{Content: "Showing the last successful data.", Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
-		ui.Button{Text: "Retry", OnPress: load, Variant: ui.ButtonSecondary, Style: core.Style{AlignSelf: core.AlignStart}},
-	}}
-}
-
-func banner(colors ui.Colors, status StatusResponse) core.Node {
-	title, description := overallCopy(status.Overall)
-	tone := overallTone(status.Overall)
-	return core.View{TestID: "banner", Style: cardStyle(colors), Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Wrap: core.Wrap, Gap: 14}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(12), Height: core.Pt(12), CornerRadius: 6,
-				Background: toneColor(colors, tone)}},
-			core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(220), Gap: 2}, Children: []core.Node{
-				core.Text{Content: title, TestID: "banner-title",
-					Style: core.Style{FontSize: 22, FontWeight: core.FontWeightSemibold}},
-				core.Text{Content: description, Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)},
+	return core.View{Style: darkCard(), Children: []core.Node{
+		core.Text{Content: "Recent CI Executions", Style: cardTitle()},
+		core.Show{When: func() bool { return len(runs()) == 0 },
+			Then: func(cx *core.Scope) core.Node {
+				return core.Text{Content: "No CI runs have been ingested yet.", Style: mutedText()}
 			}},
-			core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 2}, Children: []core.Node{
-				core.Text{Content: formatRate(status.Totals24h.SuccessRate),
-					Style: core.Style{FontSize: 26, FontWeight: core.FontWeightSemibold}},
-				core.Text{Content: fmt.Sprintf("success · %s runs · last 24h", formatCount(status.Totals24h.Total)),
-					Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+		rows,
+	}}
+}
+
+func executionRow(cx *core.Scope, item func() RunInfo) core.Node {
+	return core.View{TestID: "execution-" + strconv.FormatInt(item().RunID, 10),
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
+			Padding: core.Symmetric(11, 0), Borders: core.Edges{Bottom: 1}, BorderColor: cardLine},
+		Children: []core.Node{
+			core.View{StyleFunc: func() core.Style {
+				return core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5,
+					Background: toneColor(conclusionTone(item().Conclusion))}
 			}},
+			core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Gap: 3}, Children: []core.Node{
+				core.Text{ContentFunc: func() string {
+					if title := item().Title; title != "" {
+						return title
+					}
+					if workflow := item().Workflow; workflow != "" {
+						return workflow
+					}
+					return "(unnamed run)"
+				}, MaxLines: 1, Style: core.Style{Color: ink, FontSize: 15, FontWeight: core.FontWeightSemibold}},
+				core.Text{ContentFunc: func() string {
+					run := item()
+					meta := run.Project + " · " + branchLabel(run)
+					if run.PRNumber != nil {
+						meta += fmt.Sprintf(" · #%d", *run.PRNumber)
+					}
+					if run.Workflow != "" {
+						meta += " · " + run.Workflow
+					}
+					return meta
+				}, MaxLines: 1, Style: core.Style{Color: mutedInk, FontSize: 11, FontFamily: codeFont()}},
+			}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 16}, Children: []core.Node{
+				core.Text{ContentFunc: func() string { return formatDuration(runDuration(item())) },
+					Style: core.Style{Color: ink, FontSize: 12}},
+				core.Text{ContentFunc: func() string { return relativeTime(item().CreatedAt, time.Now()) },
+					Style: core.Style{Color: mutedInk, FontSize: 12}},
+			}},
+		}}
+}
+
+func ingestionCard(snapshot *Snapshot) core.Node {
+	total := len(snapshot.Projects)
+	synced := 0
+	now := time.Now()
+	for _, project := range snapshot.Projects {
+		if project.LastSync != nil && now.Sub(project.LastSync.At) <= 15*time.Minute {
+			synced++
+		}
+	}
+	percent := 0
+	if total > 0 {
+		percent = synced * 100 / total
+	}
+	return core.View{Style: core.Style{Padding: core.All(20), Background: purple, CornerRadius: 18, Gap: 10},
+		Children: []core.Node{
+			core.Text{Content: "Ingestion Progress", Style: core.Style{Color: ink, FontSize: 14}},
+			core.Text{Content: fmt.Sprintf("%d%%", percent), TestID: "ingestion-percent",
+				Style: core.Style{Color: ink, FontSize: 40, FontWeight: core.FontWeightSemibold}},
+			core.View{Style: core.Style{Height: core.Pt(10), Background: core.RGBA(0x0b0b0b, 0.55),
+				CornerRadius: 5, Width: core.Pct(100)}, Children: []core.Node{
+				core.View{Style: core.Style{Height: core.Pt(10), CornerRadius: 5,
+					Width: core.Pct(float32(percent)), Background: ink}},
+			}},
+			core.Text{Content: fmt.Sprintf("%d of %d projects synced in the last 15m", synced, total),
+				Style: core.Style{Color: core.RGBA(0xffffff, 0.78), FontSize: 11}},
+		}}
+}
+
+func recordsCard(status StatusResponse) core.Node {
+	return core.View{Style: core.Style{Padding: core.All(20), Background: grayCard, CornerRadius: 18, Gap: 6},
+		Children: []core.Node{
+			core.Text{Content: "Records Fetched", Style: core.Style{Color: darkInk, FontSize: 14}},
+			core.Text{Content: formatCount(status.StoredRuns), TestID: "stored-runs",
+				Style: core.Style{Color: darkInk, FontSize: 34, FontWeight: core.FontWeightSemibold}},
+			core.Text{Content: "CI runs stored in PostgreSQL", Style: core.Style{Color: darkInk, FontSize: 11}},
+		}}
+}
+
+func syncCard(status StatusResponse) core.Node {
+	last := "No sync yet"
+	if status.LastSync != nil {
+		last = "Last: " + relativeTime(status.LastSync.At, time.Now())
+	}
+	return core.View{Style: core.Style{Padding: core.All(20), Background: cardBG, CornerRadius: 18,
+		BorderWidth: 1, BorderColor: cardLine, Gap: 10}, Children: []core.Node{
+		core.Text{Content: "Sync Frequency", Style: core.Style{Color: ink, FontSize: 14}},
+		core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: []core.Node{
+			syncChip("Auto", true), syncChip("5m sync", false), syncChip("30s refresh", false),
 		}},
+		core.Text{Content: last, Style: core.Style{Color: mutedInk, FontSize: 11}},
 	}}
 }
 
-func tiles(colors ui.Colors, status StatusResponse) core.Node {
-	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 12}, Children: []core.Node{
-		tile(colors, "Runs · 30d", formatCount(status.Totals30d.Total)),
-		tile(colors, "Success · 30d", formatRate(status.Totals30d.SuccessRate)),
-		tile(colors, "P50 duration · 30d", formatDuration(status.Totals30d.P50Seconds)),
-		tile(colors, "P95 duration · 30d", formatDuration(status.Totals30d.P95Seconds)),
+func syncChip(label string, active bool) core.Node {
+	background, color := cardLine, mutedInk
+	if active {
+		background, color = ink, darkInk
+	}
+	return core.View{Style: core.Style{Padding: core.Symmetric(4, 11), Background: background,
+		CornerRadius: 999}, Children: []core.Node{
+		core.Text{Content: label, Style: core.Style{Color: color, FontSize: 11}},
 	}}
 }
 
-func tile(colors ui.Colors, label, value string) core.Node {
-	return core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(200), MinWidth: core.Pt(150),
-		Padding: core.All(16), Background: colors.Surface(), BorderWidth: 1, BorderColor: colors.Border(),
-		CornerRadius: 12, Gap: 4}, Children: []core.Node{
-		core.Text{Content: label, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
-		core.Text{Content: value, Style: core.Style{FontSize: 26, FontWeight: core.FontWeightSemibold}},
-	}}
+func bottomCards(status StatusResponse) core.Node {
+	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 14, AlignItems: core.AlignStretch},
+		Children: []core.Node{
+			core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(240), Padding: core.All(20),
+				Background: grayCard, CornerRadius: 18, Gap: 6}, Children: []core.Node{
+				core.Text{Content: "Tracked Projects", Style: core.Style{Color: darkInk, FontSize: 14}},
+				core.Text{Content: formatCount(status.Projects), Style: core.Style{Color: darkInk, FontSize: 34, FontWeight: core.FontWeightSemibold}},
+				core.Text{Content: "public repositories", Style: core.Style{Color: darkInk, FontSize: 11}},
+			}},
+			core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(240), Padding: core.All(20),
+				Background: purple, CornerRadius: 18, Gap: 6}, Children: []core.Node{
+				core.Text{Content: "CI Workflows", Style: core.Style{Color: ink, FontSize: 14}},
+				core.Text{Content: formatCount(status.Workflows), Style: core.Style{Color: ink, FontSize: 34, FontWeight: core.FontWeightSemibold}},
+				core.Text{Content: "selected across projects", Style: core.Style{Color: core.RGBA(0xffffff, 0.78), FontSize: 11}},
+			}},
+			core.View{Style: core.Style{FlexGrow: 2, FlexBasis: core.Pt(320), Padding: core.All(20),
+				Background: cardBG, CornerRadius: 18, BorderWidth: 1, BorderColor: cardLine, Gap: 10},
+				Children: []core.Node{
+					core.Text{Content: "Status Page", Style: core.Style{Color: mutedInk, FontSize: 12}},
+					core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter,
+						JustifyContent: core.JustifySpaceBetween, Gap: 10}, Children: []core.Node{
+						core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 9}, Children: []core.Node{
+							core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5,
+								Background: toneColor(overallTone(status.Overall))}},
+							core.Text{Content: overallTitle(status.Overall), TestID: "overall",
+								Style: core.Style{Color: ink, FontSize: 17, FontWeight: core.FontWeightSemibold}},
+						}},
+						core.Text{Content: formatRate(status.Totals.SuccessRate) + " success · " + windowLabel(status.WindowDays),
+							Style: core.Style{Color: mutedInk, FontSize: 12}},
+					}},
+				}},
+		}}
 }
 
-func projectsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState]) core.Node {
+func projectsSection(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	items := func() []ProjectInfo {
 		current := state.Get()
 		if current.snapshot == nil {
@@ -213,29 +428,29 @@ func projectsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewSt
 	}
 	rows := core.Each(items, func(project ProjectInfo) int64 { return project.ID },
 		func(cx *core.Scope, item func() ProjectInfo, _ func() int) core.Node {
-			return projectCard(cx, colors, item)
+			return projectCard(cx, item)
 		})
 	empty := core.Show{When: func() bool { return len(items()) == 0 },
 		Then: func(cx *core.Scope) core.Node {
-			return core.Text{Content: "No projects discovered yet.", Style: ui.TypeBody, StyleFunc: ui.Colored(colors.Muted)}
+			return core.Text{Content: "No projects discovered yet.", Style: mutedText()}
 		}}
 	return core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
 		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
 			AlignItems: core.AlignCenter, Gap: 12}, Children: []core.Node{
-			core.Text{Content: "Projects", Style: core.Style{FontSize: 18, FontWeight: core.FontWeightSemibold}},
-			legend(colors),
+			core.Text{Content: "Projects · CI workflows only", Style: cardTitle()},
+			legend(),
 		}},
 		empty,
 		rows,
 	}}
 }
 
-func legend(colors ui.Colors) core.Node {
+func legend() core.Node {
 	item := func(label string, tone tone) core.Node {
 		return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 3,
-				Background: toneColor(colors, tone)}},
-			core.Text{Content: label, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+			core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(9), CornerRadius: 3,
+				Background: toneColor(tone)}},
+			core.Text{Content: label, Style: core.Style{Color: mutedInk, FontSize: 11}},
 		}}
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 14,
@@ -244,19 +459,20 @@ func legend(colors ui.Colors) core.Node {
 	}}
 }
 
-func projectCard(cx *core.Scope, colors ui.Colors, item func() ProjectInfo) core.Node {
+func projectCard(cx *core.Scope, item func() ProjectInfo) core.Node {
 	id := item().ID
 	open := core.NewSignal(cx, false)
-	return core.View{TestID: fmt.Sprintf("project-%d", id), Style: cardStyle(colors), Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 12,
-			JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignStart}, Children: []core.Node{
-			core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 3}, Children: []core.Node{
-				ui.Link{Text: item().FullName, Href: "https://github.com/" + item().FullName,
-					TestID: fmt.Sprintf("project-name-%d", id),
-					Style: core.Style{FontSize: 16, FontWeight: core.FontWeightSemibold,
-						FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
-				core.Text{TestID: fmt.Sprintf("project-meta-%d", id),
-					ContentFunc: func() string {
+	return core.View{TestID: fmt.Sprintf("project-%d", id), Style: core.Style{Background: cardBG,
+		BorderWidth: 1, BorderColor: cardLine, CornerRadius: 18, Padding: core.All(18), Gap: 12},
+		Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 12,
+				JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignStart}, Children: []core.Node{
+				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 3}, Children: []core.Node{
+					ui.Link{Text: item().FullName, Href: "https://github.com/" + item().FullName,
+						TestID: fmt.Sprintf("project-name-%d", id),
+						Style: core.Style{Color: purple, FontSize: 16, FontWeight: core.FontWeightSemibold,
+							FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
+					core.Text{ContentFunc: func() string {
 						project := item()
 						meta := ""
 						if project.Archived {
@@ -266,78 +482,131 @@ func projectCard(cx *core.Scope, colors ui.Colors, item func() ProjectInfo) core
 							meta += "Disabled · "
 						}
 						if project.LastRun != nil {
-							meta += "last run " + relativeTime(project.LastRun.CreatedAt, time.Now())
+							meta += "last CI run " + relativeTime(project.LastRun.CreatedAt, time.Now())
 						} else {
-							meta += "no runs yet"
+							meta += "no CI runs yet"
 						}
 						return meta
-					},
-					Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+					}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+				}},
+				projectChip(item, id),
 			}},
-			projectChip(colors, item, id),
-		}},
-		projectStats(colors, item),
-		projectBars(colors, item),
-		projectAxis(colors, item),
-		ui.Collapsible{Open: open.Get, OnOpenChange: open.Set, Text: "Daily data",
-			TestID: fmt.Sprintf("daily-%d", id), Style: core.Style{Padding: core.Edges{Top: 4}},
-			Content: dailyTable(colors, item)},
-	}}
+			workflowList(item, id),
+			projectStats(item),
+			projectBars(item),
+			projectAxis(item),
+			ui.Collapsible{Open: open.Get, OnOpenChange: open.Set, Text: "Daily data",
+				TestID: fmt.Sprintf("daily-%d", id), Style: core.Style{Padding: core.Edges{Top: 2}},
+				Content: dailyTable(item)},
+		}}
 }
 
-func projectChip(colors ui.Colors, item func() ProjectInfo, id int64) core.Node {
-	return core.View{TestID: fmt.Sprintf("project-state-%d", id), Style: core.Style{Direction: core.Row,
-		AlignItems: core.AlignCenter, Gap: 7, Padding: core.Symmetric(4, 10), Background: colors.Inset(),
-		CornerRadius: 999, BorderWidth: 1, BorderColor: colors.Border()}, Children: []core.Node{
-		core.View{StyleFunc: func() core.Style {
-			return core.Style{Width: core.Pt(9), Height: core.Pt(9), CornerRadius: 5,
-				Background: toneColor(colors, projectTone(item().Stats24h))}
-		}},
-		core.Text{ContentFunc: func() string {
-			project := item()
-			if project.Stats24h.Total == 0 {
-				if project.Stats30d.Total > 0 {
+func projectChip(item func() ProjectInfo, id int64) core.Node {
+	return core.View{TestID: fmt.Sprintf("project-state-%d", id),
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 7,
+			Padding: core.Symmetric(4, 10), Background: cardLine, CornerRadius: 999}, Children: []core.Node{
+			core.View{StyleFunc: func() core.Style {
+				return core.Style{Width: core.Pt(9), Height: core.Pt(9), CornerRadius: 5,
+					Background: toneColor(projectTone(item().Stats))}
+			}},
+			core.Text{ContentFunc: func() string {
+				project := item()
+				if project.Stats.Total == 0 {
+					if len(project.Workflows) == 0 {
+						return "No CI workflows"
+					}
 					return "No recent runs"
 				}
-				return "No data"
-			}
-			return toneLabel(projectTone(project.Stats24h))
-		}, Style: ui.TypeCaption},
+				return toneLabel(projectTone(project.Stats))
+			}, Style: core.Style{Color: ink, FontSize: 11}},
+		}}
+}
+
+func workflowList(item func() ProjectInfo, id int64) core.Node {
+	list := core.Each(func() []WorkflowInfo { return item().Workflows },
+		func(workflow WorkflowInfo) int64 { return workflow.WorkflowID },
+		func(cx *core.Scope, workflow func() WorkflowInfo, _ func() int) core.Node {
+			return core.View{TestID: fmt.Sprintf("workflow-%d-%d", id, workflow().WorkflowID),
+				Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10,
+					Padding: core.Symmetric(8, 12), Background: pageBG, CornerRadius: 10},
+				Children: []core.Node{
+					core.View{StyleFunc: func() core.Style {
+						status := ""
+						if workflow().LastRun != nil {
+							status = workflow().LastRun.Conclusion
+						}
+						return core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4,
+							Background: toneColor(conclusionTone(status))}
+					}},
+					core.Text{ContentFunc: func() string {
+						if name := workflow().Name; name != "" {
+							return name
+						}
+						return workflow().Path
+					}, Style: core.Style{Color: ink, FontSize: 13, FontWeight: core.FontWeightSemibold}},
+					core.Text{ContentFunc: func() string {
+						workflowInfo := workflow()
+						if workflowInfo.Stats.Total == 0 {
+							if workflowInfo.LastRun == nil {
+								return "No runs"
+							}
+							return "No runs in window · last " + relativeTime(workflowInfo.LastRun.CreatedAt, time.Now())
+						}
+						if workflowInfo.LastRun == nil {
+							return "No runs"
+						}
+						return conclusionLabel(workflowInfo.LastRun.Conclusion)
+					}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+					core.Text{ContentFunc: func() string {
+						stats := workflow().Stats
+						return formatRate(stats.SuccessRate) + " · " + formatCount(stats.Total) + " runs · " +
+							formatDuration(stats.P50Seconds)
+					}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+				}}
+		})
+	empty := core.Show{When: func() bool { return len(item().Workflows) == 0 },
+		Then: func(cx *core.Scope) core.Node {
+			return core.Text{Content: "No CI workflows detected for this project.",
+				Style: core.Style{Color: mutedInk, FontSize: 11}}
+		}}
+	return core.View{Style: core.Style{Gap: 6}, Children: []core.Node{
+		core.Text{Content: "CI workflows", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		core.View{Style: core.Style{Gap: 6}, Children: []core.Node{empty, list}},
 	}}
 }
 
-func projectStats(colors ui.Colors, item func() ProjectInfo) core.Node {
+func projectStats(item func() ProjectInfo) core.Node {
 	stat := func(label string, value func() string) core.Node {
 		return core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(150), MinWidth: core.Pt(120), Gap: 2},
 			Children: []core.Node{
-				core.Text{Content: label, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
-				core.Text{ContentFunc: value, Style: core.Style{FontSize: 17, FontWeight: core.FontWeightSemibold}},
+				core.Text{Content: label, Style: core.Style{Color: mutedInk, FontSize: 10}},
+				core.Text{ContentFunc: value, Style: core.Style{Color: ink, FontSize: 17, FontWeight: core.FontWeightSemibold}},
 			}}
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 12}, Children: []core.Node{
-		stat("Success · 30d", func() string { return formatRate(item().Stats30d.SuccessRate) }),
-		stat("Runs · 30d", func() string { return formatCount(item().Stats30d.Total) }),
-		stat("P50 duration", func() string { return formatDuration(item().Stats30d.P50Seconds) }),
-		stat("P95 duration", func() string { return formatDuration(item().Stats30d.P95Seconds) }),
+		stat("Success", func() string { return formatRate(item().Stats.SuccessRate) }),
+		stat("Runs", func() string { return formatCount(item().Stats.Total) }),
+		stat("Avg duration", func() string { return formatDuration(item().Stats.AverageSeconds) }),
+		stat("P95 duration", func() string { return formatDuration(item().Stats.P95Seconds) }),
 	}}
 }
 
-func projectBars(colors ui.Colors, item func() ProjectInfo) core.Node {
+func projectBars(item func() ProjectInfo) core.Node {
 	bars := core.Each(func() []DayBucket { return item().Daily },
 		func(day DayBucket) string { return day.Date },
 		func(cx *core.Scope, day func() DayBucket, _ func() int) core.Node {
 			return core.View{Role: core.RoleImage, Label: barLabel(day()),
 				StyleFunc: func() core.Style {
 					d := day()
-					return core.Style{Width: core.Pt(6), FlexGrow: 1, MinWidth: core.Pt(2), Height: core.Pt(26),
-						CornerRadius: 4, Background: toneColor(colors, dailyTone(d.SuccessRate, d.Total))}
+					return core.Style{Width: core.Pt(6), FlexGrow: 1, MinWidth: core.Pt(2), Height: core.Pt(24),
+						CornerRadius: 4, Background: barColor(dailyTone(d.SuccessRate, d.Total))}
 				}}
 		})
-	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(26), AlignItems: core.AlignStretch},
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(24), AlignItems: core.AlignStretch},
 		Children: []core.Node{bars}}
 }
 
-func projectAxis(colors ui.Colors, item func() ProjectInfo) core.Node {
+func projectAxis(item func() ProjectInfo) core.Node {
 	return core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
 		core.Text{ContentFunc: func() string {
 			days := item().Daily
@@ -345,18 +614,18 @@ func projectAxis(colors ui.Colors, item func() ProjectInfo) core.Node {
 				return ""
 			}
 			return formatDay(days[0].Date)
-		}, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+		}, Style: core.Style{Color: mutedInk, FontSize: 10}},
 		core.Text{ContentFunc: func() string {
 			days := item().Daily
 			if len(days) == 0 {
 				return ""
 			}
 			return formatDay(days[len(days)-1].Date)
-		}, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+		}, Style: core.Style{Color: mutedInk, FontSize: 10}},
 	}}
 }
 
-func dailyTable(colors ui.Colors, item func() ProjectInfo) core.Node {
+func dailyTable(item func() ProjectInfo) core.Node {
 	columns := []column{
 		{title: "Day", grow: 1},
 		{title: "Runs", grow: 0.8, right: true},
@@ -367,67 +636,28 @@ func dailyTable(colors ui.Colors, item func() ProjectInfo) core.Node {
 	rows := core.Each(func() []DayBucket { return item().Daily },
 		func(day DayBucket) string { return day.Date },
 		func(cx *core.Scope, day func() DayBucket, _ func() int) core.Node {
-			return dataRow(colors, []core.Node{
-				cell(colors, columns[0], func() string { return formatDay(day().Date) }, true),
-				cell(colors, columns[1], func() string { return strconv.Itoa(day().Total) }, true),
-				cell(colors, columns[2], func() string { return strconv.Itoa(day().Success) }, false),
-				cell(colors, columns[3], func() string { return strconv.Itoa(day().Failure) }, false),
-				cell(colors, columns[4], func() string { return formatRate(day().SuccessRate) }, false),
+			return dataRow([]core.Node{
+				cell(columns[0], func() string { return formatDay(day().Date) }, true),
+				cell(columns[1], func() string { return strconv.Itoa(day().Total) }, false),
+				cell(columns[2], func() string { return strconv.Itoa(day().Success) }, false),
+				cell(columns[3], func() string { return strconv.Itoa(day().Failure) }, false),
+				cell(columns[4], func() string { return formatRate(day().SuccessRate) }, false),
 			})
 		})
-	return core.View{Children: []core.Node{headerRow(colors, columns), rows}}
+	return core.View{Children: []core.Node{headerRow(columns), rows}}
 }
 
-func runsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState]) core.Node {
-	columns := []column{
-		{title: "When", grow: 1.0},
-		{title: "Project", grow: 1.6},
-		{title: "Workflow", grow: 1.7},
-		{title: "Branch", grow: 1.2},
-		{title: "Result", grow: 1.0},
-		{title: "Duration", grow: 0.7, right: true},
-	}
-	runs := func() []RunInfo {
-		current := state.Get()
-		if current.snapshot == nil {
-			return nil
-		}
-		return current.snapshot.Runs
-	}
-	rows := core.Each(runs, func(run RunInfo) string { return run.Project + "/" + strconv.FormatInt(run.RunID, 10) },
-		func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
-			workflow := item().Workflow
-			if workflow == "" {
-				workflow = "(unnamed workflow)"
-			}
-			return dataRow(colors, []core.Node{
-				cell(colors, columns[0], func() string { return relativeTime(item().CreatedAt, time.Now()) }, true),
-				cell(colors, columns[1], func() string { return item().Project }, false),
-				ui.Link{Text: workflow, Href: item().HTMLURL,
-					Style: core.Style{FlexGrow: columns[2].grow, MinWidth: core.Pt(0)}},
-				codeCell(colors, columns[3], func() string { return item().Branch }),
-				resultCell(colors, columns[4], func() string { return item().Conclusion }),
-				cell(colors, columns[5], func() string {
-					duration := item().DurationSec
-					return formatDuration(&duration)
-				}, false),
-			})
-		})
-	return section(colors, "Recent runs", "Latest 20 runs across all projects",
-		tableScroll(colors, 720, 860, headerRow(colors, columns), rows))
-}
-
-func syncsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState]) core.Node {
+func syncsSection(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	columns := []column{
 		{title: "When", grow: 1.2},
-		{title: "Target", grow: 1.8},
+		{title: "Target", grow: 1.7},
+		{title: "Workflow", grow: 1.2},
 		{title: "Kind", grow: 0.8},
 		{title: "Status", grow: 1.0},
 		{title: "Pages", grow: 0.6, right: true},
 		{title: "Requests", grow: 0.7, right: true},
 		{title: "Seen", grow: 0.7, right: true},
 		{title: "New", grow: 0.6, right: true},
-		{title: "Updated", grow: 0.7, right: true},
 		{title: "Duration", grow: 0.7, right: true},
 		{title: "Error", grow: 1.4},
 	}
@@ -447,24 +677,28 @@ func syncsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState
 			kind := "Runs"
 			if item().Kind == "discovery" {
 				kind = "Discovery"
+			} else if item().Kind == "workflows" {
+				kind = "Workflows"
+			} else if item().Kind == "workflow" {
+				kind = "Workflow"
 			}
-			return dataRow(colors, []core.Node{
-				cell(colors, columns[0], func() string { return formatTimestamp(item().At) }, true),
-				cell(colors, columns[1], func() string { return target }, false),
-				cell(colors, columns[2], func() string { return kind }, false),
-				statusCell(colors, columns[3], func() string { return item().Status }),
-				cell(colors, columns[4], func() string { return strconv.Itoa(item().Pages) }, false),
-				cell(colors, columns[5], func() string { return strconv.Itoa(item().Requests) }, false),
-				cell(colors, columns[6], func() string { return strconv.Itoa(item().RunsSeen) }, false),
-				cell(colors, columns[7], func() string { return strconv.Itoa(item().RunsInserted) }, false),
-				cell(colors, columns[8], func() string { return strconv.Itoa(item().RunsUpdated) }, false),
-				cell(colors, columns[9], func() string {
+			return dataRow([]core.Node{
+				cell(columns[0], func() string { return formatTimestamp(item().At) }, true),
+				cell(columns[1], func() string { return target }, false),
+				cell(columns[2], func() string { return item().Workflow }, true),
+				cell(columns[3], func() string { return kind }, true),
+				statusCell(columns[4], func() string { return item().Status }),
+				cell(columns[5], func() string { return strconv.Itoa(item().Pages) }, false),
+				cell(columns[6], func() string { return strconv.Itoa(item().Requests) }, false),
+				cell(columns[7], func() string { return strconv.Itoa(item().RunsSeen) }, false),
+				cell(columns[8], func() string { return strconv.Itoa(item().RunsInserted) }, false),
+				cell(columns[9], func() string {
 					if item().DurationMS <= 0 {
 						return "—"
 					}
 					return fmt.Sprintf("%d ms", item().DurationMS)
-				}, false),
-				cell(colors, columns[10], func() string {
+				}, true),
+				cell(columns[10], func() string {
 					if item().Error == "" {
 						return "—"
 					}
@@ -472,18 +706,17 @@ func syncsSection(cx *core.Scope, colors ui.Colors, state *core.Signal[viewState
 				}, true),
 			})
 		})
-	return section(colors, "Ingestion health", "Pull attempts, page budget, and stored rows",
-		tableScroll(colors, 380, 1040, headerRow(colors, columns), rows))
-}
-
-func section(colors ui.Colors, title, subtitle string, content core.Node) core.Node {
 	return core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
 		core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
 			AlignItems: core.AlignCenter, Gap: 12}, Children: []core.Node{
-			core.Text{Content: title, Style: core.Style{FontSize: 18, FontWeight: core.FontWeightSemibold}},
-			core.Text{Content: subtitle, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+			core.Text{Content: "Ingestion health", Style: cardTitle()},
+			core.Text{Content: "Pull attempts, page budget, and stored rows",
+				Style: core.Style{Color: mutedInk, FontSize: 11}},
 		}},
-		core.View{Style: cardStyle(colors), Children: []core.Node{content}},
+		core.View{Style: core.Style{Background: cardBG, BorderWidth: 1, BorderColor: cardLine,
+			CornerRadius: 18, Padding: core.All(16)}, Children: []core.Node{
+			tableScroll(360, 1080, headerRow(columns), rows),
+		}},
 	}}
 }
 
@@ -493,96 +726,113 @@ type column struct {
 	right bool
 }
 
-func headerRow(colors ui.Colors, columns []column) core.Node {
+func headerRow(columns []column) core.Node {
 	cells := make([]core.Node, len(columns))
 	for i, col := range columns {
 		cells[i] = core.Text{Content: col.title, MaxLines: 1,
-			Style: ui.TypeCaption.Merge(core.Style{FlexGrow: col.grow, MinWidth: core.Pt(0),
-				FontWeight: core.FontWeightMedium, TextAlign: alignOf(col.right)}),
-			StyleFunc: ui.Colored(colors.Muted)}
+			Style: core.Style{Color: mutedInk, FontSize: 10, FlexGrow: col.grow, MinWidth: core.Pt(0),
+				FontWeight: core.FontWeightMedium, TextAlign: alignOf(col.right)}}
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 8, Padding: core.Symmetric(6, 0),
-		Borders: core.Edges{Bottom: 1}, BorderColor: colors.Line()}, Children: cells}
+		Borders: core.Edges{Bottom: 1}, BorderColor: cardLine}, Children: cells}
 }
 
-func dataRow(colors ui.Colors, cells []core.Node) core.Node {
+func dataRow(cells []core.Node) core.Node {
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 8, Padding: core.Symmetric(7, 0),
-		Borders: core.Edges{Bottom: 1}, BorderColor: colors.Line()}, Children: cells}
+		Borders: core.Edges{Bottom: 1}, BorderColor: cardLine}, Children: cells}
 }
 
-func cell(colors ui.Colors, col column, value func() string, muted bool) core.Node {
-	color := colors.Text
+func cell(col column, value func() string, muted bool) core.Node {
+	color := ink
 	if muted {
-		color = colors.Muted
+		color = mutedInk
 	}
 	return core.Text{ContentFunc: value, MaxLines: 1,
-		Style:     ui.TypeBody.Merge(core.Style{FlexGrow: col.grow, MinWidth: core.Pt(0), TextAlign: alignOf(col.right)}),
-		StyleFunc: ui.Colored(color)}
+		Style: core.Style{Color: color, FontSize: 12, FlexGrow: col.grow, MinWidth: core.Pt(0),
+			TextAlign: alignOf(col.right)}}
 }
 
-func codeCell(colors ui.Colors, col column, value func() string) core.Node {
-	return core.Text{ContentFunc: value, MaxLines: 1,
-		Style:     ui.TypeCode.Merge(core.Style{FlexGrow: col.grow, MinWidth: core.Pt(0), TextAlign: alignOf(col.right)}),
-		StyleFunc: ui.Colored(colors.Muted)}
-}
-
-func resultCell(colors ui.Colors, col column, conclusion func() string) core.Node {
+func statusCell(col column, status func() string) core.Node {
 	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6,
 		FlexGrow: col.grow, MinWidth: core.Pt(0)}, Children: []core.Node{
 		core.View{StyleFunc: func() core.Style {
 			return core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4,
-				Background: toneColor(colors, conclusionTone(conclusion()))}
+				Background: toneColor(syncTone(status()))}
 		}},
-		core.Text{ContentFunc: func() string { return conclusionLabel(conclusion()) }, MaxLines: 1, Style: ui.TypeBody},
+		core.Text{ContentFunc: func() string { return syncLabel(status()) }, MaxLines: 1,
+			Style: core.Style{Color: ink, FontSize: 12}},
 	}}
 }
 
-func statusCell(colors ui.Colors, col column, status func() string) core.Node {
-	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6,
-		FlexGrow: col.grow, MinWidth: core.Pt(0)}, Children: []core.Node{
-		core.View{StyleFunc: func() core.Style {
-			return core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4,
-				Background: toneColor(colors, syncTone(status()))}
-		}},
-		core.Text{ContentFunc: func() string { return syncLabel(status()) }, MaxLines: 1, Style: ui.TypeBody},
-	}}
-}
-
-func tableScroll(colors ui.Colors, height, minWidth core.Points, header, rows core.Node) core.Node {
+func tableScroll(height, minWidth core.Points, header, rows core.Node) core.Node {
 	return ui.ScrollView{Horizontal: true, Style: core.Style{Height: core.Pt(height)},
+		EdgeColor: func() core.Color { return cardBG },
 		Children: []core.Node{
 			core.View{Style: core.Style{MinWidth: core.Pt(minWidth)}, Children: []core.Node{header, rows}},
 		}}
 }
 
-func pageFooter(colors ui.Colors) core.Node {
-	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
-		Gap: 16, Padding: core.Edges{Top: 16}, Borders: core.Edges{Top: 1}, BorderColor: colors.Border()},
-		Children: []core.Node{
-			core.Text{Content: "Source: GitHub Actions REST API · public repositories only",
-				Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
-			core.Text{Content: "All times UTC", Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Muted)},
+func waiting(cx *core.Scope, state *core.Signal[viewState], load func()) core.Node {
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		current := state.Get()
+		if current.err == "" {
+			return core.View{Style: core.Style{AlignItems: core.AlignCenter, Padding: core.All(60), Gap: 8}, Children: []core.Node{
+				core.Text{Content: "Loading CI status…", Style: core.Style{Color: mutedInk, FontSize: 14}},
+			}}
+		}
+		return core.View{Style: darkCard(), Children: []core.Node{
+			core.Text{Content: "Unable to load CI status", TestID: "error-title",
+				Style: core.Style{Color: ink, FontSize: 18, FontWeight: core.FontWeightSemibold}},
+			core.Text{Content: current.err, TestID: "error", Style: core.Style{Color: mutedInk, FontSize: 12}},
+			ui.Button{Text: "Retry", OnPress: load, Variant: ui.ButtonSecondary, Style: core.Style{AlignSelf: core.AlignStart}},
 		}}
+	})
 }
 
-func cardStyle(colors ui.Colors) core.Style {
-	return core.Style{Background: colors.Surface(), Color: colors.Text(), Padding: core.All(18), Gap: 12,
-		BorderWidth: 1, BorderColor: colors.Border(), CornerRadius: 12}
+func refreshAlert(state *core.Signal[viewState], load func()) core.Node {
+	return core.View{Style: core.Style{Background: cardBG, BorderWidth: 1, BorderColor: orange,
+		CornerRadius: 14, Padding: core.All(16), Gap: 8}, Children: []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5, Background: orange}},
+			core.Text{Content: "Refresh failed", TestID: "refresh-error-title",
+				Style: core.Style{Color: ink, FontSize: 14, FontWeight: core.FontWeightSemibold}},
+		}},
+		core.Text{TestID: "refresh-error", ContentFunc: func() string { return state.Get().err },
+			Style: core.Style{Color: mutedInk, FontSize: 12}},
+		core.Text{Content: "Showing the last successful data.", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		ui.Button{Text: "Retry", OnPress: load, Variant: ui.ButtonSecondary, Style: core.Style{AlignSelf: core.AlignStart}},
+	}}
 }
 
-func toneColor(colors ui.Colors, t tone) core.Color {
+func darkCard() core.Style {
+	return core.Style{Background: cardBG, BorderWidth: 1, BorderColor: cardLine, Padding: core.All(18), CornerRadius: 18, Gap: 12}
+}
+
+func cardTitle() core.Style {
+	return core.Style{Color: ink, FontSize: 18, FontWeight: core.FontWeightSemibold}
+}
+
+func mutedText() core.Style {
+	return core.Style{Color: mutedInk, FontSize: 12}
+}
+
+func toneColor(t tone) core.Color {
 	switch t {
 	case toneGood:
-		return statusGood
+		return green
 	case toneWarning:
-		return statusWarning
+		return yellow
 	case toneCritical:
-		return statusCritical
+		return orange
 	case toneNeutral:
-		return colors.Muted()
+		return mutedInk
 	default:
-		return colors.Inset()
+		return core.RGB(0x2a2334)
 	}
+}
+
+func barColor(t tone) core.Color {
+	return toneColor(t)
 }
 
 func overallTone(overall string) tone {
@@ -598,17 +848,50 @@ func overallTone(overall string) tone {
 	}
 }
 
-func overallCopy(overall string) (string, string) {
+func overallTitle(overall string) string {
 	switch overall {
 	case "operational":
-		return "All systems operational", "CI runs are completing normally."
+		return "All Systems Operational"
 	case "degraded":
-		return "Partial degradation", "Some CI runs are failing across projects."
+		return "Partial Degradation"
 	case "outage":
-		return "Major outage", "CI is failing across most projects."
+		return "Major Outage"
 	default:
-		return "Awaiting data", "No completed runs have been ingested yet."
+		return "Awaiting Data"
 	}
+}
+
+func windowLabel(days int) string {
+	switch days {
+	case 1:
+		return "24h"
+	case 7:
+		return "7d"
+	default:
+		return "30d"
+	}
+}
+
+func branchLabel(run RunInfo) string {
+	if run.Branch != "" {
+		return run.Branch
+	}
+	if run.SHA != "" {
+		return shortSHA(run.SHA)
+	}
+	return "unknown branch"
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func runDuration(run RunInfo) *int64 {
+	seconds := run.DurationSec
+	return &seconds
 }
 
 func alignOf(right bool) core.TextAlign {
@@ -616,6 +899,10 @@ func alignOf(right bool) core.TextAlign {
 		return core.TextAlignEnd
 	}
 	return core.TextAlignStart
+}
+
+func codeFont() string {
+	return ui.Mono
 }
 
 func barLabel(day DayBucket) string {

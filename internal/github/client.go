@@ -82,9 +82,47 @@ func (c *HTTPClient) ListOrgRepos(ctx context.Context, org string) ([]Repo, erro
 	return repos, nil
 }
 
-// ListRuns returns one page of workflow runs, newest first.
-func (c *HTTPClient) ListRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error) {
-	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/actions/runs"
+// GetRepo returns the repository fields ingestion needs.
+func (c *HTTPClient) GetRepo(ctx context.Context, owner, repo string) (*RepoInfo, error) {
+	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
+	var info RepoInfo
+	if _, err := c.doJSON(ctx, path, nil, "", &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// ListWorkflows returns the workflows of a repository, up to ten pages.
+func (c *HTTPClient) ListWorkflows(ctx context.Context, owner, repo string) ([]Workflow, error) {
+	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/actions/workflows"
+	var workflows []Workflow
+	for page := 1; page <= maxOrgPages; page++ {
+		q := url.Values{
+			"per_page": {strconv.Itoa(perPage)},
+			"page":     {strconv.Itoa(page)},
+		}
+		var batch struct {
+			Workflows []Workflow `json:"workflows"`
+		}
+		if _, err := c.doJSON(ctx, path, q, "", &batch); err != nil {
+			return nil, err
+		}
+		workflows = append(workflows, batch.Workflows...)
+		if len(batch.Workflows) < perPage {
+			break
+		}
+	}
+	return workflows, nil
+}
+
+// ListWorkflowRuns returns one page of runs for one workflow, newest first.
+func (c *HTTPClient) ListWorkflowRuns(ctx context.Context, owner, repo string, workflowID int64, opts ListRunsOptions) (*RunsPage, error) {
+	path := fmt.Sprintf("/repos/%s/%s/actions/workflows/%d/runs",
+		url.PathEscape(owner), url.PathEscape(repo), workflowID)
+	return c.listRuns(ctx, path, opts)
+}
+
+func (c *HTTPClient) listRuns(ctx context.Context, path string, opts ListRunsOptions) (*RunsPage, error) {
 	q := url.Values{
 		"per_page": {strconv.Itoa(perPage)},
 		"page":     {strconv.Itoa(opts.Page)},

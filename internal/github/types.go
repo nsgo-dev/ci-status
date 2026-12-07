@@ -14,10 +14,27 @@ type Repo struct {
 	PushedAt *time.Time `json:"pushed_at"`
 }
 
+// RepoInfo is the repository fields ingestion needs.
+type RepoInfo struct {
+	DefaultBranch string `json:"default_branch"`
+}
+
+// Workflow is one GitHub Actions workflow of a repository.
+type Workflow struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	State string `json:"state"`
+}
+
 // RunPayload is one workflow run from the runs listing.
 type RunPayload struct {
 	ID           int64           `json:"id"`
+	WorkflowID   int64           `json:"workflow_id"`
 	Name         string          `json:"name"`
+	Path         string          `json:"path"`
+	DisplayTitle string          `json:"display_title"`
+	HeadSHA      string          `json:"head_sha"`
 	Event        string          `json:"event"`
 	HeadBranch   string          `json:"head_branch"`
 	Status       string          `json:"status"`
@@ -77,6 +94,8 @@ func (p *JobsPage) RawJSON() ([]byte, error) {
 // Client is the subset of the GitHub API used by ingestion.
 type Client interface {
 	ListOrgRepos(ctx context.Context, org string) ([]Repo, error)
-	ListRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error)
+	GetRepo(ctx context.Context, owner, repo string) (*RepoInfo, error)
+	ListWorkflows(ctx context.Context, owner, repo string) ([]Workflow, error)
+	ListWorkflowRuns(ctx context.Context, owner, repo string, workflowID int64, opts ListRunsOptions) (*RunsPage, error)
 	ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error)
 }

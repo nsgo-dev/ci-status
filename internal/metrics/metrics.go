@@ -11,13 +11,16 @@ import (
 
 // WindowStats is the aggregate of a set of runs.
 type WindowStats struct {
-	Total       int      `json:"total"`
-	Success     int      `json:"success"`
-	Failure     int      `json:"failure"`
-	Other       int      `json:"other"`
-	SuccessRate *float64 `json:"success_rate"`
-	P50Seconds  *int64   `json:"p50_s"`
-	P95Seconds  *int64   `json:"p95_s"`
+	Total          int      `json:"total"`
+	Success        int      `json:"success"`
+	Failure        int      `json:"failure"`
+	Other          int      `json:"other"`
+	SuccessRate    *float64 `json:"success_rate"`
+	AverageSeconds *int64   `json:"average_s"`
+	P50Seconds     *int64   `json:"p50_s"`
+	P95Seconds     *int64   `json:"p95_s"`
+	MaxSeconds     *int64   `json:"max_s"`
+	MaxWorkflow    string   `json:"max_workflow"`
 }
 
 // DayBucket is one UTC day of run counts.
@@ -49,6 +52,9 @@ func IsFailure(conclusion string) bool {
 func Summarize(rows []model.MetricRow) WindowStats {
 	var stats WindowStats
 	var durations []int64
+	var sum int64
+	maxSeconds := int64(0)
+	maxWorkflow := ""
 	for _, row := range rows {
 		if row.Status != "completed" {
 			continue
@@ -62,8 +68,13 @@ func Summarize(rows []model.MetricRow) WindowStats {
 		default:
 			stats.Other++
 		}
-		if row.DurationSec > 0 {
+		if row.DurationSec > 0 && (IsSuccess(row.Conclusion) || IsFailure(row.Conclusion)) {
 			durations = append(durations, row.DurationSec)
+			sum += row.DurationSec
+			if row.DurationSec > maxSeconds {
+				maxSeconds = row.DurationSec
+				maxWorkflow = row.Workflow
+			}
 		}
 	}
 	if denom := stats.Success + stats.Failure; denom > 0 {
@@ -71,10 +82,14 @@ func Summarize(rows []model.MetricRow) WindowStats {
 		stats.SuccessRate = &rate
 	}
 	if len(durations) > 0 {
+		average := sum / int64(len(durations))
 		p50 := Percentile(durations, 0.50)
 		p95 := Percentile(durations, 0.95)
+		stats.AverageSeconds = &average
 		stats.P50Seconds = &p50
 		stats.P95Seconds = &p95
+		stats.MaxSeconds = &maxSeconds
+		stats.MaxWorkflow = maxWorkflow
 	}
 	return stats
 }
