@@ -106,6 +106,7 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 		"text:Duration & trend",
 		"id:recent-trend",
 		"id:delta-9",
+		"id:clock",
 	} {
 		if !app.Exists(selector) {
 			t.Errorf("missing %s", selector)
@@ -116,9 +117,10 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 	}
 	app.Press(`label:Duration & trend`)
 	for _, selector := range []string{
-		"text:Daily median duration",
-		"text:Components · median job duration",
-		"text:Latest run jobs",
+		"text:DURATION // 30D",
+		"id:dot-matrix",
+		"text:COMPONENTS // MEDIAN JOB",
+		"text:LATEST RUN // JOBS",
 		"text:test",
 	} {
 		if !app.Exists(selector) {

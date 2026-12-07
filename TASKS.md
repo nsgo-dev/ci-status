@@ -314,7 +314,7 @@ scope.
 
 ## CI-006 — Dot-matrix duration timeline with a scan pulse
 
-- Status: In Progress
+- Status: Done (PR #6)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -349,9 +349,15 @@ restyle of the page.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` exit 0 in 3.1 s
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Verified the dot matrix,
+  scan pulse, live clock, reduced-motion path, and 1440/375/dark rendering.
+  Commands and results are recorded in PR #6. No follow-up rounds.

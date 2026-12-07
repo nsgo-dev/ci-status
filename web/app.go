@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -44,6 +45,13 @@ func main() {
 func Root(cx *core.Scope, source Source) core.Node {
 	state := core.NewSignal(cx, viewState{loading: true})
 	window := core.NewSignal(cx, 1)
+	clock := core.NewSignal(cx, time.Now())
+	var tickClock func()
+	tickClock = func() {
+		clock.Set(time.Now())
+		cx.AfterFunc(time.Second, tickClock)
+	}
+	cx.AfterFunc(time.Second, tickClock)
 
 	var load func()
 	load = func() {
@@ -80,7 +88,7 @@ func Root(cx *core.Scope, source Source) core.Node {
 						Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(1320), AlignSelf: core.AlignCenter,
 							Padding: core.Symmetric(26, 22), Gap: 18},
 						Children: []core.Node{
-							header(state, window, load),
+							header(state, window, load, clock),
 							core.Show{
 								When: func() bool { return state.Get().snapshot != nil },
 								Then: func(cx *core.Scope) core.Node { return dashboard(cx, state, load) },
@@ -94,7 +102,7 @@ func Root(cx *core.Scope, source Source) core.Node {
 	}
 }
 
-func header(state *core.Signal[viewState], window *core.Signal[int], load func()) core.Node {
+func header(state *core.Signal[viewState], window *core.Signal[int], load func(), clock *core.Signal[time.Time]) core.Node {
 	chip := func(label string) core.Node {
 		return core.View{Style: core.Style{Padding: core.Symmetric(6, 12), Background: cardBG,
 			CornerRadius: 999, BorderWidth: 1, BorderColor: cardLine}, Children: []core.Node{
@@ -114,6 +122,9 @@ func header(state *core.Signal[viewState], window *core.Signal[int], load func()
 					chip("CI workflows only"),
 				}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14}, Children: []core.Node{
+				core.Text{TestID: "clock",
+					ContentFunc: func() string { return "UTC " + clock.Get().UTC().Format("15:04:05") },
+					Style:       core.Style{Color: mutedInk, FontSize: 11, FontFamily: ui.Mono}},
 				core.Text{TestID: "updated",
 					ContentFunc: func() string {
 						current := state.Get()
@@ -269,6 +280,7 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 		}
 		return runs
 	}
+	pulse := newScanPulse(cx)
 	rows := core.Each(listRuns, func(run RunInfo) string {
 		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
 	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
@@ -277,7 +289,7 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	return core.View{Style: darkCard(), Children: []core.Node{
 		core.Text{Content: "Recent CI Executions", Style: cardTitle()},
 		core.Text{Content: "Duration of the latest 30 completed runs · oldest to newest", Style: mutedText()},
-		durationStrip(allRuns),
+		durationStrip(allRuns, pulse),
 		core.Show{When: func() bool { return len(listRuns()) == 0 },
 			Then: func(cx *core.Scope) core.Node {
 				return core.Text{Content: "No CI runs have been ingested yet.", Style: mutedText()}
@@ -286,7 +298,7 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	}}
 }
 
-func durationStrip(runs func() []RunInfo) core.Node {
+func durationStrip(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
 	recent := func() []RunInfo {
 		all := runs()
 		if len(all) > 30 {
@@ -298,27 +310,8 @@ func durationStrip(runs func() []RunInfo) core.Node {
 		}
 		return ordered
 	}
-	bars := core.Each(recent, func(run RunInfo) string {
-		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
-	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
-		return core.View{Label: trendLabel(item()), StyleFunc: func() core.Style {
-			run := item()
-			height := core.Points(2)
-			background := core.RGB(0x2a2334)
-			if run.DurationSec > 0 {
-				max := maxRunDuration(runs())
-				if max > 0 {
-					height = 4 + core.Points(float32(run.DurationSec)/float32(max)*46)
-				}
-				background = toneColor(conclusionTone(run.Conclusion))
-			}
-			return core.Style{Width: core.Pt(5), FlexGrow: 1, MinWidth: core.Pt(2),
-				Height: core.Pt(height), Background: background, CornerRadius: 2}
-		}}
-	})
 	return core.View{TestID: "recent-trend", Style: core.Style{Gap: 4}, Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, Height: core.Pt(52), Gap: 2, AlignItems: core.AlignEnd},
-			Children: []core.Node{bars}},
+		runDotMatrix(recent, pulse),
 		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
 			core.Text{ContentFunc: func() string {
 				all := recent()
@@ -326,16 +319,95 @@ func durationStrip(runs func() []RunInfo) core.Node {
 					return ""
 				}
 				return relativeTime(all[0].CreatedAt, time.Now())
-			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+			}, Style: core.Style{Color: mutedInk, FontSize: 9, FontFamily: ui.Mono}},
 			core.Text{ContentFunc: func() string {
 				all := recent()
 				if len(all) == 0 {
 					return ""
 				}
 				return relativeTime(all[len(all)-1].CreatedAt, time.Now())
-			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+			}, Style: core.Style{Color: mutedInk, FontSize: 9, FontFamily: ui.Mono}},
 		}},
 	}}
+}
+
+func runDotMatrix(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
+	const levels = 8
+	columns := core.Each(runs, func(run RunInfo) string {
+		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
+	}, func(cx *core.Scope, item func() RunInfo, index func() int) core.Node {
+		dots := make([]core.Node, levels)
+		for slot := 0; slot < levels; slot++ {
+			slot := slot
+			dots[slot] = core.View{StyleFunc: func() core.Style {
+				run := item()
+				value := 0
+				if run.DurationSec > 0 {
+					max := maxRunDuration(runs())
+					if max > 0 {
+						value = dotLevel(float64(run.DurationSec), float64(max), levels)
+					}
+				}
+				alpha := float32(0.10)
+				if levels-slot <= value {
+					alpha = 0.88
+				}
+				if index() == pulse.Get()%30 {
+					alpha += 0.12
+					if alpha > 1 {
+						alpha = 1
+					}
+				}
+				return core.Style{Width: core.Pt(6), Height: core.Pt(6), CornerRadius: 3,
+					Background: core.RGBA(0xffffff, alpha),
+					Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
+						Properties: core.TransitionBackground}}
+			}}
+		}
+		return core.View{Label: trendLabel(item()), StyleFunc: func() core.Style {
+			background := core.RGBA(0xffffff, 0)
+			if index() == pulse.Get()%30 {
+				background = core.RGBA(0xffffff, 0.08)
+			}
+			return core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(6),
+				AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0), Background: background,
+				CornerRadius: 2, Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
+					Properties: core.TransitionBackground}}
+		}, Children: dots}
+	})
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
+		Children: []core.Node{columns}}
+}
+
+func newScanPulse(cx *core.Scope) *core.Signal[int] {
+	pulse := core.NewSignal(cx, 0)
+	if ui.ReduceMotion(cx) {
+		return pulse
+	}
+	var tick func()
+	tick = func() {
+		pulse.Update(func(n int) int {
+			if n >= 29 {
+				return 0
+			}
+			return n + 1
+		})
+		cx.AfterFunc(1200*time.Millisecond, tick)
+	}
+	cx.AfterFunc(1200*time.Millisecond, tick)
+	return pulse
+}
+
+func dotLevel(value, max float64, levels int) int {
+	if max <= 0 || value <= 0 {
+		return 0
+	}
+	scaled := math.Log1p(value) / math.Log1p(max)
+	level := 1 + int(scaled*float64(levels-1))
+	if level > levels {
+		level = levels
+	}
+	return level
 }
 
 func maxRunDuration(runs []RunInfo) int64 {
@@ -651,7 +723,7 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 						}},
 					ui.Collapsible{Open: open.Get, OnOpenChange: open.Set, Text: "Duration & trend",
 						Style:   core.Style{Padding: core.Edges{Left: 12}},
-						Content: durationPanel(workflow)},
+						Content: durationPanel(cx, workflow)},
 				}}
 		})
 	empty := core.Show{When: func() bool { return len(item().Workflows) == 0 },
@@ -665,26 +737,11 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 	}}
 }
 
-func durationPanel(workflow func() WorkflowInfo) core.Node {
-	trendBars := core.View{Style: core.Style{Direction: core.Row, Height: core.Pt(56), Gap: 2, AlignItems: core.AlignEnd},
-		Children: []core.Node{core.Each(func() []DurationDay { return workflow().DurationTrend },
-			func(day DurationDay) string { return day.Date },
-			func(cx *core.Scope, day func() DurationDay, _ func() int) core.Node {
-				return core.View{Label: durationLabel(day()), StyleFunc: func() core.Style {
-					d := day()
-					height := core.Points(2)
-					background := core.RGB(0x2a2334)
-					if d.P50Seconds != nil {
-						max := maxDuration(workflow().DurationTrend)
-						if max > 0 {
-							height = 4 + core.Points(float32(*d.P50Seconds)/float32(max)*52)
-						}
-						background = purple
-					}
-					return core.Style{Width: core.Pt(6), FlexGrow: 1, MinWidth: core.Pt(2),
-						Height: core.Pt(height), Background: background, CornerRadius: 2}
-				}}
-			})}}
+func durationPanel(cx *core.Scope, workflow func() WorkflowInfo) core.Node {
+	pulse := newScanPulse(cx)
+	dotMatrix := core.View{TestID: "dot-matrix", Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
+		Children: []core.Node{dayDotMatrix(func() []DurationDay { return workflow().DurationTrend }, pulse)}}
+
 	components := core.Each(func() []JobComponent { return workflow().Components },
 		func(component JobComponent) string { return component.Name },
 		func(cx *core.Scope, component func() JobComponent, _ func() int) core.Node {
@@ -722,8 +779,11 @@ func durationPanel(workflow func() WorkflowInfo) core.Node {
 		})
 	return core.View{Style: core.Style{Gap: 8, Padding: core.All(12), Background: cardBG,
 		BorderWidth: 1, BorderColor: cardLine, CornerRadius: 10}, Children: []core.Node{
-		core.Text{Content: "Daily median duration", Style: core.Style{Color: mutedInk, FontSize: 10}},
-		trendBars,
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
+			core.Text{Content: "DURATION // 30D", Style: core.Style{Color: mutedInk, FontSize: 9, FontFamily: ui.Mono}},
+			core.Text{Content: "MEDIAN · DOT HEIGHT", Style: core.Style{Color: mutedInk, FontSize: 9, FontFamily: ui.Mono}},
+		}},
+		dotMatrix,
 		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
 			core.Text{ContentFunc: func() string {
 				days := workflow().DurationTrend
@@ -740,11 +800,58 @@ func durationPanel(workflow func() WorkflowInfo) core.Node {
 				return formatDay(days[len(days)-1].Date)
 			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
 		}},
-		core.Text{Content: "Components · median job duration", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		core.Text{Content: "COMPONENTS // MEDIAN JOB", Style: core.Style{Color: mutedInk, FontSize: 10}},
 		components,
-		core.Text{Content: "Latest run jobs", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		core.Text{Content: "LATEST RUN // JOBS", Style: core.Style{Color: mutedInk, FontSize: 10}},
 		jobs,
 	}}
+}
+
+func dayDotMatrix(days func() []DurationDay, pulse *core.Signal[int]) core.Node {
+	const levels = 8
+	columns := core.Each(days, func(day DurationDay) string { return day.Date },
+		func(cx *core.Scope, day func() DurationDay, index func() int) core.Node {
+			dots := make([]core.Node, levels)
+			for slot := 0; slot < levels; slot++ {
+				slot := slot
+				dots[slot] = core.View{StyleFunc: func() core.Style {
+					d := day()
+					value := 0
+					if d.P50Seconds != nil {
+						max := maxDuration(days())
+						if max > 0 {
+							value = dotLevel(float64(*d.P50Seconds), float64(max), levels)
+						}
+					}
+					alpha := float32(0.10)
+					if levels-slot <= value {
+						alpha = 0.88
+					}
+					if index() == pulse.Get()%30 {
+						alpha += 0.12
+						if alpha > 1 {
+							alpha = 1
+						}
+					}
+					return core.Style{Width: core.Pt(6), Height: core.Pt(6), CornerRadius: 3,
+						Background: core.RGBA(0xffffff, alpha),
+						Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
+							Properties: core.TransitionBackground}}
+				}}
+			}
+			return core.View{Label: durationLabel(day()), StyleFunc: func() core.Style {
+				background := core.RGBA(0xffffff, 0)
+				if index() == pulse.Get()%30 {
+					background = core.RGBA(0xffffff, 0.08)
+				}
+				return core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(6),
+					AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0), Background: background,
+					CornerRadius: 2, Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
+						Properties: core.TransitionBackground}}
+			}, Children: dots}
+		})
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
+		Children: []core.Node{columns}}
 }
 
 func durationLabel(day DurationDay) string {
