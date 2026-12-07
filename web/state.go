@@ -186,7 +186,7 @@ func (c *HTTPClient) Load(ctx context.Context, days int) (Snapshot, error) {
 	var runs struct {
 		Runs []RunInfo `json:"runs"`
 	}
-	if err := c.get(ctx, "/api/runs?limit=20", &runs); err != nil {
+	if err := c.get(ctx, "/api/runs?limit=50", &runs); err != nil {
 		return Snapshot{}, err
 	}
 	var syncs struct {

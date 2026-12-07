@@ -38,6 +38,9 @@ func fixture() Snapshot {
 		}
 		daily[i] = DayBucket{Date: date, Total: 10, Success: 9, Failure: 1, SuccessRate: &rate}
 	}
+	older := RunInfo{RunID: 8, Project: "nsgo-dev/nsgo", Workflow: "Test", Title: "Fix: earlier change",
+		Status: "completed", Conclusion: "success", CreatedAt: now.Add(-20 * time.Minute),
+		DurationSec: 30, HTMLURL: "https://example.invalid/8"}
 	run := RunInfo{RunID: 9, Project: "nsgo-dev/nsgo", Workflow: "Test", Title: "Fix: memory leak",
 		SHA: "abc1234", PRNumber: ptrInt(42), Event: "pull_request", Branch: "codex/fix-leak",
 		Status: "completed", Conclusion: "success", CreatedAt: now.Add(-5 * time.Minute),
@@ -63,7 +66,7 @@ func fixture() Snapshot {
 		Status: StatusResponse{Overall: "operational", WindowDays: 1, Totals: stats,
 			IngestionHealthy: true, LastSync: &syncInfo, StoredRuns: 3003, Projects: 19, Workflows: 5},
 		Projects:  []ProjectInfo{project},
-		Runs:      []RunInfo{run},
+		Runs:      []RunInfo{run, older},
 		Syncs:     []SyncRow{sync},
 		FetchedAt: now,
 	}
@@ -101,10 +104,15 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 		"text:Fix: memory leak",
 		"text:Daily data",
 		"text:Duration & trend",
+		"id:recent-trend",
+		"id:delta-9",
 	} {
 		if !app.Exists(selector) {
 			t.Errorf("missing %s", selector)
 		}
+	}
+	if got := app.Find("id:delta-9").Text; !strings.Contains(got, "35s slower") {
+		t.Errorf("delta = %q", got)
 	}
 	app.Press(`label:Duration & trend`)
 	for _, selector := range []string{

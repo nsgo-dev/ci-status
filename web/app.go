@@ -255,24 +255,30 @@ func statCards(status StatusResponse) core.Node {
 }
 
 func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
-	runs := func() []RunInfo {
+	allRuns := func() []RunInfo {
 		current := state.Get()
 		if current.snapshot == nil {
 			return nil
 		}
-		if len(current.snapshot.Runs) > 8 {
-			return current.snapshot.Runs[:8]
-		}
 		return current.snapshot.Runs
 	}
-	rows := core.Each(runs, func(run RunInfo) string {
+	listRuns := func() []RunInfo {
+		runs := allRuns()
+		if len(runs) > 8 {
+			return runs[:8]
+		}
+		return runs
+	}
+	rows := core.Each(listRuns, func(run RunInfo) string {
 		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
 	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
-		return executionRow(cx, item)
+		return executionRow(cx, item, allRuns)
 	})
 	return core.View{Style: darkCard(), Children: []core.Node{
 		core.Text{Content: "Recent CI Executions", Style: cardTitle()},
-		core.Show{When: func() bool { return len(runs()) == 0 },
+		core.Text{Content: "Duration of the latest 30 completed runs · oldest to newest", Style: mutedText()},
+		durationStrip(allRuns),
+		core.Show{When: func() bool { return len(listRuns()) == 0 },
 			Then: func(cx *core.Scope) core.Node {
 				return core.Text{Content: "No CI runs have been ingested yet.", Style: mutedText()}
 			}},
@@ -280,7 +286,74 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	}}
 }
 
-func executionRow(cx *core.Scope, item func() RunInfo) core.Node {
+func durationStrip(runs func() []RunInfo) core.Node {
+	recent := func() []RunInfo {
+		all := runs()
+		if len(all) > 30 {
+			all = all[:30]
+		}
+		ordered := make([]RunInfo, len(all))
+		for i := range all {
+			ordered[len(all)-1-i] = all[i]
+		}
+		return ordered
+	}
+	bars := core.Each(recent, func(run RunInfo) string {
+		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
+	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
+		return core.View{Label: trendLabel(item()), StyleFunc: func() core.Style {
+			run := item()
+			height := core.Points(2)
+			background := core.RGB(0x2a2334)
+			if run.DurationSec > 0 {
+				max := maxRunDuration(runs())
+				if max > 0 {
+					height = 4 + core.Points(float32(run.DurationSec)/float32(max)*46)
+				}
+				background = toneColor(conclusionTone(run.Conclusion))
+			}
+			return core.Style{Width: core.Pt(5), FlexGrow: 1, MinWidth: core.Pt(2),
+				Height: core.Pt(height), Background: background, CornerRadius: 2}
+		}}
+	})
+	return core.View{TestID: "recent-trend", Style: core.Style{Gap: 4}, Children: []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, Height: core.Pt(52), Gap: 2, AlignItems: core.AlignEnd},
+			Children: []core.Node{bars}},
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
+			core.Text{ContentFunc: func() string {
+				all := recent()
+				if len(all) == 0 {
+					return ""
+				}
+				return relativeTime(all[0].CreatedAt, time.Now())
+			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+			core.Text{ContentFunc: func() string {
+				all := recent()
+				if len(all) == 0 {
+					return ""
+				}
+				return relativeTime(all[len(all)-1].CreatedAt, time.Now())
+			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+		}},
+	}}
+}
+
+func maxRunDuration(runs []RunInfo) int64 {
+	max := int64(0)
+	for _, run := range runs {
+		if run.DurationSec > max {
+			max = run.DurationSec
+		}
+	}
+	return max
+}
+
+func trendLabel(run RunInfo) string {
+	seconds := run.DurationSec
+	return formatTimestamp(run.CreatedAt) + ": " + run.Project + " " + run.Workflow + ", " + formatDuration(&seconds)
+}
+
+func executionRow(cx *core.Scope, item func() RunInfo, allRuns func() []RunInfo) core.Node {
 	return core.View{TestID: "execution-" + strconv.FormatInt(item().RunID, 10),
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
 			Padding: core.Symmetric(11, 0), Borders: core.Edges{Bottom: 1}, BorderColor: cardLine},
@@ -312,8 +385,19 @@ func executionRow(cx *core.Scope, item func() RunInfo) core.Node {
 				}, MaxLines: 1, Style: core.Style{Color: mutedInk, FontSize: 11, FontFamily: codeFont()}},
 			}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 16}, Children: []core.Node{
-				core.Text{ContentFunc: func() string { return formatDuration(runDuration(item())) },
-					Style: core.Style{Color: ink, FontSize: 12}},
+				core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 2}, Children: []core.Node{
+					core.Text{ContentFunc: func() string { return formatDuration(runDuration(item())) },
+						Style: core.Style{Color: ink, FontSize: 12}},
+					core.Text{TestID: "delta-" + strconv.FormatInt(item().RunID, 10),
+						ContentFunc: func() string {
+							text, _ := durationDelta(item(), allRuns())
+							return text
+						},
+						StyleFunc: func() core.Style {
+							_, color := durationDelta(item(), allRuns())
+							return core.Style{Color: color, FontSize: 9}
+						}},
+				}},
 				core.Text{ContentFunc: func() string { return relativeTime(item().CreatedAt, time.Now()) },
 					Style: core.Style{Color: mutedInk, FontSize: 12}},
 			}},
@@ -325,7 +409,7 @@ func ingestionCard(snapshot *Snapshot) core.Node {
 	synced := 0
 	now := time.Now()
 	for _, project := range snapshot.Projects {
-		if project.LastSync != nil && now.Sub(project.LastSync.At) <= 15*time.Minute {
+		if project.LastSync != nil && now.Sub(project.LastSync.At) <= 30*time.Minute {
 			synced++
 		}
 	}
@@ -343,7 +427,7 @@ func ingestionCard(snapshot *Snapshot) core.Node {
 				core.View{Style: core.Style{Height: core.Pt(10), CornerRadius: 5,
 					Width: core.Pct(float32(percent)), Background: ink}},
 			}},
-			core.Text{Content: fmt.Sprintf("%d of %d projects synced in the last 15m", synced, total),
+			core.Text{Content: fmt.Sprintf("%d of %d projects synced in the last 30m", synced, total),
 				Style: core.Style{Color: core.RGBA(0xffffff, 0.78), FontSize: 11}},
 		}}
 }
@@ -693,6 +777,39 @@ func componentWidth(component JobComponent, components []JobComponent) float32 {
 		median = *component.P50Seconds
 	}
 	return float32(median) / float32(max) * 100
+}
+
+func durationDelta(run RunInfo, runs []RunInfo) (string, core.Color) {
+	if run.DurationSec <= 0 {
+		return "", mutedInk
+	}
+	var previous *RunInfo
+	for i := range runs {
+		candidate := runs[i]
+		if candidate.Project != run.Project || candidate.Workflow != run.Workflow {
+			continue
+		}
+		if candidate.RunID == run.RunID || !candidate.CreatedAt.Before(run.CreatedAt) || candidate.DurationSec <= 0 {
+			continue
+		}
+		previous = &candidate
+		break
+	}
+	if previous == nil {
+		return "", mutedInk
+	}
+	delta := run.DurationSec - previous.DurationSec
+	if delta == 0 {
+		return "same as previous", mutedInk
+	}
+	amount := delta
+	if amount < 0 {
+		amount = -amount
+	}
+	if delta > 0 {
+		return "▲ " + formatDuration(&amount) + " slower", orange
+	}
+	return "▼ " + formatDuration(&amount) + " faster", green
 }
 
 func jobDurationLabel(job JobInfo) string {
