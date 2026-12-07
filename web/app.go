@@ -280,7 +280,8 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 		}
 		return runs
 	}
-	pulse := newScanPulse(cx)
+	reveal := core.NewSignal(cx, -1)
+	startReveal(cx, reveal)
 	rows := core.Each(listRuns, func(run RunInfo) string {
 		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
 	}, func(cx *core.Scope, item func() RunInfo, _ func() int) core.Node {
@@ -289,7 +290,7 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	return core.View{Style: darkCard(), Children: []core.Node{
 		core.Text{Content: "Recent CI Executions", Style: cardTitle()},
 		core.Text{Content: "Duration of the latest 30 completed runs · oldest to newest", Style: mutedText()},
-		durationStrip(allRuns, pulse),
+		durationStrip(allRuns, reveal),
 		core.Show{When: func() bool { return len(listRuns()) == 0 },
 			Then: func(cx *core.Scope) core.Node {
 				return core.Text{Content: "No CI runs have been ingested yet.", Style: mutedText()}
@@ -298,7 +299,7 @@ func executionsCard(cx *core.Scope, state *core.Signal[viewState]) core.Node {
 	}}
 }
 
-func durationStrip(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
+func durationStrip(runs func() []RunInfo, reveal *core.Signal[int]) core.Node {
 	recent := func() []RunInfo {
 		all := runs()
 		if len(all) > 30 {
@@ -311,7 +312,7 @@ func durationStrip(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
 		return ordered
 	}
 	return core.View{TestID: "recent-trend", Style: core.Style{Gap: 4}, Children: []core.Node{
-		runDotMatrix(recent, pulse),
+		runDotMatrix(recent, reveal),
 		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
 			core.Text{ContentFunc: func() string {
 				all := recent()
@@ -331,7 +332,7 @@ func durationStrip(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
 	}}
 }
 
-func runDotMatrix(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
+func runDotMatrix(runs func() []RunInfo, reveal *core.Signal[int]) core.Node {
 	const levels = 8
 	columns := core.Each(runs, func(run RunInfo) string {
 		return run.Project + "/" + strconv.FormatInt(run.RunID, 10)
@@ -348,14 +349,11 @@ func runDotMatrix(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
 						value = dotLevel(float64(run.DurationSec), float64(max), levels)
 					}
 				}
-				alpha := float32(0.10)
-				if levels-slot <= value {
-					alpha = 0.88
-				}
-				if index() == pulse.Get()%30 {
-					alpha += 0.12
-					if alpha > 1 {
-						alpha = 1
+				alpha := float32(0.02)
+				if index() <= reveal.Get() {
+					alpha = 0.10
+					if levels-slot <= value {
+						alpha = 0.88
 					}
 				}
 				return core.Style{Width: core.Pt(6), Height: core.Pt(6), CornerRadius: 3,
@@ -364,38 +362,33 @@ func runDotMatrix(runs func() []RunInfo, pulse *core.Signal[int]) core.Node {
 						Properties: core.TransitionBackground}}
 			}}
 		}
-		return core.View{Label: trendLabel(item()), StyleFunc: func() core.Style {
-			background := core.RGBA(0xffffff, 0)
-			if index() == pulse.Get()%30 {
-				background = core.RGBA(0xffffff, 0.08)
-			}
-			return core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(6),
-				AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0), Background: background,
-				CornerRadius: 2, Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
-					Properties: core.TransitionBackground}}
-		}, Children: dots}
+		return core.View{Label: trendLabel(item()), Style: core.Style{Direction: core.Column, Gap: 2,
+			FlexGrow: 1, MinWidth: core.Pt(6), AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0)},
+			Children: dots}
 	})
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
 		Children: []core.Node{columns}}
 }
 
-func newScanPulse(cx *core.Scope) *core.Signal[int] {
-	pulse := core.NewSignal(cx, 0)
+func startReveal(cx *core.Scope, reveal *core.Signal[int]) {
+	if reveal.Get() >= 0 {
+		return
+	}
 	if ui.ReduceMotion(cx) {
-		return pulse
+		reveal.Set(60)
+		return
 	}
-	var tick func()
-	tick = func() {
-		pulse.Update(func(n int) int {
-			if n >= 29 {
-				return 0
-			}
-			return n + 1
-		})
-		cx.AfterFunc(1200*time.Millisecond, tick)
+	reveal.Set(0)
+	var step func()
+	step = func() {
+		n := reveal.Get()
+		if n >= 40 {
+			return
+		}
+		reveal.Set(n + 1)
+		cx.AfterFunc(25*time.Millisecond, step)
 	}
-	cx.AfterFunc(1200*time.Millisecond, tick)
-	return pulse
+	cx.AfterFunc(25*time.Millisecond, step)
 }
 
 func dotLevel(value, max float64, levels int) int {
@@ -683,6 +676,7 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 		func(workflow WorkflowInfo) int64 { return workflow.WorkflowID },
 		func(cx *core.Scope, workflow func() WorkflowInfo, _ func() int) core.Node {
 			open := core.NewSignal(cx, false)
+			reveal := core.NewSignal(cx, -1)
 			return core.View{TestID: fmt.Sprintf("workflow-%d-%d", id, workflow().WorkflowID),
 				Style: core.Style{Gap: 4}, Children: []core.Node{
 					core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10,
@@ -721,9 +715,16 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 									formatDuration(stats.P50Seconds)
 							}, Style: core.Style{Color: mutedInk, FontSize: 11}},
 						}},
-					ui.Collapsible{Open: open.Get, OnOpenChange: open.Set, Text: "Duration & trend",
+					ui.Collapsible{Open: open.Get,
+						OnOpenChange: func(value bool) {
+							open.Set(value)
+							if value {
+								startReveal(cx, reveal)
+							}
+						},
+						Text:    "Duration & trend",
 						Style:   core.Style{Padding: core.Edges{Left: 12}},
-						Content: durationPanel(cx, workflow)},
+						Content: durationPanel(workflow, reveal)},
 				}}
 		})
 	empty := core.Show{When: func() bool { return len(item().Workflows) == 0 },
@@ -737,10 +738,9 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 	}}
 }
 
-func durationPanel(cx *core.Scope, workflow func() WorkflowInfo) core.Node {
-	pulse := newScanPulse(cx)
+func durationPanel(workflow func() WorkflowInfo, reveal *core.Signal[int]) core.Node {
 	dotMatrix := core.View{TestID: "dot-matrix", Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
-		Children: []core.Node{dayDotMatrix(func() []DurationDay { return workflow().DurationTrend }, pulse)}}
+		Children: []core.Node{dayDotMatrix(func() []DurationDay { return workflow().DurationTrend }, reveal)}}
 
 	components := core.Each(func() []JobComponent { return workflow().Components },
 		func(component JobComponent) string { return component.Name },
@@ -807,7 +807,7 @@ func durationPanel(cx *core.Scope, workflow func() WorkflowInfo) core.Node {
 	}}
 }
 
-func dayDotMatrix(days func() []DurationDay, pulse *core.Signal[int]) core.Node {
+func dayDotMatrix(days func() []DurationDay, reveal *core.Signal[int]) core.Node {
 	const levels = 8
 	columns := core.Each(days, func(day DurationDay) string { return day.Date },
 		func(cx *core.Scope, day func() DurationDay, index func() int) core.Node {
@@ -823,14 +823,11 @@ func dayDotMatrix(days func() []DurationDay, pulse *core.Signal[int]) core.Node 
 							value = dotLevel(float64(*d.P50Seconds), float64(max), levels)
 						}
 					}
-					alpha := float32(0.10)
-					if levels-slot <= value {
-						alpha = 0.88
-					}
-					if index() == pulse.Get()%30 {
-						alpha += 0.12
-						if alpha > 1 {
-							alpha = 1
+					alpha := float32(0.02)
+					if index() <= reveal.Get() {
+						alpha = 0.10
+						if levels-slot <= value {
+							alpha = 0.88
 						}
 					}
 					return core.Style{Width: core.Pt(6), Height: core.Pt(6), CornerRadius: 3,
@@ -839,16 +836,9 @@ func dayDotMatrix(days func() []DurationDay, pulse *core.Signal[int]) core.Node 
 							Properties: core.TransitionBackground}}
 				}}
 			}
-			return core.View{Label: durationLabel(day()), StyleFunc: func() core.Style {
-				background := core.RGBA(0xffffff, 0)
-				if index() == pulse.Get()%30 {
-					background = core.RGBA(0xffffff, 0.08)
-				}
-				return core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(6),
-					AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0), Background: background,
-					CornerRadius: 2, Transition: core.Transition{Duration: 250 * time.Millisecond, Easing: core.EaseOut,
-						Properties: core.TransitionBackground}}
-			}, Children: dots}
+			return core.View{Label: durationLabel(day()), Style: core.Style{Direction: core.Column, Gap: 2,
+				FlexGrow: 1, MinWidth: core.Pt(6), AlignItems: core.AlignCenter, Padding: core.Symmetric(2, 0)},
+				Children: dots}
 		})
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Height: core.Pt(64), Width: core.Pct(100), AlignItems: core.AlignEnd},
 		Children: []core.Node{columns}}
