@@ -207,6 +207,25 @@ func compactExecutions(cx *core.Scope, state *core.Signal[viewState]) core.Node 
 
 func compactExecutionRow(cx *core.Scope, item func() RunInfo, allRuns func() []RunInfo) core.Node {
 	return core.View{TestID: "execution-" + strconv.FormatInt(item().RunID, 10),
+		Tooltip: infoTip(
+			tipText(func() string {
+				run := item()
+				meta := run.Project + " · " + branchLabel(run)
+				if run.PRNumber != nil {
+					meta += fmt.Sprintf(" · #%d", *run.PRNumber)
+				}
+				return meta
+			}),
+			tipText(func() string { return item().Workflow + " · " + conclusionLabel(item().Conclusion) }),
+			tipText(func() string {
+				text, _ := durationDelta(item(), allRuns())
+				if text == "" {
+					return "Duration " + formatDuration(runDuration(item()))
+				}
+				return "Duration " + formatDuration(runDuration(item())) + " · " + text
+			}),
+			tipText(func() string { return formatTimestamp(item().CreatedAt) + " UTC" }),
+		),
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Symmetric(5, 0),
 			Borders: core.Edges{Bottom: 1}, BorderColor: cardLine}, Children: []core.Node{
 			core.View{StyleFunc: func() core.Style {
@@ -220,14 +239,8 @@ func compactExecutionRow(cx *core.Scope, item func() RunInfo, allRuns func() []R
 					}
 					return item().Workflow
 				}, MaxLines: 1, Style: core.Style{Color: ink, FontSize: 12, FontWeight: core.FontWeightSemibold}},
-				core.Text{ContentFunc: func() string {
-					run := item()
-					meta := run.Project + " · " + branchLabel(run)
-					if run.PRNumber != nil {
-						meta += fmt.Sprintf(" · #%d", *run.PRNumber)
-					}
-					return meta
-				}, MaxLines: 1, Style: core.Style{Color: mutedInk, FontSize: 8, FontFamily: ui.Mono}},
+				core.Text{ContentFunc: func() string { return item().Project + " · " + item().Workflow },
+					MaxLines: 1, Style: core.Style{Color: mutedInk, FontSize: 8, FontFamily: ui.Mono}},
 			}},
 			core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 1}, Children: []core.Node{
 				core.Text{ContentFunc: func() string { return formatDuration(runDuration(item())) },
@@ -354,12 +367,22 @@ func projectTile(cx *core.Scope, item func() ProjectInfo, selected *core.Signal[
 	id := item().ID
 	return core.View{TestID: fmt.Sprintf("project-tile-%d", id), Role: core.RoleButton, Label: item().FullName,
 		OnPress: func(core.PressEvent) { selected.Set(id) },
-		Style: core.Style{FlexBasis: core.Pt(170), FlexGrow: 1, Height: core.Pt(78), Padding: core.All(9),
-			Background: cardBG, BorderWidth: 1, BorderColor: cardLine, CornerRadius: 10, Gap: 2},
+		Tooltip: infoTip(
+			tipText(func() string { return item().FullName }),
+			tipText(func() string {
+				return formatRate(item().Stats.SuccessRate) + " success · " + formatCount(item().Stats.Total) + " runs"
+			}),
+			tipText(func() string {
+				return fmt.Sprintf("%d CI workflows · last %s", len(item().Workflows), lastRunLabel(item()))
+			}),
+			tipText(func() string { return "Click for details" }),
+		),
+		Style: core.Style{FlexBasis: core.Pt(200), FlexGrow: 1, MaxWidth: core.Pt(230), Height: core.Pt(72), Padding: core.All(11),
+			Background: cardBG, BorderWidth: 1, BorderColor: cardLine, CornerRadius: 12, Gap: 4},
 		Children: []core.Node{
 			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
 				core.Text{Content: item().FullName, MaxLines: 1,
-					Style: core.Style{Color: ink, FontSize: 10, FontWeight: core.FontWeightSemibold, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
+					Style: core.Style{Color: ink, FontSize: 11, FontWeight: core.FontWeightSemibold, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
 				core.View{StyleFunc: func() core.Style {
 					return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4,
 						Background: toneColor(projectTone(item().Stats))}
@@ -367,33 +390,27 @@ func projectTile(cx *core.Scope, item func() ProjectInfo, selected *core.Signal[
 			}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignEnd, Gap: 6}, Children: []core.Node{
 				core.Text{ContentFunc: func() string { return formatRate(item().Stats.SuccessRate) },
-					Style: core.Style{Color: ink, FontSize: 17, FontWeight: core.FontWeightSemibold}},
+					Style: core.Style{Color: ink, FontSize: 20, FontWeight: core.FontWeightSemibold}},
 				core.Text{ContentFunc: func() string { return formatCount(item().Stats.Total) + " runs" },
-					Style: core.Style{Color: mutedInk, FontSize: 8}},
+					Style: core.Style{Color: mutedInk, FontSize: 9}},
 			}},
-			compactBars(item),
-			core.Text{ContentFunc: func() string {
-				project := item()
-				last := "no runs"
-				if project.LastRun != nil {
-					last = relativeTime(project.LastRun.CreatedAt, time.Now())
-				}
-				return fmt.Sprintf("%d CI workflows · %s", len(project.Workflows), last)
-			}, Style: core.Style{Color: mutedInk, FontSize: 8}},
 		}}
 }
 
-func compactBars(item func() ProjectInfo) core.Node {
-	bars := core.Each(func() []DayBucket { return item().Daily },
-		func(day DayBucket) string { return day.Date },
-		func(cx *core.Scope, day func() DayBucket, _ func() int) core.Node {
-			return core.View{StyleFunc: func() core.Style {
-				d := day()
-				return core.Style{FlexGrow: 1, MinWidth: core.Pt(1), Height: core.Pt(6), CornerRadius: 1,
-					Background: barColor(dailyTone(d.SuccessRate, d.Total))}
-			}}
-		})
-	return core.View{Style: core.Style{Direction: core.Row, Gap: 1, Height: core.Pt(6)}, Children: []core.Node{bars}}
+func lastRunLabel(project ProjectInfo) string {
+	if project.LastRun == nil {
+		return "no runs"
+	}
+	return relativeTime(project.LastRun.CreatedAt, time.Now())
+}
+
+func infoTip(children ...core.Node) core.Node {
+	return core.View{Style: core.Style{Background: core.RGB(0xf5f2f8), Padding: core.Symmetric(6, 9),
+		CornerRadius: 6, Gap: 2, MaxWidth: core.Pt(280)}, Children: children}
+}
+
+func tipText(text func() string) core.Node {
+	return core.Text{ContentFunc: text, MaxLines: 1, Style: core.Style{Color: darkInk, FontSize: 10}}
 }
 
 func projectDrawer(cx *core.Scope, state *core.Signal[viewState], selected *core.Signal[int64]) core.Node {

@@ -466,7 +466,7 @@ Out: data and API changes; removing any feature, which stays in the drawer.
 
 ## CI-009 — Move secondary data into hover tips
 
-- Status: In Progress
+- Status: Done (PR #9)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -499,9 +499,16 @@ Out: data, API, drawer content, statistics.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Verified hover tips on a
+  project tile, no page scroll at 1440x900, the drawer, tests, and
+  security. Commands and results are recorded in PR #9. No follow-up
+  rounds.
