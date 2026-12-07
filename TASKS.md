@@ -258,3 +258,50 @@ sync scope or the GitHub retry policy.
   verified against unit tests, live job/component/trend counts, migration
   reruns, and expanded 1440/375/dark screenshots. Commands and results are
   recorded in PR #4. No follow-up rounds.
+
+## CI-005 — Show recent duration change in the executions feed
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+The recent executions feed shows each run's duration but not whether recent
+CI is getting faster or slower. Add a duration trend across the recent
+executions and a per-run comparison with the previous run of the same
+workflow.
+
+### Scope
+
+In: a 30-run duration strip in the executions card; per-row delta against
+the previous run of the same project and workflow; fetch 50 recent runs for
+the strip and deltas; tests.
+
+Out: new tables or API fields; changing the duration panels or workflow
+scope.
+
+### Acceptance criteria
+
+1. The executions card shows a duration strip for the last 30 completed
+   runs, oldest to newest, with heights proportional to duration and
+   conclusion colors.
+2. Each row shows the change against the previous run of the same workflow:
+   slower, faster, or unchanged, with the amount.
+3. Runs without a previous match or without a duration show no delta.
+4. The list still shows the eight newest runs; the strip uses up to 50
+   fetched runs.
+5. Tests assert the strip and a slower/faster delta; root and web builds
+   and tests pass; the NSGo build passes.
+6. 1440, 375, and dark render without clipping.
+7. No credentials or local absolute paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
