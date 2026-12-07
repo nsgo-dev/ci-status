@@ -512,3 +512,46 @@ Out: data, API, drawer content, statistics.
   project tile, no page scroll at 1440x900, the drawer, tests, and
   security. Commands and results are recorded in PR #9. No follow-up
   rounds.
+
+## CI-010 — Reduce the single viewport further
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+The viewport still feels dense and the executions card overlaps the
+project heading at the user's window height. Show fewer execution rows,
+hide projects without a CI workflow, enlarge the remaining tiles, and make
+the layout fit without overlap.
+
+### Scope
+
+In: three execution rows and a shorter strip; project tiles only for
+projects with selected workflows, five wider columns, larger text; a hidden
+count with a hover tip; main row height that fits its content; tests.
+
+Out: data, API, drawer content, statistics.
+
+### Acceptance criteria
+
+1. No overlap between the executions card and the projects heading at
+   1440x900 and at the user's taller window.
+2. Three executions are visible; branch/PR details remain in the hover tip.
+3. Only projects with a CI workflow appear as tiles; a caption reports how
+   many were hidden and lists them on hover.
+4. Tiles are wider (five columns), with larger name and rate text.
+5. No page scroll at 1440x900.
+6. Root and web tests pass; NSGo build passes; 375/dark render.
+7. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
