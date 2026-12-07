@@ -200,3 +200,54 @@ GitHub client's retry policy; deleting existing rows.
   verified against unit tests, live workflow selection, API and database
   counts, migration reruns, and 1440/375/dark screenshots. Commands and
   results are recorded in PR #3. No follow-up rounds.
+
+## CI-004 — Show CI job durations and their trend
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+Show the sub-parts of a CI run (its jobs) with their durations, and show
+how the duration of a workflow and its jobs changes over time.
+
+### Scope
+
+In: a job table; a budgeted job sample per workflow (two runs per day plus
+failures); job, component, and daily trend data in the API; an expandable
+duration section per workflow in the page; README.
+
+Out: step-level timings inside a job; every run's jobs; changing the run
+sync scope or the GitHub retry policy.
+
+### Acceptance criteria
+
+1. A migration adds the job table and the jobs-fetched marker only; it is
+   idempotent and deletes nothing.
+2. Jobs are sampled per workflow: two runs per day over the sample window,
+   plus failed runs, capped per project sync; tests assert the selection,
+   the cap, and job upsert idempotency.
+3. The API returns per workflow a daily duration trend, the longest job
+   components, and the jobs of the latest completed run.
+4. The page expands each workflow to show duration bars over days,
+   horizontal component bars with their average durations, and the latest
+   run's jobs with conclusions and durations.
+5. Live demo: `nsgo` Test and Check expand with real components; numbers
+   match `ci_jobs` and `ci_metrics` queries.
+6. Job fetches are budgeted and recorded; they do not block the API.
+7. Root and web builds and tests pass; the NSGo web build passes; 1440,
+   375, and dark render correctly.
+8. No credentials or local absolute paths in the commit.
+9. README documents the job sampling window and trend definition.
+10. Existing statistics and workflow selection are unchanged.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
