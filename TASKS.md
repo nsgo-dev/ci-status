@@ -361,3 +361,44 @@ restyle of the page.
 - Round 1 (2026-12-07, full coverage): passed. Verified the dot matrix,
   scan pulse, live clock, reduced-motion path, and 1440/375/dark rendering.
   Commands and results are recorded in PR #6. No follow-up rounds.
+
+## CI-007 — Replace the looping scan with a one-time reveal
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+The looping scan band reads as gimmicky. Keep the dot-matrix charts, but
+animate them one time as they appear, keep the live clock, and leave the
+charts still afterwards.
+
+### Scope
+
+In: remove the scan pulse and its highlight band; reveal dot columns once
+when the recent strip loads and when a workflow panel opens; keep dot
+transitions for data updates; reduced-motion support; tests.
+
+Out: data, API, layout, or other cards.
+
+### Acceptance criteria
+
+1. No looping highlight or movement after the one-time reveal.
+2. The recent strip reveals its columns once on load; a workflow chart
+   reveals once each time the panel opens.
+3. Reduced motion skips the reveal.
+4. Data updates still transition dot opacity smoothly.
+5. Clock and all existing content unchanged.
+6. Root and web tests pass; NSGo build passes; 1440/375/dark render fine.
+7. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
