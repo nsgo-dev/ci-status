@@ -1,0 +1,697 @@
+package ingest_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/laotree/ci-status/internal/api"
+	"github.com/laotree/ci-status/internal/github"
+	"github.com/laotree/ci-status/internal/ingest"
+	"github.com/laotree/ci-status/internal/model"
+)
+
+var baseTime = time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)
+
+func quietLog(string, ...any) {}
+
+func makeRun(id int64, conclusion string, created time.Time) github.RunPayload {
+	value := conclusion
+	started := created
+	updated := created.Add(time.Minute)
+	return github.RunPayload{
+		ID:           id,
+		Name:         "Test",
+		Event:        "push",
+		HeadBranch:   "main",
+		Status:       "completed",
+		Conclusion:   &value,
+		CreatedAt:    created,
+		RunStartedAt: &started,
+		UpdatedAt:    updated,
+		HTMLURL:      fmt.Sprintf("https://example.invalid/%d", id),
+		Raw:          []byte(fmt.Sprintf(`{"id":%d}`, id)),
+	}
+}
+
+func pageRuns(startID int64, count int) []github.RunPayload {
+	runs := make([]github.RunPayload, count)
+	for i := range runs {
+		runs[i] = makeRun(startID-int64(i), "success", baseTime.Add(time.Duration(i)*time.Second))
+	}
+	return runs
+}
+
+type fakeGitHub struct {
+	repos     []github.Repo
+	pages     [][]github.RunPayload
+	jobs      map[int64]*github.JobsPage
+	sleep     time.Duration
+	started   chan struct{}
+	startOnce sync.Once
+	failPage  int
+
+	mu          sync.Mutex
+	runRequests []int
+	jobRequests int
+}
+
+func (f *fakeGitHub) ListOrgRepos(context.Context, string) ([]github.Repo, error) {
+	return f.repos, nil
+}
+
+func (f *fakeGitHub) ListRuns(ctx context.Context, _, _ string, opts github.ListRunsOptions) (*github.RunsPage, error) {
+	if f.started != nil {
+		f.startOnce.Do(func() { close(f.started) })
+	}
+	if f.sleep > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(f.sleep):
+		}
+	}
+	f.mu.Lock()
+	f.runRequests = append(f.runRequests, opts.Page)
+	f.mu.Unlock()
+	if f.failPage == opts.Page {
+		return nil, errors.New("simulated page failure")
+	}
+	if opts.Page > len(f.pages) {
+		return &github.RunsPage{}, nil
+	}
+	return &github.RunsPage{
+		TotalCount: 1000,
+		Runs:       f.pages[opts.Page-1],
+		ETag:       fmt.Sprintf("etag-%d", opts.Page),
+	}, nil
+}
+
+func (f *fakeGitHub) ListJobs(_ context.Context, _, _ string, runID int64) (*github.JobsPage, error) {
+	f.mu.Lock()
+	f.jobRequests++
+	f.mu.Unlock()
+	if jobs, ok := f.jobs[runID]; ok {
+		return jobs, nil
+	}
+	return &github.JobsPage{}, nil
+}
+
+type memMetric struct {
+	projectID int64
+	metric    model.Metric
+}
+
+type memStore struct {
+	mu            sync.Mutex
+	nextOrg       int64
+	nextProject   int64
+	nextSync      int64
+	organizations map[string]int64
+	orgLogins     map[int64]string
+	projects      map[int64]*model.Project
+	byName        map[string]int64
+	metrics       map[string]memMetric
+	syncs         map[int64]*model.SyncRun
+	results       map[int64]model.SyncResult
+	locked        map[int64]bool
+	etags         map[int64]string
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		organizations: map[string]int64{},
+		orgLogins:     map[int64]string{},
+		projects:      map[int64]*model.Project{},
+		byName:        map[string]int64{},
+		metrics:       map[string]memMetric{},
+		syncs:         map[int64]*model.SyncRun{},
+		results:       map[int64]model.SyncResult{},
+		locked:        map[int64]bool{},
+		etags:         map[int64]string{},
+	}
+}
+
+func (m *memStore) AcquireProjectLock(_ context.Context, projectID int64) (bool, func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.locked[projectID] {
+		return false, func() {}, nil
+	}
+	m.locked[projectID] = true
+	return true, func() {
+		m.mu.Lock()
+		delete(m.locked, projectID)
+		m.mu.Unlock()
+	}, nil
+}
+
+func (m *memStore) UpsertOrg(_ context.Context, login string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.organizations[login]; ok {
+		return id, nil
+	}
+	m.nextOrg++
+	m.organizations[login] = m.nextOrg
+	m.orgLogins[m.nextOrg] = login
+	return m.nextOrg, nil
+}
+
+func (m *memStore) UpsertProject(_ context.Context, orgID int64, fullName string, archived bool) (model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.byName[fullName]; ok {
+		project := m.projects[id]
+		project.OrgID = orgID
+		project.Archived = archived
+		return *project, nil
+	}
+	m.nextProject++
+	project := &model.Project{
+		ID:       m.nextProject,
+		OrgID:    orgID,
+		OrgLogin: m.orgLogins[orgID],
+		FullName: fullName,
+		Enabled:  true,
+		Archived: archived,
+	}
+	m.projects[project.ID] = project
+	m.byName[fullName] = project.ID
+	return *project, nil
+}
+
+func (m *memStore) ListProjectsForSync(_ context.Context, limit int) ([]model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var projects []model.Project
+	for _, project := range m.projects {
+		if project.Enabled && !project.Archived {
+			projects = append(projects, *project)
+		}
+	}
+	sort.Slice(projects, func(i, j int) bool {
+		si, sj := projects[i].LastSyncedAt, projects[j].LastSyncedAt
+		if si == nil && sj != nil {
+			return true
+		}
+		if si != nil && sj == nil {
+			return false
+		}
+		return projects[i].ID < projects[j].ID
+	})
+	if limit > 0 && len(projects) > limit {
+		projects = projects[:limit]
+	}
+	return projects, nil
+}
+
+func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byte, metric model.Metric) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", projectID, metric.RunID)
+	_, exists := m.metrics[key]
+	m.metrics[key] = memMetric{projectID: projectID, metric: metric}
+	return !exists, nil
+}
+
+func (m *memStore) UpdateProjectSync(_ context.Context, projectID, watermark int64, syncedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	project, ok := m.projects[projectID]
+	if !ok {
+		return errors.New("project not found")
+	}
+	if watermark > project.WatermarkRunID {
+		project.WatermarkRunID = watermark
+	}
+	project.LastSyncedAt = &syncedAt
+	return nil
+}
+
+func (m *memStore) SaveETag(_ context.Context, projectID int64, etag string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.etags[projectID] = etag
+	if project, ok := m.projects[projectID]; ok {
+		project.RunsETag = etag
+	}
+	return nil
+}
+
+func (m *memStore) StartSyncRun(_ context.Context, projectID *int64, kind string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextSync++
+	run := &model.SyncRun{
+		ID:        m.nextSync,
+		ProjectID: projectID,
+		Kind:      kind,
+		Status:    "running",
+		StartedAt: time.Now().UTC(),
+	}
+	if projectID != nil {
+		if project, ok := m.projects[*projectID]; ok {
+			run.Project = project.FullName
+		}
+	}
+	m.syncs[run.ID] = run
+	return run.ID, nil
+}
+
+func (m *memStore) FinishSyncRun(_ context.Context, id int64, result model.SyncResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if run, ok := m.syncs[id]; ok {
+		run.Status = result.Status
+		run.Pages = result.Pages
+		run.Requests = result.Requests
+		run.RunsSeen = result.RunsSeen
+		run.RunsInserted = result.RunsInserted
+		run.RunsUpdated = result.RunsUpdated
+		run.Error = result.Error
+	}
+	m.results[id] = result
+	return nil
+}
+
+func (m *memStore) Ping(context.Context) error {
+	return nil
+}
+
+func (m *memStore) ListProjects(context.Context) ([]model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var projects []model.Project
+	for _, project := range m.projects {
+		projects = append(projects, *project)
+	}
+	sort.Slice(projects, func(i, j int) bool { return projects[i].FullName < projects[j].FullName })
+	return projects, nil
+}
+
+func (m *memStore) ProjectByID(_ context.Context, id int64) (model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	project, ok := m.projects[id]
+	if !ok {
+		return model.Project{}, pgx.ErrNoRows
+	}
+	return *project, nil
+}
+
+func (m *memStore) ListMetricRows(_ context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows []model.MetricRow
+	for _, entry := range m.metrics {
+		if projectID != nil && entry.projectID != *projectID {
+			continue
+		}
+		if entry.metric.CreatedAt.Before(since) {
+			continue
+		}
+		rows = append(rows, model.MetricRow{
+			ProjectID:   entry.projectID,
+			Conclusion:  entry.metric.Conclusion,
+			Status:      entry.metric.Status,
+			DurationSec: entry.metric.DurationSec,
+			CreatedAt:   entry.metric.CreatedAt,
+		})
+	}
+	return rows, nil
+}
+
+func (m *memStore) ListRuns(_ context.Context, projectID int64, limit, offset int) ([]model.RunRow, error) {
+	rows := m.runRows()
+	var filtered []model.RunRow
+	for _, row := range rows {
+		if row.ProjectID == projectID {
+			filtered = append(filtered, row)
+		}
+	}
+	if offset >= len(filtered) {
+		return nil, nil
+	}
+	filtered = filtered[offset:]
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return filtered, nil
+}
+
+func (m *memStore) runRows() []model.RunRow {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows []model.RunRow
+	for _, entry := range m.metrics {
+		projectName := ""
+		if project, ok := m.projects[entry.projectID]; ok {
+			projectName = project.FullName
+		}
+		rows = append(rows, model.RunRow{
+			RunID:       entry.metric.RunID,
+			ProjectID:   entry.projectID,
+			Project:     projectName,
+			Workflow:    entry.metric.Workflow,
+			Event:       entry.metric.Event,
+			Branch:      entry.metric.Branch,
+			Status:      entry.metric.Status,
+			Conclusion:  entry.metric.Conclusion,
+			CreatedAt:   entry.metric.CreatedAt,
+			DurationSec: entry.metric.DurationSec,
+			HTMLURL:     entry.metric.HTMLURL,
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt.After(rows[j].CreatedAt) })
+	return rows
+}
+
+func (m *memStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow, error) {
+	rows := m.runRows()
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
+func (m *memStore) ListSyncs(_ context.Context, limit int) ([]model.SyncRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var syncs []model.SyncRun
+	for _, run := range m.syncs {
+		syncs = append(syncs, *run)
+	}
+	sort.Slice(syncs, func(i, j int) bool { return syncs[i].StartedAt.After(syncs[j].StartedAt) })
+	if limit > 0 && len(syncs) > limit {
+		syncs = syncs[:limit]
+	}
+	return syncs, nil
+}
+
+func (m *memStore) LatestSyncs(context.Context) (map[int64]model.SyncRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := map[int64]model.SyncRun{}
+	for _, run := range m.syncs {
+		if run.ProjectID == nil {
+			continue
+		}
+		current, ok := result[*run.ProjectID]
+		if !ok || run.StartedAt.After(current.StartedAt) {
+			result[*run.ProjectID] = *run
+		}
+	}
+	return result, nil
+}
+
+func (m *memStore) LastRuns(context.Context) (map[int64]model.RunRow, error) {
+	result := map[int64]model.RunRow{}
+	for _, row := range m.runRows() {
+		current, ok := result[row.ProjectID]
+		if !ok || row.CreatedAt.After(current.CreatedAt) {
+			result[row.ProjectID] = row
+		}
+	}
+	return result, nil
+}
+
+func (m *memStore) projectByName(t *testing.T, name string) model.Project {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byName[name]
+	if !ok {
+		t.Fatalf("project %s not found", name)
+	}
+	return *m.projects[id]
+}
+
+func (m *memStore) metricsFor(projectID int64) []model.Metric {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var result []model.Metric
+	for _, entry := range m.metrics {
+		if entry.projectID == projectID {
+			result = append(result, entry.metric)
+		}
+	}
+	return result
+}
+
+func newService(t *testing.T, gh github.Client) (*ingest.Service, *memStore, model.Project) {
+	t.Helper()
+	st := newMemStore()
+	orgID, err := st.UpsertOrg(context.Background(), "nsgo-dev")
+	if err != nil {
+		t.Fatalf("UpsertOrg: %v", err)
+	}
+	project, err := st.UpsertProject(context.Background(), orgID, "nsgo-dev/nsgo", false)
+	if err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	svc := ingest.New(gh, st, ingest.Options{
+		MaxPages:        10,
+		ProjectTimeout:  time.Minute,
+		ProjectsPerTick: 6,
+		JobsPerSync:     20,
+		Now:             func() time.Time { return baseTime },
+		Logf:            quietLog,
+	})
+	return svc, st, project
+}
+
+func TestSyncProjectPaginatesUntilShortPage(t *testing.T) {
+	gh := &fakeGitHub{pages: [][]github.RunPayload{
+		pageRuns(1100, 100),
+		pageRuns(1000, 100),
+		pageRuns(900, 23),
+	}}
+	svc, st, project := newService(t, gh)
+
+	result, err := svc.SyncProject(context.Background(), project, 10)
+	if err != nil {
+		t.Fatalf("SyncProject error = %v", err)
+	}
+	if result.Status != "done" {
+		t.Errorf("status = %q, want done", result.Status)
+	}
+	if result.Pages != 3 || result.Requests != 3 {
+		t.Errorf("pages=%d requests=%d, want 3/3", result.Pages, result.Requests)
+	}
+	if result.RunsSeen != 223 || result.RunsInserted != 223 || result.RunsUpdated != 0 {
+		t.Errorf("seen=%d inserted=%d updated=%d", result.RunsSeen, result.RunsInserted, result.RunsUpdated)
+	}
+	if len(gh.runRequests) != 3 {
+		t.Errorf("run requests = %v, want 3 pages", gh.runRequests)
+	}
+	updated := st.projectByName(t, "nsgo-dev/nsgo")
+	if updated.WatermarkRunID != 1100 {
+		t.Errorf("watermark = %d, want 1100", updated.WatermarkRunID)
+	}
+	if st.etags[project.ID] != "etag-1" {
+		t.Errorf("etag = %q, want etag-1", st.etags[project.ID])
+	}
+}
+
+func TestSyncProjectStopsAtWatermarkAndIsIdempotent(t *testing.T) {
+	gh := &fakeGitHub{pages: [][]github.RunPayload{pageRuns(1100, 100)}}
+	svc, st, project := newService(t, gh)
+
+	first, err := svc.SyncProject(context.Background(), project, 10)
+	if err != nil {
+		t.Fatalf("first sync error = %v", err)
+	}
+	if first.RunsInserted != 100 {
+		t.Errorf("first inserted = %d, want 100", first.RunsInserted)
+	}
+	if len(gh.runRequests) != 2 {
+		t.Errorf("first run requests = %v, want pages 1 and 2", gh.runRequests)
+	}
+
+	gh.runRequests = nil
+	project = st.projectByName(t, "nsgo-dev/nsgo")
+	second, err := svc.SyncProject(context.Background(), project, 10)
+	if err != nil {
+		t.Fatalf("second sync error = %v", err)
+	}
+	if len(gh.runRequests) != 1 {
+		t.Errorf("second run requests = %v, want only page 1", gh.runRequests)
+	}
+	if second.RunsInserted != 0 || second.RunsUpdated != 100 {
+		t.Errorf("second inserted=%d updated=%d, want 0/100", second.RunsInserted, second.RunsUpdated)
+	}
+	if got := len(st.metrics); got != 100 {
+		t.Errorf("stored metrics = %d, want 100", got)
+	}
+}
+
+func TestSyncProjectStopsAtPageBudget(t *testing.T) {
+	gh := &fakeGitHub{pages: [][]github.RunPayload{
+		pageRuns(1100, 100),
+		pageRuns(1000, 100),
+	}}
+	svc, _, project := newService(t, gh)
+
+	result, err := svc.SyncProject(context.Background(), project, 1)
+	if err != nil {
+		t.Fatalf("SyncProject error = %v", err)
+	}
+	if result.Status != "budget_exceeded" {
+		t.Errorf("status = %q, want budget_exceeded", result.Status)
+	}
+	if len(gh.runRequests) != 1 || gh.runRequests[0] != 1 {
+		t.Errorf("run requests = %v, want [1]", gh.runRequests)
+	}
+}
+
+func TestSyncProjectFetchesJobsForFailures(t *testing.T) {
+	failed := pageRuns(2, 1)
+	failed[0] = makeRun(2, "failure", baseTime.Add(time.Second))
+	gh := &fakeGitHub{
+		pages: [][]github.RunPayload{{makeRun(1, "success", baseTime), failed[0]}},
+		jobs: map[int64]*github.JobsPage{
+			2: {
+				TotalCount: 2,
+				Jobs: []github.JobPayload{
+					{Name: "build"},
+					{Name: "test", Conclusion: ptr("failure")},
+				},
+				Raw: []json.RawMessage{[]byte(`{"name":"build"}`), []byte(`{"name":"test"}`)},
+			},
+		},
+	}
+	svc, st, project := newService(t, gh)
+
+	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
+		t.Fatalf("SyncProject error = %v", err)
+	}
+	if gh.jobRequests != 1 {
+		t.Errorf("job requests = %d, want 1", gh.jobRequests)
+	}
+	var failedMetric *model.Metric
+	for _, metric := range st.metricsFor(project.ID) {
+		if metric.RunID == 2 {
+			m := metric
+			failedMetric = &m
+		}
+	}
+	if failedMetric == nil {
+		t.Fatal("failure metric not stored")
+	}
+	if failedMetric.JobsTotal == nil || *failedMetric.JobsTotal != 2 {
+		t.Errorf("JobsTotal = %v, want 2", failedMetric.JobsTotal)
+	}
+	if failedMetric.JobsFailed == nil || *failedMetric.JobsFailed != 1 {
+		t.Errorf("JobsFailed = %v, want 1", failedMetric.JobsFailed)
+	}
+}
+
+func TestSyncProjectPersistsProgressOnError(t *testing.T) {
+	gh := &fakeGitHub{
+		pages:    [][]github.RunPayload{pageRuns(1100, 100), pageRuns(1000, 100)},
+		failPage: 2,
+	}
+	svc, st, project := newService(t, gh)
+
+	result, err := svc.SyncProject(context.Background(), project, 10)
+	if err == nil {
+		t.Fatal("SyncProject error = nil, want failure")
+	}
+	if result.Status != "failed" || result.Pages != 1 {
+		t.Errorf("result = %+v, want failed after page 1", result)
+	}
+	updated := st.projectByName(t, "nsgo-dev/nsgo")
+	if updated.WatermarkRunID != 1100 {
+		t.Errorf("watermark = %d, want 1100 persisted from page 1", updated.WatermarkRunID)
+	}
+	if updated.LastSyncedAt == nil {
+		t.Error("last_synced_at was not updated after a failed sync")
+	}
+}
+
+func TestDiscoverOrgIsIdempotent(t *testing.T) {
+	gh := &fakeGitHub{repos: []github.Repo{
+		{FullName: "nsgo-dev/nsgo"},
+		{FullName: "nsgo-dev/archived", Archived: true},
+	}}
+	svc, st, _ := newService(t, gh)
+
+	if count, err := svc.DiscoverOrg(context.Background(), "nsgo-dev"); err != nil || count != 2 {
+		t.Fatalf("DiscoverOrg = %d, %v", count, err)
+	}
+	if _, err := svc.DiscoverOrg(context.Background(), "nsgo-dev"); err != nil {
+		t.Fatalf("second DiscoverOrg error = %v", err)
+	}
+	projects, _ := st.ListProjects(context.Background())
+	if len(projects) != 2 {
+		t.Errorf("projects = %d, want 2", len(projects))
+	}
+	archived := st.projectByName(t, "nsgo-dev/archived")
+	if !archived.Archived {
+		t.Error("archived project was not marked")
+	}
+	if len(st.syncs) != 2 {
+		t.Errorf("discovery telemetry rows = %d, want 2", len(st.syncs))
+	}
+}
+
+func TestSlowSyncDoesNotBlockAPI(t *testing.T) {
+	gh := &fakeGitHub{
+		pages:   [][]github.RunPayload{pageRuns(1100, 100)},
+		sleep:   5 * time.Second,
+		started: make(chan struct{}),
+	}
+	svc, st, project := newService(t, gh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = svc.SyncProject(ctx, project, 10)
+	}()
+
+	select {
+	case <-gh.started:
+	case <-time.After(time.Second):
+		t.Fatal("sync did not start")
+	}
+
+	server := httptest.NewServer(api.New(st, "").Handler())
+	defer server.Close()
+
+	start := time.Now()
+	resp, err := http.Get(server.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	if elapsed >= time.Second {
+		t.Errorf("/api/status took %v, want under 1s while sync sleeps", elapsed)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("sync did not stop after cancellation")
+	}
+}
+
+func ptr(value string) *string {
+	return &value
+}

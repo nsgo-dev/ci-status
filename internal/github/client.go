@@ -1,0 +1,250 @@
+// Package github is a small GitHub REST client for the endpoints used by
+// ingestion.
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultBaseURL = "https://api.github.com"
+	perPage        = 100
+	maxOrgPages    = 10
+	maxJobsPages   = 3
+	maxBodyBytes   = 16 << 20
+)
+
+// HTTPClient calls the GitHub REST API.
+type HTTPClient struct {
+	baseURL    string
+	token      string
+	http       *http.Client
+	backoff    time.Duration
+	maxRetries int
+}
+
+// New returns a client. An empty token still works, with the anonymous rate
+// limit.
+func New(token string) *HTTPClient {
+	return &HTTPClient{
+		baseURL:    defaultBaseURL,
+		token:      token,
+		http:       &http.Client{Timeout: 30 * time.Second},
+		backoff:    500 * time.Millisecond,
+		maxRetries: 2,
+	}
+}
+
+type responseMeta struct {
+	NotModified bool
+	ETag        string
+	Remaining   *int
+}
+
+// APIError reports a non-success response without any credential material.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("github api: status %d: %s", e.Status, e.Message)
+}
+
+// ListOrgRepos returns the public repositories of an org, up to ten pages.
+func (c *HTTPClient) ListOrgRepos(ctx context.Context, org string) ([]Repo, error) {
+	path := "/orgs/" + url.PathEscape(org) + "/repos"
+	var repos []Repo
+	for page := 1; page <= maxOrgPages; page++ {
+		q := url.Values{
+			"per_page": {strconv.Itoa(perPage)},
+			"page":     {strconv.Itoa(page)},
+			"type":     {"public"},
+		}
+		var batch []Repo
+		if _, err := c.doJSON(ctx, path, q, "", &batch); err != nil {
+			return nil, err
+		}
+		repos = append(repos, batch...)
+		if len(batch) < perPage {
+			break
+		}
+	}
+	return repos, nil
+}
+
+// ListRuns returns one page of workflow runs, newest first.
+func (c *HTTPClient) ListRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error) {
+	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/actions/runs"
+	q := url.Values{
+		"per_page": {strconv.Itoa(perPage)},
+		"page":     {strconv.Itoa(opts.Page)},
+	}
+	var payload struct {
+		TotalCount   int               `json:"total_count"`
+		WorkflowRuns []json.RawMessage `json:"workflow_runs"`
+	}
+	meta, err := c.doJSON(ctx, path, q, opts.ETag, &payload)
+	if err != nil {
+		return nil, err
+	}
+	page := &RunsPage{
+		TotalCount:  payload.TotalCount,
+		ETag:        meta.ETag,
+		NotModified: meta.NotModified,
+		Remaining:   meta.Remaining,
+	}
+	if meta.NotModified {
+		return page, nil
+	}
+	for _, raw := range payload.WorkflowRuns {
+		var run RunPayload
+		if err := json.Unmarshal(raw, &run); err != nil {
+			return nil, fmt.Errorf("decode workflow run: %w", err)
+		}
+		run.Raw = raw
+		page.Runs = append(page.Runs, run)
+	}
+	return page, nil
+}
+
+// ListJobs returns the jobs of one run, up to three pages.
+func (c *HTTPClient) ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error) {
+	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/jobs",
+		url.PathEscape(owner), url.PathEscape(repo), runID)
+	jobs := &JobsPage{}
+	for page := 1; page <= maxJobsPages; page++ {
+		q := url.Values{
+			"per_page": {strconv.Itoa(perPage)},
+			"page":     {strconv.Itoa(page)},
+		}
+		var batch struct {
+			TotalCount int               `json:"total_count"`
+			Jobs       []json.RawMessage `json:"jobs"`
+		}
+		if _, err := c.doJSON(ctx, path, q, "", &batch); err != nil {
+			return nil, err
+		}
+		if page == 1 {
+			jobs.TotalCount = batch.TotalCount
+		}
+		for _, raw := range batch.Jobs {
+			var job JobPayload
+			if err := json.Unmarshal(raw, &job); err != nil {
+				return nil, fmt.Errorf("decode job: %w", err)
+			}
+			jobs.Jobs = append(jobs.Jobs, job)
+			jobs.Raw = append(jobs.Raw, raw)
+		}
+		if len(batch.Jobs) < perPage {
+			break
+		}
+	}
+	return jobs, nil
+}
+
+func (c *HTTPClient) doJSON(ctx context.Context, path string, q url.Values, etag string, out any) (responseMeta, error) {
+	endpoint := c.baseURL + path
+	if len(q) > 0 {
+		endpoint += "?" + q.Encode()
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return responseMeta{}, ctx.Err()
+			case <-time.After(c.backoff * time.Duration(attempt)):
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return responseMeta{}, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", "ci-status")
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return responseMeta{}, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+
+		meta := responseMeta{ETag: resp.Header.Get("ETag")}
+		if v := resp.Header.Get("X-RateLimit-Remaining"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				meta.Remaining = &n
+			}
+		}
+		if resp.StatusCode == http.StatusNotModified {
+			resp.Body.Close()
+			meta.NotModified = true
+			return meta, nil
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			if out != nil {
+				if err := json.Unmarshal(body, out); err != nil {
+					return meta, fmt.Errorf("decode %s: %w", path, err)
+				}
+			}
+			return meta, nil
+		}
+
+		apiErr := parseAPIError(resp.StatusCode, body)
+		retryable := resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= http.StatusInternalServerError ||
+			(resp.StatusCode == http.StatusForbidden && meta.Remaining != nil && *meta.Remaining == 0)
+		if retryable {
+			lastErr = apiErr
+			continue
+		}
+		return meta, apiErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("github request failed")
+	}
+	return responseMeta{}, lastErr
+}
+
+func parseAPIError(status int, body []byte) error {
+	var payload struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	msg := strings.TrimSpace(payload.Message)
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return &APIError{Status: status, Message: msg}
+}

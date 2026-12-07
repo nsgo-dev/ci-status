@@ -2,7 +2,7 @@
 
 ## CI-001 — CI status visualization MVP
 
-- Status: In Progress
+- Status: Done (PR #1)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -62,4 +62,7 @@ page auth, public deployment, alerts, retention jobs, multi-node scheduling.
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Acceptance items 1-10
+  verified against build and test output, live `nsgo-dev` data, database
+  counts, and a page screenshot. Commands and results are recorded in
+  PR #1. No follow-up rounds.

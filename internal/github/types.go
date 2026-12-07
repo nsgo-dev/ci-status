@@ -1,0 +1,82 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// Repo is a public repository returned by the org listing.
+type Repo struct {
+	FullName string     `json:"full_name"`
+	Name     string     `json:"name"`
+	Archived bool       `json:"archived"`
+	PushedAt *time.Time `json:"pushed_at"`
+}
+
+// RunPayload is one workflow run from the runs listing.
+type RunPayload struct {
+	ID           int64           `json:"id"`
+	Name         string          `json:"name"`
+	Event        string          `json:"event"`
+	HeadBranch   string          `json:"head_branch"`
+	Status       string          `json:"status"`
+	Conclusion   *string         `json:"conclusion"`
+	CreatedAt    time.Time       `json:"created_at"`
+	RunStartedAt *time.Time      `json:"run_started_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+	HTMLURL      string          `json:"html_url"`
+	PullRequests []PullRequest   `json:"pull_requests"`
+	Raw          json.RawMessage `json:"-"`
+}
+
+// PullRequest links a run to a pull request.
+type PullRequest struct {
+	Number int `json:"number"`
+}
+
+// JobPayload is one job from the run jobs listing.
+type JobPayload struct {
+	Name        string     `json:"name"`
+	Status      string     `json:"status"`
+	Conclusion  *string    `json:"conclusion"`
+	StartedAt   *time.Time `json:"started_at"`
+	CompletedAt *time.Time `json:"completed_at"`
+}
+
+// ListRunsOptions controls one page request.
+type ListRunsOptions struct {
+	Page int
+	ETag string
+}
+
+// RunsPage is one page of the runs listing.
+type RunsPage struct {
+	TotalCount  int
+	Runs        []RunPayload
+	ETag        string
+	NotModified bool
+	Remaining   *int
+}
+
+// JobsPage holds the jobs of one run.
+type JobsPage struct {
+	TotalCount int
+	Jobs       []JobPayload
+	Raw        []json.RawMessage
+}
+
+// RawJSON returns the raw jobs array for storage.
+func (p *JobsPage) RawJSON() ([]byte, error) {
+	if len(p.Raw) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(p.Raw)
+}
+
+// Client is the subset of the GitHub API used by ingestion.
+type Client interface {
+	ListOrgRepos(ctx context.Context, org string) ([]Repo, error)
+	ListRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error)
+	ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error)
+}

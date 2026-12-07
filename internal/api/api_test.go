@@ -1,0 +1,355 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/laotree/ci-status/internal/api"
+	"github.com/laotree/ci-status/internal/model"
+)
+
+type fakeStore struct {
+	projects  []model.Project
+	rows      []model.MetricRow
+	runs      map[int64][]model.RunRow
+	syncs     []model.SyncRun
+	latest    map[int64]model.SyncRun
+	lastRuns  map[int64]model.RunRow
+	pingError error
+}
+
+func (f *fakeStore) Ping(context.Context) error { return f.pingError }
+
+func (f *fakeStore) ListProjects(context.Context) ([]model.Project, error) {
+	return f.projects, nil
+}
+
+func (f *fakeStore) ProjectByID(_ context.Context, id int64) (model.Project, error) {
+	for _, project := range f.projects {
+		if project.ID == id {
+			return project, nil
+		}
+	}
+	return model.Project{}, pgx.ErrNoRows
+}
+
+func (f *fakeStore) ListMetricRows(_ context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
+	var rows []model.MetricRow
+	for _, row := range f.rows {
+		if projectID != nil && row.ProjectID != *projectID {
+			continue
+		}
+		if row.CreatedAt.Before(since) {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func (f *fakeStore) ListRuns(_ context.Context, projectID int64, limit, offset int) ([]model.RunRow, error) {
+	all := f.runs[projectID]
+	if offset >= len(all) {
+		return nil, nil
+	}
+	all = all[offset:]
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+func (f *fakeStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow, error) {
+	var all []model.RunRow
+	for _, runs := range f.runs {
+		all = append(all, runs...)
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+func (f *fakeStore) ListSyncs(_ context.Context, limit int) ([]model.SyncRun, error) {
+	if limit > 0 && len(f.syncs) > limit {
+		return f.syncs[:limit], nil
+	}
+	return f.syncs, nil
+}
+
+func (f *fakeStore) LatestSyncs(context.Context) (map[int64]model.SyncRun, error) {
+	return f.latest, nil
+}
+
+func (f *fakeStore) LastRuns(context.Context) (map[int64]model.RunRow, error) {
+	return f.lastRuns, nil
+}
+
+func newServer(store *fakeStore, webDir string) *httptest.Server {
+	return httptest.NewServer(api.New(store, webDir).Handler())
+}
+
+func getJSON(t *testing.T, server *httptest.Server, path string, target any) int {
+	t.Helper()
+	resp, err := http.Get(server.URL + path)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	if target != nil {
+		if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func TestStatusAggregatesAndFlagsFreshSync(t *testing.T) {
+	now := time.Now()
+	rows := []model.MetricRow{}
+	for i := 0; i < 99; i++ {
+		rows = append(rows, model.MetricRow{ProjectID: 1, Conclusion: "success", Status: "completed", DurationSec: 60, CreatedAt: now.Add(-time.Hour)})
+	}
+	rows = append(rows, model.MetricRow{ProjectID: 1, Conclusion: "failure", Status: "completed", DurationSec: 120, CreatedAt: now.Add(-2 * time.Hour)})
+	rows = append(rows, model.MetricRow{ProjectID: 1, Conclusion: "failure", Status: "completed", DurationSec: 90, CreatedAt: now.Add(-25 * time.Hour)})
+
+	store := &fakeStore{
+		rows: rows,
+		syncs: []model.SyncRun{{
+			ID: 1, Kind: "runs", Status: "done", StartedAt: now.Add(-time.Minute),
+			Pages: 2, Requests: 3, DurationMS: 450,
+		}},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Overall          string `json:"overall"`
+		IngestionHealthy bool   `json:"ingestion_healthy"`
+		Totals24h        struct {
+			Total   int      `json:"total"`
+			Success int      `json:"success"`
+			Failure int      `json:"failure"`
+			Rate    *float64 `json:"success_rate"`
+			P50     *int64   `json:"p50_s"`
+		} `json:"totals_24h"`
+		Totals30d struct {
+			Total int `json:"total"`
+		} `json:"totals_30d"`
+		LastSync *struct {
+			Status string `json:"status"`
+		} `json:"last_sync"`
+	}
+	if code := getJSON(t, server, "/api/status", &response); code != http.StatusOK {
+		t.Fatalf("status code = %d", code)
+	}
+	if response.Overall != "operational" {
+		t.Errorf("overall = %q, want operational", response.Overall)
+	}
+	if !response.IngestionHealthy {
+		t.Error("ingestion_healthy = false, want true")
+	}
+	if response.Totals24h.Total != 100 || response.Totals24h.Success != 99 || response.Totals24h.Failure != 1 {
+		t.Errorf("totals_24h = %+v", response.Totals24h)
+	}
+	if response.Totals30d.Total != 101 {
+		t.Errorf("totals_30d = %+v", response.Totals30d)
+	}
+	if response.LastSync == nil || response.LastSync.Status != "done" {
+		t.Errorf("last_sync = %+v", response.LastSync)
+	}
+}
+
+func TestStatusUnknownWithoutCompletedRuns(t *testing.T) {
+	server := newServer(&fakeStore{}, "")
+	defer server.Close()
+
+	var response struct {
+		Overall          string `json:"overall"`
+		IngestionHealthy bool   `json:"ingestion_healthy"`
+		LastSync         any    `json:"last_sync"`
+	}
+	getJSON(t, server, "/api/status", &response)
+	if response.Overall != "unknown" {
+		t.Errorf("overall = %q, want unknown", response.Overall)
+	}
+	if response.IngestionHealthy {
+		t.Error("ingestion_healthy = true, want false")
+	}
+	if response.LastSync != nil {
+		t.Errorf("last_sync = %v, want null", response.LastSync)
+	}
+}
+
+func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
+	now := time.Now()
+	store := &fakeStore{
+		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", Enabled: true}},
+		rows: []model.MetricRow{
+			{ProjectID: 1, Conclusion: "success", Status: "completed", DurationSec: 30, CreatedAt: now},
+			{ProjectID: 1, Conclusion: "failure", Status: "completed", DurationSec: 40, CreatedAt: now},
+		},
+		lastRuns: map[int64]model.RunRow{
+			1: {RunID: 9, ProjectID: 1, Project: "nsgo-dev/nsgo", Workflow: "Test", Conclusion: "success", CreatedAt: now, DurationSec: 30, HTMLURL: "https://example.invalid/9"},
+		},
+		latest: map[int64]model.SyncRun{
+			1: {ID: 5, ProjectID: ptrInt(1), Project: "nsgo-dev/nsgo", Kind: "runs", Status: "done", StartedAt: now, Pages: 1},
+		},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Projects []struct {
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
+			Daily    []struct {
+				Date  string `json:"date"`
+				Total int    `json:"total"`
+			} `json:"daily"`
+			Stats30d struct {
+				Total int `json:"total"`
+			} `json:"stats_30d"`
+			LastRun *struct {
+				Workflow string `json:"workflow"`
+			} `json:"last_run"`
+		} `json:"projects"`
+	}
+	getJSON(t, server, "/api/projects", &response)
+	if len(response.Projects) != 1 {
+		t.Fatalf("projects = %d", len(response.Projects))
+	}
+	project := response.Projects[0]
+	if len(project.Daily) != 30 {
+		t.Errorf("daily buckets = %d, want 30", len(project.Daily))
+	}
+	if project.Stats30d.Total != 2 {
+		t.Errorf("stats_30d total = %d, want 2", project.Stats30d.Total)
+	}
+	if project.LastRun == nil || project.LastRun.Workflow != "Test" {
+		t.Errorf("last_run = %+v", project.LastRun)
+	}
+	if project.Daily[29].Date != now.UTC().Format("2006-01-02") {
+		t.Errorf("last bucket = %q", project.Daily[29].Date)
+	}
+}
+
+func TestProjectRunsAndMissingProject(t *testing.T) {
+	now := time.Now()
+	store := &fakeStore{
+		projects: []model.Project{{ID: 2, FullName: "nsgo-dev/kiln-app"}},
+		runs: map[int64][]model.RunRow{
+			2: {
+				{RunID: 1, ProjectID: 2, Project: "nsgo-dev/kiln-app", Workflow: "Build", Conclusion: "success", CreatedAt: now, HTMLURL: "https://example.invalid/1"},
+				{RunID: 2, ProjectID: 2, Project: "nsgo-dev/kiln-app", Workflow: "Test", Conclusion: "failure", CreatedAt: now.Add(-time.Minute), HTMLURL: "https://example.invalid/2"},
+			},
+		},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Runs []struct {
+			RunID    int64  `json:"run_id"`
+			Workflow string `json:"workflow"`
+			HTMLURL  string `json:"html_url"`
+		} `json:"runs"`
+	}
+	if code := getJSON(t, server, "/api/projects/2/runs?limit=1", &response); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if len(response.Runs) != 1 || response.Runs[0].RunID != 1 {
+		t.Errorf("runs = %+v", response.Runs)
+	}
+	if response.Runs[0].HTMLURL == "" {
+		t.Error("html_url missing")
+	}
+
+	if code := getJSON(t, server, "/api/projects/99/runs", nil); code != http.StatusNotFound {
+		t.Errorf("missing project status = %d, want 404", code)
+	}
+	if code := getJSON(t, server, "/api/projects/abc/runs", nil); code != http.StatusBadRequest {
+		t.Errorf("invalid id status = %d, want 400", code)
+	}
+
+	var recent struct {
+		Runs []struct {
+			RunID int64 `json:"run_id"`
+		} `json:"runs"`
+	}
+	if code := getJSON(t, server, "/api/runs?limit=2", &recent); code != http.StatusOK {
+		t.Errorf("recent runs status = %d", code)
+	}
+	if len(recent.Runs) != 2 {
+		t.Errorf("recent runs = %d, want 2", len(recent.Runs))
+	}
+}
+
+func TestSyncsEndpoint(t *testing.T) {
+	now := time.Now()
+	store := &fakeStore{syncs: []model.SyncRun{{
+		ID: 3, ProjectID: ptrInt(1), Project: "nsgo-dev/nsgo", Kind: "runs",
+		Status: "failed", StartedAt: now, Pages: 1, Requests: 2, RunsSeen: 100, Error: "rate limited",
+	}}}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Syncs []struct {
+			Project string `json:"project"`
+			Status  string `json:"status"`
+			Error   string `json:"error"`
+		} `json:"syncs"`
+	}
+	getJSON(t, server, "/api/syncs", &response)
+	if len(response.Syncs) != 1 || response.Syncs[0].Status != "failed" || response.Syncs[0].Error != "rate limited" {
+		t.Errorf("syncs = %+v", response.Syncs)
+	}
+}
+
+func TestWebServesAssetsAndFallsBackToIndex(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>status</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app.js"), []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := newServer(&fakeStore{}, dir)
+	defer server.Close()
+
+	for _, path := range []string{"/", "/projects/1", "/assets/app.js"} {
+		resp, err := http.Get(server.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestHealthzReportsDatabaseFailure(t *testing.T) {
+	server := newServer(&fakeStore{pingError: errors.New("down")}, "")
+	defer server.Close()
+	if code := getJSON(t, server, "/api/healthz", nil); code != http.StatusServiceUnavailable {
+		t.Errorf("healthz = %d, want 503", code)
+	}
+}
+
+func ptrInt(value int64) *int64 {
+	return &value
+}

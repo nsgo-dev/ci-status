@@ -1,10 +1,20 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/laotree/ci-status/internal/api"
 	"github.com/laotree/ci-status/internal/config"
+	"github.com/laotree/ci-status/internal/github"
+	"github.com/laotree/ci-status/internal/ingest"
+	"github.com/laotree/ci-status/internal/store"
 )
 
 func main() {
@@ -12,15 +22,87 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if cfg.DatabaseURL == "" {
+		log.Fatal("DATABASE_URL is required")
+	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok"}`))
-	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	log.Printf("listening on %s", cfg.Addr)
-	if err := http.ListenAndServe(cfg.Addr, mux); err != nil {
+	db, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
 		log.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		log.Fatal(err)
+	}
+
+	service := ingest.New(github.New(cfg.GitHubToken), db, ingest.Options{
+		MaxPages:        cfg.SyncMaxPages,
+		ProjectTimeout:  cfg.SyncTimeout,
+		ProjectsPerTick: cfg.SyncProjectLimit,
+	})
+	go runSync(ctx, cfg, service)
+
+	webDir := os.Getenv("WEB_DIR")
+	if webDir == "" {
+		webDir = "web/dist"
+	}
+	if _, err := os.Stat(webDir); err != nil {
+		log.Printf("web dir %q not found; build the frontend with make web-build", webDir)
+	}
+
+	server := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           api.New(db, webDir).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		log.Printf("listening on %s", cfg.Addr)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("serve: %v", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+}
+
+func runSync(ctx context.Context, cfg config.Config, service *ingest.Service) {
+	if cfg.GitHubToken == "" {
+		log.Printf("GITHUB_TOKEN is empty; periodic sync is disabled")
+		return
+	}
+	sync := func() {
+		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(cfg.SyncProjectLimit)*cfg.SyncTimeout)
+		defer cancel()
+		results := service.RunOnce(runCtx, []string{cfg.DemoOrg})
+		for _, result := range results {
+			log.Printf("sync %s: status=%s pages=%d requests=%d seen=%d inserted=%d updated=%d error=%q",
+				result.ProjectFullName, result.Status, result.Pages, result.Requests,
+				result.RunsSeen, result.RunsInserted, result.RunsUpdated, result.Error)
+		}
+	}
+	sync()
+
+	ticker := time.NewTicker(cfg.SyncInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sync()
+		}
 	}
 }

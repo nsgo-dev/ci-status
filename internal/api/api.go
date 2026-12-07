@@ -1,0 +1,430 @@
+// Package api serves the status JSON API and the built web page.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/laotree/ci-status/internal/metrics"
+	"github.com/laotree/ci-status/internal/model"
+)
+
+const (
+	defaultDays      = 30
+	maxDays          = 90
+	defaultRunLimit  = 20
+	maxRunLimit      = 100
+	defaultSyncLimit = 20
+	maxSyncLimit     = 100
+	maxSyncAge       = 15 * time.Minute
+)
+
+// Store is the read side needed by the API.
+type Store interface {
+	Ping(ctx context.Context) error
+	ListProjects(ctx context.Context) ([]model.Project, error)
+	ProjectByID(ctx context.Context, id int64) (model.Project, error)
+	ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error)
+	ListRuns(ctx context.Context, projectID int64, limit, offset int) ([]model.RunRow, error)
+	ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, error)
+	ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, error)
+	LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error)
+	LastRuns(ctx context.Context) (map[int64]model.RunRow, error)
+}
+
+// Server serves the JSON API and static assets.
+type Server struct {
+	st     Store
+	webDir string
+	now    func() time.Time
+}
+
+// New returns a server for the given store and web build directory.
+func New(st Store, webDir string) *Server {
+	return &Server{st: st, webDir: webDir, now: time.Now}
+}
+
+// Handler returns the HTTP routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/healthz", s.handleHealthz)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/projects", s.handleProjects)
+	mux.HandleFunc("GET /api/projects/{id}/metrics", s.handleProjectMetrics)
+	mux.HandleFunc("GET /api/projects/{id}/runs", s.handleProjectRuns)
+	mux.HandleFunc("GET /api/runs", s.handleRuns)
+	mux.HandleFunc("GET /api/syncs", s.handleSyncs)
+	mux.HandleFunc("GET /{path...}", s.handleWeb)
+	return mux
+}
+
+type syncInfo struct {
+	At         time.Time `json:"at"`
+	Status     string    `json:"status"`
+	Pages      int       `json:"pages"`
+	Requests   int       `json:"requests"`
+	DurationMS int64     `json:"duration_ms"`
+	Error      string    `json:"error,omitempty"`
+	AgeSeconds int64     `json:"age_seconds"`
+}
+
+type statusResponse struct {
+	Overall          string              `json:"overall"`
+	GeneratedAt      time.Time           `json:"generated_at"`
+	Totals24h        metrics.WindowStats `json:"totals_24h"`
+	Totals30d        metrics.WindowStats `json:"totals_30d"`
+	IngestionHealthy bool                `json:"ingestion_healthy"`
+	LastSync         *syncInfo           `json:"last_sync"`
+}
+
+type runInfo struct {
+	RunID       int64     `json:"run_id"`
+	Project     string    `json:"project"`
+	Workflow    string    `json:"workflow"`
+	Event       string    `json:"event"`
+	Branch      string    `json:"branch"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	CreatedAt   time.Time `json:"created_at"`
+	DurationSec int64     `json:"duration_s"`
+	HTMLURL     string    `json:"html_url"`
+}
+
+type projectInfo struct {
+	ID       int64               `json:"id"`
+	Org      string              `json:"org"`
+	FullName string              `json:"full_name"`
+	Enabled  bool                `json:"enabled"`
+	Archived bool                `json:"archived"`
+	Stats24h metrics.WindowStats `json:"stats_24h"`
+	Stats30d metrics.WindowStats `json:"stats_30d"`
+	Daily    []metrics.DayBucket `json:"daily"`
+	LastRun  *runInfo            `json:"last_run"`
+	LastSync *syncInfo           `json:"last_sync"`
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.st.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	now := s.now()
+	rows, err := s.st.ListMetricRows(r.Context(), nil, metrics.WindowStart(now, defaultDays))
+	if err != nil {
+		s.serverError(w, "list metric rows", err)
+		return
+	}
+	rows24 := filterSince(rows, now.Add(-24*time.Hour))
+
+	syncs, err := s.st.ListSyncs(r.Context(), 1)
+	if err != nil {
+		s.serverError(w, "list syncs", err)
+		return
+	}
+	var lastSync *syncInfo
+	if len(syncs) > 0 {
+		info := syncInfoFrom(syncs[0], now)
+		lastSync = &info
+	}
+
+	healthy := lastSync != nil && lastSync.Status != "failed" && lastSync.AgeSeconds <= int64(maxSyncAge.Seconds())
+	response := statusResponse{
+		Overall:          metrics.Overall(metrics.Summarize(rows24)),
+		GeneratedAt:      now.UTC(),
+		Totals24h:        metrics.Summarize(rows24),
+		Totals30d:        metrics.Summarize(rows),
+		IngestionHealthy: healthy,
+		LastSync:         lastSync,
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
+	now := s.now()
+	projects, err := s.st.ListProjects(r.Context())
+	if err != nil {
+		s.serverError(w, "list projects", err)
+		return
+	}
+	rows, err := s.st.ListMetricRows(r.Context(), nil, metrics.WindowStart(now, defaultDays))
+	if err != nil {
+		s.serverError(w, "list metric rows", err)
+		return
+	}
+	lastRuns, err := s.st.LastRuns(r.Context())
+	if err != nil {
+		s.serverError(w, "last runs", err)
+		return
+	}
+	latestSyncs, err := s.st.LatestSyncs(r.Context())
+	if err != nil {
+		s.serverError(w, "latest syncs", err)
+		return
+	}
+
+	byProject := groupRows(rows)
+	infos := make([]projectInfo, 0, len(projects))
+	for _, project := range projects {
+		projectRows := byProject[project.ID]
+		info := projectInfo{
+			ID:       project.ID,
+			Org:      project.OrgLogin,
+			FullName: project.FullName,
+			Enabled:  project.Enabled,
+			Archived: project.Archived,
+			Stats24h: metrics.Summarize(filterSince(projectRows, now.Add(-24*time.Hour))),
+			Stats30d: metrics.Summarize(projectRows),
+			Daily:    metrics.DailyBuckets(projectRows, now, defaultDays),
+		}
+		if run, ok := lastRuns[project.ID]; ok {
+			converted := runInfoFrom(run)
+			info.LastRun = &converted
+		}
+		if sync, ok := latestSyncs[project.ID]; ok {
+			converted := syncInfoFrom(sync, now)
+			info.LastSync = &converted
+		}
+		infos = append(infos, info)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": infos, "generated_at": now.UTC()})
+}
+
+func (s *Server) handleProjectMetrics(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	project, err := s.st.ProjectByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "project not found")
+			return
+		}
+		s.serverError(w, "project by id", err)
+		return
+	}
+	days := queryInt(r, "days", defaultDays, 1, maxDays)
+	now := s.now()
+	rows, err := s.st.ListMetricRows(r.Context(), &id, metrics.WindowStart(now, days))
+	if err != nil {
+		s.serverError(w, "list metric rows", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project": map[string]any{"id": project.ID, "full_name": project.FullName},
+		"days":    days,
+		"stats":   metrics.Summarize(rows),
+		"daily":   metrics.DailyBuckets(rows, now, days),
+	})
+}
+
+func (s *Server) handleProjectRuns(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	if _, err := s.st.ProjectByID(r.Context(), id); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "project not found")
+			return
+		}
+		s.serverError(w, "project by id", err)
+		return
+	}
+	limit := queryInt(r, "limit", defaultRunLimit, 1, maxRunLimit)
+	offset := queryInt(r, "offset", 0, 0, 1_000_000)
+	runs, err := s.st.ListRuns(r.Context(), id, limit, offset)
+	if err != nil {
+		s.serverError(w, "list runs", err)
+		return
+	}
+	infos := make([]runInfo, 0, len(runs))
+	for _, run := range runs {
+		infos = append(infos, runInfoFrom(run))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": infos, "limit": limit, "offset": offset})
+}
+
+func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", defaultRunLimit, 1, maxRunLimit)
+	runs, err := s.st.ListRecentRuns(r.Context(), limit)
+	if err != nil {
+		s.serverError(w, "list recent runs", err)
+		return
+	}
+	infos := make([]runInfo, 0, len(runs))
+	for _, run := range runs {
+		infos = append(infos, runInfoFrom(run))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": infos})
+}
+
+func (s *Server) handleSyncs(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", defaultSyncLimit, 1, maxSyncLimit)
+	syncs, err := s.st.ListSyncs(r.Context(), limit)
+	if err != nil {
+		s.serverError(w, "list syncs", err)
+		return
+	}
+	now := s.now()
+	type syncRow struct {
+		syncInfo
+		ID           int64      `json:"id"`
+		Project      string     `json:"project"`
+		Kind         string     `json:"kind"`
+		FinishedAt   *time.Time `json:"finished_at"`
+		RunsSeen     int        `json:"runs_seen"`
+		RunsInserted int        `json:"runs_inserted"`
+		RunsUpdated  int        `json:"runs_updated"`
+	}
+	rows := make([]syncRow, 0, len(syncs))
+	for _, sync := range syncs {
+		rows = append(rows, syncRow{
+			syncInfo:     syncInfoFrom(sync, now),
+			ID:           sync.ID,
+			Project:      sync.Project,
+			Kind:         sync.Kind,
+			FinishedAt:   sync.FinishedAt,
+			RunsSeen:     sync.RunsSeen,
+			RunsInserted: sync.RunsInserted,
+			RunsUpdated:  sync.RunsUpdated,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"syncs": rows})
+}
+
+func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
+	if s.webDir == "" {
+		http.NotFound(w, r)
+		return
+	}
+	clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+	if clean == "." {
+		clean = ""
+	}
+	target := filepath.Join(s.webDir, clean)
+	rel, err := filepath.Rel(s.webDir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		http.NotFound(w, r)
+		return
+	}
+	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, target)
+		return
+	}
+	index := filepath.Join(s.webDir, "index.html")
+	if _, err := os.Stat(index); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, index)
+}
+
+func (s *Server) serverError(w http.ResponseWriter, action string, err error) {
+	log.Printf("api: %s: %v", action, err)
+	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
+func groupRows(rows []model.MetricRow) map[int64][]model.MetricRow {
+	grouped := make(map[int64][]model.MetricRow)
+	for _, row := range rows {
+		grouped[row.ProjectID] = append(grouped[row.ProjectID], row)
+	}
+	return grouped
+}
+
+func filterSince(rows []model.MetricRow, since time.Time) []model.MetricRow {
+	filtered := make([]model.MetricRow, 0, len(rows))
+	for _, row := range rows {
+		if !row.CreatedAt.Before(since) {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered
+}
+
+func runInfoFrom(run model.RunRow) runInfo {
+	return runInfo{
+		RunID:       run.RunID,
+		Project:     run.Project,
+		Workflow:    run.Workflow,
+		Event:       run.Event,
+		Branch:      run.Branch,
+		Status:      run.Status,
+		Conclusion:  run.Conclusion,
+		CreatedAt:   run.CreatedAt.UTC(),
+		DurationSec: run.DurationSec,
+		HTMLURL:     run.HTMLURL,
+	}
+}
+
+func syncInfoFrom(sync model.SyncRun, now time.Time) syncInfo {
+	age := int64(now.Sub(sync.StartedAt).Seconds())
+	if age < 0 {
+		age = 0
+	}
+	return syncInfo{
+		At:         sync.StartedAt.UTC(),
+		Status:     sync.Status,
+		Pages:      sync.Pages,
+		Requests:   sync.Requests,
+		DurationMS: sync.DurationMS,
+		Error:      sync.Error,
+		AgeSeconds: age,
+	}
+}
+
+func parseID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid project id")
+		return 0, false
+	}
+	return id, true
+}
+
+func queryInt(r *http.Request, key string, fallback, min, max int) int {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	if value < min {
+		return min
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("api: write json: %v", err)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
