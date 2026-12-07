@@ -131,3 +131,58 @@ TSX or React; pixel-perfect parity.
   verified against build and test output, live data, static headers,
   screenshots at 1440/375/dark, and database counts. Commands and results
   are recorded in PR #2. No follow-up rounds.
+
+## CI-003 — Scope the stats to each project's CI workflows
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+Make the page reflect each project's CI, not every workflow on every
+branch. Select the project's CI workflows, sync runs per workflow, and
+aggregate only those.
+
+### Scope
+
+In: workflow discovery and selection by workflow file path; per-workflow
+sync with its own watermark and ETag; workflow id and path on metrics;
+workflow breakdown in the API and page; default branch stored; migration
+that only adds tables and columns; README semantics.
+
+Out: changes to the sync transport, authentication, deployment, or the
+GitHub client's retry policy; deleting existing rows.
+
+### Acceptance criteria
+
+1. A project's selected workflows are stored and default to `ci.yml`,
+   `test.yml`, `tests.yml`, `check.yml`, `build.yml`, or `lint.yml` by
+   path, with a meta-workflow fallback when none match.
+2. Runs are fetched through the workflow-scoped endpoint and each workflow
+   keeps its own watermark and ETag; a test asserts the endpoint, pages,
+   and stop condition.
+3. Statistics, the banner, daily buckets, and recent runs include only
+   selected workflows; a fixture with unrelated workflow failures does not
+   change them.
+4. The page shows each project's workflows with latest status, 30-day
+   success rate, and duration; numbers match database queries.
+5. A project with no matching CI workflow shows that state explicitly.
+6. The migration is additive and idempotent; existing rows remain, and
+   reverting the change restores the previous scope.
+7. Live demo: `nsgo` shows Test and Check; `kiln-app`, `homebrew-tap`,
+   and `nsgo-game` show CI; the banner is computed from those runs only.
+8. Root and web builds and tests pass; the NSGo web build passes; the page
+   renders at 1440, 375, and dark.
+9. No credentials or local absolute paths enter the commit.
+10. README documents what counts as CI.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
