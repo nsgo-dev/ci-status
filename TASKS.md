@@ -66,3 +66,60 @@ page auth, public deployment, alerts, retention jobs, multi-node scheduling.
   verified against build and test output, live `nsgo-dev` data, database
   counts, and a page screenshot. Commands and results are recorded in
   PR #1. No follow-up rounds.
+
+## CI-002 — Replace the React frontend with an NSGo web app
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+Serve the same status page from an NSGo app on the web target (Go to
+WebAssembly), keep the existing JSON API and PostgreSQL, and remove the
+React, Vite, and npm toolchain.
+
+### Scope
+
+In: rewrite the page in NSGo with the same information (banner, tiles,
+project strips, daily tables, recent runs, ingestion health), 30 second
+refresh, light and dark appearance, narrow widths; same-origin API calls;
+serve NSGo build output with correct MIME and cache headers; local demo.
+
+Out: backend, API, schema, and sync changes; native or mobile packages;
+TSX or React; pixel-perfect parity.
+
+### Acceptance criteria
+
+1. React and Vite files are gone, `package.json` and the npm lockfile are
+   deleted, and building or serving the page needs no Node.
+2. Root `go build ./... && go test ./...` pass.
+3. `cd web && go build ./... && go test ./...` pass without a database,
+   network, or token.
+4. `make web-build` produces `web/dist/site` with `index.html`,
+   `nsgo.json`, and `app.*.wasm`; `go.mod` pins
+   `github.com/nsgo-dev/nsgo v0.5.0` as a tool.
+5. The page shows the four banner states, four tiles, one card per project
+   with a 30-day strip and daily table, 20 recent runs, and 10 ingestion
+   rows; it stays usable at 375 pixels and 1440 pixels wide.
+6. Data refreshes every 30 seconds; an API failure shows an error and
+   keeps the previous snapshot.
+7. Static responses use `application/wasm`, `Content-Encoding` for
+   precompressed files, immutable caching for hashed assets, no caching
+   for `index.html` and `nsgo.json`, and 404 for a missing asset with an
+   extension.
+8. Live data matches the database: the banner, project counts, and recent
+   runs agree with `psql` queries after a sync.
+9. No token, password, or local absolute path enters the commit;
+   PostgreSQL still binds to `127.0.0.1` only.
+10. README reproduces the page with Go and Docker only.
+
+### Environment
+
+- Eva status: Pending re-check after the NSGo module exists
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
