@@ -42,6 +42,7 @@ func main() {
 		MaxPages:        cfg.SyncMaxPages,
 		ProjectTimeout:  cfg.SyncTimeout,
 		ProjectsPerTick: cfg.SyncProjectLimit,
+		JobsPerProject:  cfg.JobsPerProject,
 	})
 	go runSync(ctx, cfg, service)
 

@@ -54,11 +54,13 @@ type PullRequest struct {
 
 // JobPayload is one job from the run jobs listing.
 type JobPayload struct {
+	ID          int64      `json:"id"`
 	Name        string     `json:"name"`
 	Status      string     `json:"status"`
 	Conclusion  *string    `json:"conclusion"`
 	StartedAt   *time.Time `json:"started_at"`
 	CompletedAt *time.Time `json:"completed_at"`
+	RunnerName  string     `json:"runner_name"`
 }
 
 // ListRunsOptions controls one page request.

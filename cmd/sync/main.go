@@ -36,6 +36,7 @@ func main() {
 	all := flag.Bool("all", false, "sync every enabled project")
 	maxPages := flag.Int("max-pages", 0, "page budget per project; 0 uses the configured default")
 	timeout := flag.Duration("timeout", 5*time.Minute, "time budget per project for this run")
+	jobs := flag.Int("jobs", 0, "job samples per project this run; 0 uses the configured default")
 	migrateOnly := flag.Bool("migrate-only", false, "apply migrations and exit")
 	asJSON := flag.Bool("json", false, "print results as JSON")
 	flag.Var(&projects, "project", "sync one project, for example owner/repo; repeatable")
@@ -66,10 +67,15 @@ func main() {
 	if cfg.GitHubToken == "" {
 		log.Fatal("GITHUB_TOKEN is required for sync")
 	}
+	jobsPerProject := cfg.JobsPerProject
+	if *jobs > 0 {
+		jobsPerProject = *jobs
+	}
 	service := ingest.New(github.New(cfg.GitHubToken), db, ingest.Options{
 		MaxPages:        cfg.SyncMaxPages,
 		ProjectTimeout:  *timeout,
 		ProjectsPerTick: cfg.SyncProjectLimit,
+		JobsPerProject:  jobsPerProject,
 	})
 
 	if *org != "" {

@@ -526,42 +526,48 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 	list := core.Each(func() []WorkflowInfo { return item().Workflows },
 		func(workflow WorkflowInfo) int64 { return workflow.WorkflowID },
 		func(cx *core.Scope, workflow func() WorkflowInfo, _ func() int) core.Node {
+			open := core.NewSignal(cx, false)
 			return core.View{TestID: fmt.Sprintf("workflow-%d-%d", id, workflow().WorkflowID),
-				Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10,
-					Padding: core.Symmetric(8, 12), Background: pageBG, CornerRadius: 10},
-				Children: []core.Node{
-					core.View{StyleFunc: func() core.Style {
-						status := ""
-						if workflow().LastRun != nil {
-							status = workflow().LastRun.Conclusion
-						}
-						return core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4,
-							Background: toneColor(conclusionTone(status))}
-					}},
-					core.Text{ContentFunc: func() string {
-						if name := workflow().Name; name != "" {
-							return name
-						}
-						return workflow().Path
-					}, Style: core.Style{Color: ink, FontSize: 13, FontWeight: core.FontWeightSemibold}},
-					core.Text{ContentFunc: func() string {
-						workflowInfo := workflow()
-						if workflowInfo.Stats.Total == 0 {
-							if workflowInfo.LastRun == nil {
-								return "No runs"
-							}
-							return "No runs in window · last " + relativeTime(workflowInfo.LastRun.CreatedAt, time.Now())
-						}
-						if workflowInfo.LastRun == nil {
-							return "No runs"
-						}
-						return conclusionLabel(workflowInfo.LastRun.Conclusion)
-					}, Style: core.Style{Color: mutedInk, FontSize: 11}},
-					core.Text{ContentFunc: func() string {
-						stats := workflow().Stats
-						return formatRate(stats.SuccessRate) + " · " + formatCount(stats.Total) + " runs · " +
-							formatDuration(stats.P50Seconds)
-					}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+				Style: core.Style{Gap: 4}, Children: []core.Node{
+					core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10,
+						Padding: core.Symmetric(8, 12), Background: pageBG, CornerRadius: 10},
+						Children: []core.Node{
+							core.View{StyleFunc: func() core.Style {
+								status := ""
+								if workflow().LastRun != nil {
+									status = workflow().LastRun.Conclusion
+								}
+								return core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4,
+									Background: toneColor(conclusionTone(status))}
+							}},
+							core.Text{ContentFunc: func() string {
+								if name := workflow().Name; name != "" {
+									return name
+								}
+								return workflow().Path
+							}, Style: core.Style{Color: ink, FontSize: 13, FontWeight: core.FontWeightSemibold}},
+							core.Text{ContentFunc: func() string {
+								workflowInfo := workflow()
+								if workflowInfo.Stats.Total == 0 {
+									if workflowInfo.LastRun == nil {
+										return "No runs"
+									}
+									return "No runs in window · last " + relativeTime(workflowInfo.LastRun.CreatedAt, time.Now())
+								}
+								if workflowInfo.LastRun == nil {
+									return "No runs"
+								}
+								return conclusionLabel(workflowInfo.LastRun.Conclusion)
+							}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+							core.Text{ContentFunc: func() string {
+								stats := workflow().Stats
+								return formatRate(stats.SuccessRate) + " · " + formatCount(stats.Total) + " runs · " +
+									formatDuration(stats.P50Seconds)
+							}, Style: core.Style{Color: mutedInk, FontSize: 11}},
+						}},
+					ui.Collapsible{Open: open.Get, OnOpenChange: open.Set, Text: "Duration & trend",
+						Style:   core.Style{Padding: core.Edges{Left: 12}},
+						Content: durationPanel(workflow)},
 				}}
 		})
 	empty := core.Show{When: func() bool { return len(item().Workflows) == 0 },
@@ -573,6 +579,128 @@ func workflowList(item func() ProjectInfo, id int64) core.Node {
 		core.Text{Content: "CI workflows", Style: core.Style{Color: mutedInk, FontSize: 10}},
 		core.View{Style: core.Style{Gap: 6}, Children: []core.Node{empty, list}},
 	}}
+}
+
+func durationPanel(workflow func() WorkflowInfo) core.Node {
+	trendBars := core.View{Style: core.Style{Direction: core.Row, Height: core.Pt(56), Gap: 2, AlignItems: core.AlignEnd},
+		Children: []core.Node{core.Each(func() []DurationDay { return workflow().DurationTrend },
+			func(day DurationDay) string { return day.Date },
+			func(cx *core.Scope, day func() DurationDay, _ func() int) core.Node {
+				return core.View{Label: durationLabel(day()), StyleFunc: func() core.Style {
+					d := day()
+					height := core.Points(2)
+					background := core.RGB(0x2a2334)
+					if d.P50Seconds != nil {
+						max := maxDuration(workflow().DurationTrend)
+						if max > 0 {
+							height = 4 + core.Points(float32(*d.P50Seconds)/float32(max)*52)
+						}
+						background = purple
+					}
+					return core.Style{Width: core.Pt(6), FlexGrow: 1, MinWidth: core.Pt(2),
+						Height: core.Pt(height), Background: background, CornerRadius: 2}
+				}}
+			})}}
+	components := core.Each(func() []JobComponent { return workflow().Components },
+		func(component JobComponent) string { return component.Name },
+		func(cx *core.Scope, component func() JobComponent, _ func() int) core.Node {
+			return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+				core.Text{ContentFunc: func() string { return component().Name }, MaxLines: 1,
+					Style: core.Style{Color: ink, FontSize: 12, FlexGrow: 1, MinWidth: core.Pt(100)}},
+				core.View{Style: core.Style{Width: core.Pt(100), Height: core.Pt(6), Background: core.RGB(0x2a2334),
+					CornerRadius: 3}, Children: []core.Node{
+					core.View{StyleFunc: func() core.Style {
+						return core.Style{Height: core.Pt(6), CornerRadius: 3, Background: purple,
+							Width: core.Pct(componentWidth(component(), workflow().Components))}
+					}},
+				}},
+				core.Text{ContentFunc: func() string {
+					return "p50 " + formatDuration(component().P50Seconds) + " · avg " +
+						formatDuration(component().AverageSeconds) + " · " +
+						strconv.Itoa(component().Samples) + " runs"
+				}, Style: core.Style{Color: mutedInk, FontSize: 9, Width: core.Pt(130), TextAlign: core.TextAlignEnd}},
+			}}
+		})
+	jobs := core.Each(func() []JobInfo { return workflow().LatestJobs },
+		func(job JobInfo) int64 { return job.JobID },
+		func(cx *core.Scope, job func() JobInfo, _ func() int) core.Node {
+			return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
+				Padding: core.Symmetric(3, 0)}, Children: []core.Node{
+				core.View{StyleFunc: func() core.Style {
+					return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4,
+						Background: toneColor(conclusionTone(job().Conclusion))}
+				}},
+				core.Text{ContentFunc: func() string { return job().Name }, MaxLines: 1,
+					Style: core.Style{Color: ink, FontSize: 11, FlexGrow: 1, MinWidth: core.Pt(0)}},
+				core.Text{ContentFunc: func() string { return jobDurationLabel(job()) },
+					Style: core.Style{Color: mutedInk, FontSize: 10, Width: core.Pt(70), TextAlign: core.TextAlignEnd}},
+			}}
+		})
+	return core.View{Style: core.Style{Gap: 8, Padding: core.All(12), Background: cardBG,
+		BorderWidth: 1, BorderColor: cardLine, CornerRadius: 10}, Children: []core.Node{
+		core.Text{Content: "Daily median duration", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		trendBars,
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
+			core.Text{ContentFunc: func() string {
+				days := workflow().DurationTrend
+				if len(days) == 0 {
+					return ""
+				}
+				return formatDay(days[0].Date)
+			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+			core.Text{ContentFunc: func() string {
+				days := workflow().DurationTrend
+				if len(days) == 0 {
+					return ""
+				}
+				return formatDay(days[len(days)-1].Date)
+			}, Style: core.Style{Color: mutedInk, FontSize: 9}},
+		}},
+		core.Text{Content: "Components · median job duration", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		components,
+		core.Text{Content: "Latest run jobs", Style: core.Style{Color: mutedInk, FontSize: 10}},
+		jobs,
+	}}
+}
+
+func durationLabel(day DurationDay) string {
+	if day.Runs == 0 {
+		return formatDay(day.Date) + ": no runs"
+	}
+	return formatDay(day.Date) + ": median " + formatDuration(day.P50Seconds) +
+		", average " + formatDuration(day.AverageSeconds) + ", max " + formatDuration(day.MaxSeconds)
+}
+
+func maxDuration(days []DurationDay) int64 {
+	max := int64(0)
+	for _, day := range days {
+		if day.P50Seconds != nil && *day.P50Seconds > max {
+			max = *day.P50Seconds
+		}
+	}
+	return max
+}
+
+func componentWidth(component JobComponent, components []JobComponent) float32 {
+	max := int64(1)
+	for _, other := range components {
+		if other.P50Seconds != nil && *other.P50Seconds > max {
+			max = *other.P50Seconds
+		}
+	}
+	median := int64(1)
+	if component.P50Seconds != nil {
+		median = *component.P50Seconds
+	}
+	return float32(median) / float32(max) * 100
+}
+
+func jobDurationLabel(job JobInfo) string {
+	if job.DurationSec > 0 {
+		seconds := job.DurationSec
+		return formatDuration(&seconds)
+	}
+	return conclusionLabel(job.Conclusion)
 }
 
 func projectStats(item func() ProjectInfo) core.Node {

@@ -28,7 +28,17 @@ type fakeStore struct {
 	lastRuns       map[int64]model.RunRow
 	workflows      map[int64][]model.Workflow
 	lastByWorkflow map[int64]map[int64]model.RunRow
+	components     map[int64]map[int64][]model.JobComponent
+	latestJobs     map[int64]map[int64][]model.Job
 	pingError      error
+}
+
+func (f *fakeStore) AllJobComponents(context.Context, time.Time) (map[int64]map[int64][]model.JobComponent, error) {
+	return f.components, nil
+}
+
+func (f *fakeStore) AllLatestJobs(context.Context) (map[int64]map[int64][]model.Job, error) {
+	return f.latestJobs, nil
 }
 
 func (f *fakeStore) AllSelectedWorkflows(context.Context) (map[int64][]model.Workflow, error) {
@@ -236,6 +246,12 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 		lastByWorkflow: map[int64]map[int64]model.RunRow{
 			1: {42: {RunID: 9, ProjectID: 1, WorkflowID: 42, Project: "nsgo-dev/nsgo", Workflow: "Test", Conclusion: "success", CreatedAt: now, DurationSec: 30, HTMLURL: "https://example.invalid/9"}},
 		},
+		components: map[int64]map[int64][]model.JobComponent{
+			1: {42: {{Name: "test", Samples: 2, AverageSeconds: ptrInt(90), P50Seconds: ptrInt(90)}}},
+		},
+		latestJobs: map[int64]map[int64][]model.Job{
+			1: {42: {{JobID: 7, RunID: 9, WorkflowID: 42, Name: "test", Conclusion: "success", DurationSec: 90}}},
+		},
 		latest: map[int64]model.SyncRun{
 			1: {ID: 5, ProjectID: ptrInt(1), Project: "nsgo-dev/nsgo", Kind: "workflow", Workflow: "Test", Status: "done", StartedAt: now, Pages: 1},
 		},
@@ -259,6 +275,16 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 				Stats struct {
 					Total int `json:"total"`
 				} `json:"stats"`
+				DurationTrend []struct {
+					Date string `json:"date"`
+					Runs int    `json:"runs"`
+				} `json:"duration_trend"`
+				Components []struct {
+					Name string `json:"name"`
+				} `json:"components"`
+				LatestJobs []struct {
+					Name string `json:"name"`
+				} `json:"latest_jobs"`
 				LastRun *struct {
 					Workflow string `json:"workflow"`
 				} `json:"last_run"`
@@ -284,6 +310,16 @@ func TestProjectsIncludesDailyBucketsAndLastRun(t *testing.T) {
 	}
 	if len(project.Workflows) != 1 || project.Workflows[0].Name != "Test" || project.Workflows[0].Stats.Total != 2 {
 		t.Errorf("workflows = %+v", project.Workflows)
+	}
+	workflow := project.Workflows[0]
+	if len(workflow.DurationTrend) != 30 || workflow.DurationTrend[29].Runs != 2 {
+		t.Errorf("duration trend = %+v", workflow.DurationTrend)
+	}
+	if len(workflow.Components) != 1 || workflow.Components[0].Name != "test" {
+		t.Errorf("components = %+v", workflow.Components)
+	}
+	if len(workflow.LatestJobs) != 1 || workflow.LatestJobs[0].Name != "test" {
+		t.Errorf("latest jobs = %+v", workflow.LatestJobs)
 	}
 	if project.Daily[29].Date != now.UTC().Format("2006-01-02") {
 		t.Errorf("last bucket = %q", project.Daily[29].Date)

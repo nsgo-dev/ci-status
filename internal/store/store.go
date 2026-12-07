@@ -274,6 +274,165 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 	return inserted, nil
 }
 
+// SaveJobs replaces one run's jobs, updates its counters, and marks it
+// fetched.
+func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM ci_jobs WHERE project_id = $1 AND run_id = $2`, projectID, runID); err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO ci_jobs (project_id, run_id, workflow_id, job_id, name, status,
+			    conclusion, started_at, completed_at, duration_s, runner_name)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			 ON CONFLICT (project_id, job_id) DO UPDATE
+			 SET run_id = EXCLUDED.run_id, workflow_id = EXCLUDED.workflow_id,
+			     name = EXCLUDED.name, status = EXCLUDED.status,
+			     conclusion = EXCLUDED.conclusion, started_at = EXCLUDED.started_at,
+			     completed_at = EXCLUDED.completed_at, duration_s = EXCLUDED.duration_s,
+			     runner_name = EXCLUDED.runner_name`,
+			projectID, runID, job.WorkflowID, job.JobID, job.Name, job.Status,
+			job.Conclusion, job.StartedAt, job.CompletedAt, job.DurationSec,
+			job.RunnerName); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE ci_metrics SET jobs_total = $3, jobs_failed = $4, jobs_fetched_at = now()
+		 WHERE project_id = $1 AND run_id = $2`,
+		projectID, runID, total, failed); err != nil {
+		return err
+	}
+	if len(rawJobs) > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE ci_logs SET raw_jobs = $3 WHERE project_id = $1 AND run_id = $2`,
+			projectID, runID, string(rawJobs)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// JobCandidates returns runs that need job data: the two newest runs per day
+// and failed runs, newest first.
+func (s *Store) JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT run_id FROM (
+		    SELECT m.run_id, m.run_created_at, m.conclusion,
+		           row_number() OVER (
+		               PARTITION BY date_trunc('day', m.run_created_at)
+		               ORDER BY m.run_created_at DESC
+		           ) AS day_rank
+		    FROM ci_metrics m
+		    WHERE m.project_id = $1 AND m.workflow_id = $2
+		      AND m.jobs_fetched_at IS NULL
+		      AND m.run_created_at >= $3
+		 ) ranked
+		 WHERE day_rank <= 2
+		    OR conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')
+		 ORDER BY (day_rank <= 2) DESC,
+		          (conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')) DESC,
+		          run_created_at DESC
+		 LIMIT $4`, projectID, workflowID, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// AllJobComponents aggregates job durations by workflow and job name.
+func (s *Store) AllJobComponents(ctx context.Context, since time.Time) (map[int64]map[int64][]model.JobComponent, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT j.project_id, j.workflow_id, j.name, count(*),
+		        avg(j.duration_s)::bigint,
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY j.duration_s)::bigint
+		 FROM ci_jobs j
+		 JOIN project_workflows w ON w.project_id = j.project_id
+		      AND w.workflow_id = j.workflow_id AND w.selected
+		 WHERE j.started_at >= $1 AND j.duration_s > 0
+		 GROUP BY 1, 2, 3
+		 ORDER BY 1, 2, 5 DESC`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[int64]map[int64][]model.JobComponent)
+	for rows.Next() {
+		var projectID int64
+		var component model.JobComponent
+		var average, p50 int64
+		if err := rows.Scan(&projectID, &component.WorkflowID, &component.Name,
+			&component.Samples, &average, &p50); err != nil {
+			return nil, err
+		}
+		component.AverageSeconds = &average
+		component.P50Seconds = &p50
+		if result[projectID] == nil {
+			result[projectID] = make(map[int64][]model.JobComponent)
+		}
+		result[projectID][component.WorkflowID] = append(result[projectID][component.WorkflowID], component)
+	}
+	return result, rows.Err()
+}
+
+// AllLatestJobs returns the jobs of the latest completed run per workflow.
+func (s *Store) AllLatestJobs(ctx context.Context) (map[int64]map[int64][]model.Job, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT j.project_id, j.workflow_id, j.job_id, j.run_id, j.name, j.status,
+		        j.conclusion, j.started_at, j.completed_at, j.duration_s, j.runner_name
+		 FROM ci_jobs j
+		 JOIN (
+		     SELECT DISTINCT ON (m.project_id, m.workflow_id)
+		            m.project_id, m.workflow_id, m.run_id
+		     FROM ci_metrics m
+		     JOIN project_workflows w ON w.project_id = m.project_id
+		          AND w.workflow_id = m.workflow_id AND w.selected
+		     WHERE m.status = 'completed' AND m.jobs_fetched_at IS NOT NULL
+		     ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC
+		 ) latest ON latest.project_id = j.project_id
+		          AND latest.workflow_id = j.workflow_id
+		          AND latest.run_id = j.run_id
+		 ORDER BY j.project_id, j.workflow_id, j.started_at NULLS LAST`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[int64]map[int64][]model.Job)
+	for rows.Next() {
+		var projectID int64
+		var job model.Job
+		if err := rows.Scan(&projectID, &job.WorkflowID, &job.JobID, &job.RunID,
+			&job.Name, &job.Status, &job.Conclusion, &job.StartedAt,
+			&job.CompletedAt, &job.DurationSec, &job.RunnerName); err != nil {
+			return nil, err
+		}
+		if result[projectID] == nil {
+			result[projectID] = make(map[int64][]model.Job)
+		}
+		result[projectID][job.WorkflowID] = append(result[projectID][job.WorkflowID], job)
+	}
+	return result, rows.Err()
+}
+
 // UpdateProjectSync advances the watermark and records the sync time.
 func (s *Store) UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error {
 	_, err := s.pool.Exec(ctx,

@@ -46,6 +46,8 @@ type Store interface {
 	LastRuns(ctx context.Context) (map[int64]model.RunRow, error)
 	LastRunsByWorkflow(ctx context.Context) (map[int64]map[int64]model.RunRow, error)
 	AllSelectedWorkflows(ctx context.Context) (map[int64][]model.Workflow, error)
+	AllJobComponents(ctx context.Context, since time.Time) (map[int64]map[int64][]model.JobComponent, error)
+	AllLatestJobs(ctx context.Context) (map[int64]map[int64][]model.Job, error)
 	CountMetrics(ctx context.Context) (int, error)
 }
 
@@ -113,12 +115,38 @@ type runInfo struct {
 	HTMLURL     string    `json:"html_url"`
 }
 
+type durationDay struct {
+	Date           string `json:"date"`
+	Runs           int    `json:"runs"`
+	AverageSeconds *int64 `json:"average_s"`
+	P50Seconds     *int64 `json:"p50_s"`
+	MaxSeconds     *int64 `json:"max_s"`
+}
+
+type jobComponentInfo struct {
+	Name           string `json:"name"`
+	Samples        int    `json:"samples"`
+	AverageSeconds *int64 `json:"average_s"`
+	P50Seconds     *int64 `json:"p50_s"`
+}
+
+type jobInfo struct {
+	JobID       int64      `json:"job_id"`
+	Name        string     `json:"name"`
+	Conclusion  string     `json:"conclusion"`
+	DurationSec int64      `json:"duration_s"`
+	StartedAt   *time.Time `json:"started_at"`
+}
+
 type workflowInfo struct {
-	WorkflowID int64               `json:"workflow_id"`
-	Name       string              `json:"name"`
-	Path       string              `json:"path"`
-	Stats      metrics.WindowStats `json:"stats"`
-	LastRun    *runInfo            `json:"last_run"`
+	WorkflowID    int64               `json:"workflow_id"`
+	Name          string              `json:"name"`
+	Path          string              `json:"path"`
+	Stats         metrics.WindowStats `json:"stats"`
+	LastRun       *runInfo            `json:"last_run"`
+	DurationTrend []durationDay       `json:"duration_trend"`
+	Components    []jobComponentInfo  `json:"components"`
+	LatestJobs    []jobInfo           `json:"latest_jobs"`
 }
 
 type projectInfo struct {
@@ -228,6 +256,16 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "selected workflows", err)
 		return
 	}
+	components, err := s.st.AllJobComponents(r.Context(), now.Add(-1*days30))
+	if err != nil {
+		s.serverError(w, "job components", err)
+		return
+	}
+	latestJobs, err := s.st.AllLatestJobs(r.Context())
+	if err != nil {
+		s.serverError(w, "latest jobs", err)
+		return
+	}
 	latestSyncs, err := s.st.LatestSyncs(r.Context())
 	if err != nil {
 		s.serverError(w, "latest syncs", err)
@@ -240,14 +278,15 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	for _, project := range projects {
 		projectRows := windowByProject[project.ID]
 		info := projectInfo{
-			ID:        project.ID,
-			Org:       project.OrgLogin,
-			FullName:  project.FullName,
-			Enabled:   project.Enabled,
-			Archived:  project.Archived,
-			Stats:     metrics.Summarize(projectRows),
-			Daily:     metrics.DailyBuckets(byProject[project.ID], now, 30),
-			Workflows: workflowInfos(workflows[project.ID], projectRows, lastByWorkflow[project.ID]),
+			ID:       project.ID,
+			Org:      project.OrgLogin,
+			FullName: project.FullName,
+			Enabled:  project.Enabled,
+			Archived: project.Archived,
+			Stats:    metrics.Summarize(projectRows),
+			Daily:    metrics.DailyBuckets(byProject[project.ID], now, 30),
+			Workflows: workflowInfos(workflows[project.ID], projectRows, byProject[project.ID],
+				lastByWorkflow[project.ID], components[project.ID], latestJobs[project.ID], now),
 		}
 		if run, ok := lastRuns[project.ID]; ok {
 			converted := runInfoFrom(run)
@@ -472,26 +511,113 @@ func (s *Server) serverError(w http.ResponseWriter, action string, err error) {
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
-func workflowInfos(workflows []model.Workflow, rows []model.MetricRow, last map[int64]model.RunRow) []workflowInfo {
+func workflowInfos(workflows []model.Workflow, rows, trendRows []model.MetricRow, last map[int64]model.RunRow,
+	components map[int64][]model.JobComponent, latestJobs map[int64][]model.Job, now time.Time) []workflowInfo {
 	infos := make([]workflowInfo, 0, len(workflows))
 	for _, workflow := range workflows {
-		var workflowRows []model.MetricRow
+		var workflowRows, workflowTrendRows []model.MetricRow
 		for _, row := range rows {
 			if row.WorkflowID == workflow.WorkflowID {
 				workflowRows = append(workflowRows, row)
 			}
 		}
+		for _, row := range trendRows {
+			if row.WorkflowID == workflow.WorkflowID {
+				workflowTrendRows = append(workflowTrendRows, row)
+			}
+		}
 		info := workflowInfo{
-			WorkflowID: workflow.WorkflowID,
-			Name:       workflow.Name,
-			Path:       workflow.Path,
-			Stats:      metrics.Summarize(workflowRows),
+			WorkflowID:    workflow.WorkflowID,
+			Name:          workflow.Name,
+			Path:          workflow.Path,
+			Stats:         metrics.Summarize(workflowRows),
+			DurationTrend: durationTrend(workflowTrendRows, now, defaultDays),
+			Components:    componentInfos(components[workflow.WorkflowID]),
+			LatestJobs:    jobInfos(latestJobs[workflow.WorkflowID]),
 		}
 		if run, ok := last[workflow.WorkflowID]; ok {
 			converted := runInfoFrom(run)
 			info.LastRun = &converted
 		}
 		infos = append(infos, info)
+	}
+	return infos
+}
+
+func durationTrend(rows []model.MetricRow, now time.Time, days int) []durationDay {
+	if days <= 0 {
+		return nil
+	}
+	start := metrics.WindowStart(now, days)
+	buckets := make([]durationDay, days)
+	index := make(map[string]int, days)
+	sums := make([]int64, days)
+	durations := make([][]int64, days)
+	maxes := make([]int64, days)
+	for i := range buckets {
+		date := start.AddDate(0, 0, i).Format("2006-01-02")
+		buckets[i].Date = date
+		index[date] = i
+	}
+	for _, row := range rows {
+		if row.Status != "completed" || row.DurationSec <= 0 {
+			continue
+		}
+		if !metrics.IsSuccess(row.Conclusion) && !metrics.IsFailure(row.Conclusion) {
+			continue
+		}
+		i, ok := index[row.CreatedAt.UTC().Format("2006-01-02")]
+		if !ok {
+			continue
+		}
+		buckets[i].Runs++
+		sums[i] += row.DurationSec
+		durations[i] = append(durations[i], row.DurationSec)
+		if row.DurationSec > maxes[i] {
+			maxes[i] = row.DurationSec
+		}
+	}
+	for i := range buckets {
+		if buckets[i].Runs == 0 {
+			continue
+		}
+		average := sums[i] / int64(buckets[i].Runs)
+		p50 := metrics.Percentile(durations[i], 0.5)
+		maximum := maxes[i]
+		buckets[i].AverageSeconds = &average
+		buckets[i].P50Seconds = &p50
+		buckets[i].MaxSeconds = &maximum
+	}
+	return buckets
+}
+
+func componentInfos(components []model.JobComponent) []jobComponentInfo {
+	const limit = 6
+	infos := make([]jobComponentInfo, 0, len(components))
+	for _, component := range components {
+		if len(infos) >= limit {
+			break
+		}
+		infos = append(infos, jobComponentInfo{
+			Name:           component.Name,
+			Samples:        component.Samples,
+			AverageSeconds: component.AverageSeconds,
+			P50Seconds:     component.P50Seconds,
+		})
+	}
+	return infos
+}
+
+func jobInfos(jobs []model.Job) []jobInfo {
+	infos := make([]jobInfo, 0, len(jobs))
+	for _, job := range jobs {
+		infos = append(infos, jobInfo{
+			JobID:       job.JobID,
+			Name:        job.Name,
+			Conclusion:  job.Conclusion,
+			DurationSec: job.DurationSec,
+			StartedAt:   job.StartedAt,
+		})
 	}
 	return infos
 }

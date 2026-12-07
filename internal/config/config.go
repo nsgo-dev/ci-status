@@ -13,6 +13,7 @@ const (
 	defaultSyncInterval     = 5 * time.Minute
 	defaultSyncProjectLimit = 6
 	defaultSyncMaxPages     = 3
+	defaultJobsPerProject   = 6
 	defaultSyncTimeout      = 60 * time.Second
 	defaultDemoOrg          = "nsgo-dev"
 )
@@ -25,6 +26,7 @@ type Config struct {
 	SyncInterval     time.Duration
 	SyncProjectLimit int
 	SyncMaxPages     int
+	JobsPerProject   int
 	SyncTimeout      time.Duration
 	DemoOrg          string
 }
@@ -44,6 +46,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.SyncProjectLimit, err = intEnv("SYNC_PROJECT_LIMIT", defaultSyncProjectLimit); err != nil {
+		return Config{}, err
+	}
+	if cfg.JobsPerProject, err = intEnv("JOBS_PER_PROJECT", defaultJobsPerProject); err != nil {
 		return Config{}, err
 	}
 	if cfg.SyncMaxPages, err = intEnv("SYNC_MAX_PAGES", defaultSyncMaxPages); err != nil {

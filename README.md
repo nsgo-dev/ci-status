@@ -24,6 +24,7 @@ health.
 | `orgs` | organizations included in the metrics |
 | `projects` | repositories, default branch, and repository sync state |
 | `project_workflows` | CI workflows, selection, and per-workflow sync state |
+| `ci_jobs` | sampled job names, conclusions, and durations per run |
 | `ci_logs` | raw GitHub API payload for each run (jobs for failed runs) |
 | `ci_metrics` | one derived row per run: status, conclusion, duration, and counters |
 | `sync_runs` | one row per pull attempt: pages, requests, rows seen/inserted/updated, duration |
@@ -52,6 +53,12 @@ enabled projects, least recently synced first. Each project sync:
   `last_synced_at` even when it fails, so one bad project cannot starve the
   others.
 
+Jobs are sampled separately so the page can show a run's parts without one
+request per run: each workflow contributes the two newest runs per day over
+the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT`
+per sync. A run's jobs are stored once and marked in
+`ci_metrics.jobs_fetched_at`.
+
 Statistics, the banner, daily bars, and recent runs use selected workflows
 only. Workflow-scoped paging also keeps the newest 1,000 runs of a CI workflow
 instead of sharing the repository-wide limit with triage and deployment
@@ -71,7 +78,7 @@ CLI defaults to a 5 minute budget for backfills.
 |---|---|
 | `GET /api/healthz` | database liveness |
 | `GET /api/status?days=1` | overall banner, window totals, sync freshness, stored counts |
-| `GET /api/projects?days=1` | per-project window stats, 30-day buckets, CI workflows, last run |
+| `GET /api/projects?days=1` | per-project window stats, 30-day buckets, CI workflows, job durations, last run |
 | `GET /api/projects/{id}/metrics?days=30` | daily buckets and stats for one project |
 | `GET /api/projects/{id}/runs?limit=20&offset=0` | recent runs for one project |
 | `GET /api/runs?limit=20` | latest runs across projects |
@@ -81,7 +88,9 @@ Banner thresholds use the selected window's success rate over
 `success + failure`: `>= 99%` operational, `>= 95%` degraded, otherwise
 outage. `cancelled`, `skipped`, `neutral`, and `stale` runs count as other
 and do not enter the rate or duration statistics. `days` accepts 1, 7, or 30.
-Recent runs list completed runs from selected workflows only. Ingestion is
+Recent runs list completed runs from selected workflows only. Each workflow
+carries a 30-day duration trend, the longest job components with their
+median and average durations, and the jobs of its latest completed run. Ingestion is
 flagged unhealthy when the latest sync is older than 15 minutes or failed.
 
 ## Frontend
@@ -96,7 +105,9 @@ The page is a dark dashboard: success rate, failed builds, and average
 duration cards; the latest completed CI executions; ingestion progress,
 stored records, and sync cadence; tracked projects, CI workflow count, and
 the overall status; then one card per project with its CI workflows, daily
-bars, and a daily table.
+bars, and a daily table. Each workflow expands to a duration panel: a 30-day
+median duration trend, the job components by median duration, and the jobs
+of the latest completed run.
 
 The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
 links it as `web/dist/site`, which the Go server serves. Hashed assets are
@@ -148,8 +159,12 @@ make web-test
 | `SYNC_PROJECT_LIMIT` | `6` | projects synced per tick |
 | `SYNC_MAX_PAGES` | `3` | page budget per project per sync |
 | `SYNC_TIMEOUT` | `60s` | time budget per project sync |
+| `JOBS_PER_PROJECT` | `6` | job sample budget per workflow per sync |
 | `DEMO_ORG` | `nsgo-dev` | org discovered by the scheduler and `make sync-demo` |
 | `WEB_DIR` | `web/dist/site` | built NSGo app directory |
+
+Step-level timings inside a job and every run's jobs are intentionally out of
+scope; the sample gives recent parts and a trend without one request per run.
 
 The token is read from the environment only. It is never written to the
 database, logs, or the page. PostgreSQL binds to `127.0.0.1` only.

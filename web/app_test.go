@@ -42,8 +42,16 @@ func fixture() Snapshot {
 		SHA: "abc1234", PRNumber: ptrInt(42), Event: "pull_request", Branch: "codex/fix-leak",
 		Status: "completed", Conclusion: "success", CreatedAt: now.Add(-5 * time.Minute),
 		DurationSec: 65, HTMLURL: "https://example.invalid/9"}
+	trend := make([]DurationDay, 30)
+	for i := range trend {
+		date := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
+		average := int64(60 + i)
+		trend[i] = DurationDay{Date: date, Runs: 1, AverageSeconds: &average, P50Seconds: &average, MaxSeconds: &average}
+	}
 	workflow := WorkflowInfo{WorkflowID: 42, Name: "Test", Path: ".github/workflows/test.yml",
-		Stats: stats, LastRun: &run}
+		Stats: stats, LastRun: &run, DurationTrend: trend,
+		Components: []JobComponent{{Name: "test", Samples: 10, AverageSeconds: intPtr(120), P50Seconds: intPtr(120)}},
+		LatestJobs: []JobInfo{{JobID: 7, Name: "test", Conclusion: "success", DurationSec: 120}}}
 	sync := SyncRow{ID: 5, Project: "nsgo-dev/nsgo", Workflow: "Test", Kind: "workflow",
 		At: now.Add(-time.Minute), Status: "budget_exceeded", Pages: 3, Requests: 4,
 		RunsSeen: 300, RunsInserted: 250, RunsUpdated: 50, DurationMS: 812}
@@ -92,9 +100,21 @@ func TestDashboardRendersSnapshot(t *testing.T) {
 		"id:ingestion-percent",
 		"text:Fix: memory leak",
 		"text:Daily data",
+		"text:Duration & trend",
 	} {
 		if !app.Exists(selector) {
 			t.Errorf("missing %s", selector)
+		}
+	}
+	app.Press(`label:Duration & trend`)
+	for _, selector := range []string{
+		"text:Daily median duration",
+		"text:Components · median job duration",
+		"text:Latest run jobs",
+		"text:test",
+	} {
+		if !app.Exists(selector) {
+			t.Errorf("missing after expanding: %s", selector)
 		}
 	}
 }

@@ -28,7 +28,7 @@ dev: web-build
 	$(GO) run ./cmd/server
 
 sync-demo:
-	$(GO) run ./cmd/sync -org $(DEMO_ORG) -all -max-pages 10 -timeout 5m
+	$(GO) run ./cmd/sync -org $(DEMO_ORG) -all -max-pages 10 -jobs 40 -timeout 5m
 
 sync-project:
 	$(GO) run ./cmd/sync -project $(PROJECT) -max-pages 10 -timeout 5m

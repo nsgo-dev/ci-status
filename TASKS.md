@@ -203,7 +203,7 @@ GitHub client's retry policy; deleting existing rows.
 
 ## CI-004 — Show CI job durations and their trend
 
-- Status: In Progress
+- Status: Done (PR #4)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -245,9 +245,16 @@ sync scope or the GitHub retry policy.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-07 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go build ./...` and `go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` exit 0 in 2.2 s, 33.7 MB output
+  - `make migrate` applied 0004; no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-07, full coverage): passed. Acceptance items 1-10
+  verified against unit tests, live job/component/trend counts, migration
+  reruns, and expanded 1440/375/dark screenshots. Commands and results are
+  recorded in PR #4. No follow-up rounds.

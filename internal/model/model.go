@@ -82,6 +82,38 @@ type RunRow struct {
 	PRNumber     *int
 }
 
+// Job is one job of a workflow run.
+type Job struct {
+	JobID       int64
+	RunID       int64
+	WorkflowID  int64
+	Name        string
+	Status      string
+	Conclusion  string
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+	DurationSec int64
+	RunnerName  string
+}
+
+// DayDuration is one day of workflow durations.
+type DayDuration struct {
+	Date           string
+	Runs           int
+	AverageSeconds *int64
+	P50Seconds     *int64
+	MaxSeconds     *int64
+}
+
+// JobComponent aggregates one job name over a window.
+type JobComponent struct {
+	Name           string
+	WorkflowID     int64
+	Samples        int
+	AverageSeconds *int64
+	P50Seconds     *int64
+}
+
 // SyncRun records one pull attempt.
 type SyncRun struct {
 	ID           int64

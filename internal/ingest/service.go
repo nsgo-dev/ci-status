@@ -33,6 +33,8 @@ type Store interface {
 	UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, workflowPath string, selected bool) error
 	ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error)
 	UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs []byte, m model.Metric) (bool, error)
+	JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error)
+	SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
 	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
 	SaveWorkflowETag(ctx context.Context, projectID, workflowID int64, etag string) error
@@ -46,6 +48,8 @@ type Options struct {
 	ProjectTimeout  time.Duration
 	ProjectsPerTick int
 	JobsPerSync     int
+	JobsPerProject  int
+	JobTrendDays    int
 	WorkflowRefresh time.Duration
 	Now             func() time.Time
 	Logf            func(format string, args ...any)
@@ -71,6 +75,12 @@ func New(gh github.Client, st Store, opt Options) *Service {
 	}
 	if opt.JobsPerSync <= 0 {
 		opt.JobsPerSync = 20
+	}
+	if opt.JobsPerProject <= 0 {
+		opt.JobsPerProject = 6
+	}
+	if opt.JobTrendDays <= 0 {
+		opt.JobTrendDays = 14
 	}
 	if opt.WorkflowRefresh <= 0 {
 		opt.WorkflowRefresh = 24 * time.Hour
@@ -222,7 +232,8 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 			syncErr = err
 			break
 		}
-		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, maxPages, &jobsBudget)
+		jobRunBudget := s.opt.JobsPerProject
+		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, maxPages, &jobsBudget, &jobRunBudget)
 		mergeResult(&result, workflowResult)
 		if err != nil && syncErr == nil {
 			syncErr = err
@@ -324,7 +335,7 @@ func isCIWorkflow(workflow github.Workflow) bool {
 	return false
 }
 
-func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, maxPages int, jobsBudget *int) (model.SyncResult, error) {
+func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, maxPages int, jobsBudget, jobRunBudget *int) (model.SyncResult, error) {
 	result := model.SyncResult{ProjectFullName: project.FullName, Workflow: workflow.Name, Status: "done"}
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
@@ -386,7 +397,7 @@ syncLoop:
 			if run.ID > pageMaxID {
 				pageMaxID = run.ID
 			}
-			metric, rawJobs, err := s.buildMetric(ctx, owner, repo, run, jobsBudget)
+			metric, rawJobs, runJobs, err := s.buildMetric(ctx, owner, repo, run, jobsBudget)
 			if err != nil {
 				// Jobs are auxiliary; keep the run metric.
 				s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
@@ -406,6 +417,20 @@ syncLoop:
 			} else {
 				result.RunsUpdated++
 			}
+			if len(runJobs) > 0 {
+				for i := range runJobs {
+					runJobs[i].WorkflowID = workflow.WorkflowID
+				}
+				failedJobs := 0
+				for _, job := range runJobs {
+					if metrics.IsFailure(job.Conclusion) {
+						failedJobs++
+					}
+				}
+				if err := s.st.SaveJobs(ctx, project.ID, run.ID, len(runJobs), failedJobs, rawJobs, runJobs); err != nil {
+					s.opt.Logf("save jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
+				}
+			}
 		}
 		if page == 1 && pageMaxID > pageOneMax {
 			pageOneMax = pageMaxID
@@ -421,6 +446,8 @@ syncLoop:
 			result.Status = "budget_exceeded"
 		}
 	}
+
+	s.fetchJobs(ctx, project, workflow, jobRunBudget, &result)
 
 	persistWatermark := watermark
 	if pageOneMax > persistWatermark {
@@ -441,7 +468,53 @@ syncLoop:
 	return result, syncErr
 }
 
-func (s *Service) buildMetric(ctx context.Context, owner, repo string, run github.RunPayload, jobsBudget *int) (model.Metric, []byte, error) {
+func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow model.Workflow, budget *int, result *model.SyncResult) {
+	owner, repo, ok := splitFullName(project.FullName)
+	if !ok {
+		return
+	}
+	remaining := *budget
+	if remaining <= 0 {
+		return
+	}
+	since := s.opt.Now().Add(-time.Duration(s.opt.JobTrendDays) * 24 * time.Hour)
+	candidates, err := s.st.JobCandidates(ctx, project.ID, workflow.WorkflowID, since, remaining)
+	if err != nil {
+		s.opt.Logf("job candidates for %s %s: %v", project.FullName, workflow.Name, err)
+		return
+	}
+	for _, runID := range candidates {
+		if remaining <= 0 || ctx.Err() != nil {
+			break
+		}
+		jobs, err := s.gh.ListJobs(ctx, owner, repo, runID)
+		if err != nil {
+			s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			continue
+		}
+		result.Requests++
+		remaining--
+		*budget = remaining
+		stored := modelJobs(workflow.WorkflowID, runID, jobs)
+		failed := 0
+		for _, job := range stored {
+			if metrics.IsFailure(job.Conclusion) {
+				failed++
+			}
+		}
+		raw, _ := jobs.RawJSON()
+		total := jobs.TotalCount
+		if total == 0 {
+			total = len(stored)
+		}
+		if err := s.st.SaveJobs(ctx, project.ID, runID, total, failed, raw, stored); err != nil {
+			s.opt.Logf("save jobs for %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			continue
+		}
+	}
+}
+
+func (s *Service) buildMetric(ctx context.Context, owner, repo string, run github.RunPayload, jobsBudget *int) (model.Metric, []byte, []model.Job, error) {
 	conclusion := ""
 	if run.Conclusion != nil {
 		conclusion = *run.Conclusion
@@ -482,11 +555,12 @@ func (s *Service) buildMetric(ctx context.Context, owner, repo string, run githu
 	}
 
 	var rawJobs []byte
+	var storedJobs []model.Job
 	if metrics.IsFailure(conclusion) && *jobsBudget > 0 {
 		*jobsBudget--
 		jobs, err := s.gh.ListJobs(ctx, owner, repo, run.ID)
 		if err != nil {
-			return metric, nil, err
+			return metric, nil, nil, err
 		}
 		total := jobs.TotalCount
 		failed := 0
@@ -498,8 +572,36 @@ func (s *Service) buildMetric(ctx context.Context, owner, repo string, run githu
 		metric.JobsTotal = &total
 		metric.JobsFailed = &failed
 		rawJobs, _ = jobs.RawJSON()
+		storedJobs = modelJobs(0, run.ID, jobs)
 	}
-	return metric, rawJobs, nil
+	return metric, rawJobs, storedJobs, nil
+}
+
+func modelJobs(workflowID, runID int64, jobs *github.JobsPage) []model.Job {
+	stored := make([]model.Job, 0, len(jobs.Jobs))
+	for _, payload := range jobs.Jobs {
+		conclusion := ""
+		if payload.Conclusion != nil {
+			conclusion = *payload.Conclusion
+		}
+		var duration int64
+		if payload.StartedAt != nil && payload.CompletedAt != nil && payload.CompletedAt.After(*payload.StartedAt) {
+			duration = int64(payload.CompletedAt.Sub(*payload.StartedAt).Seconds())
+		}
+		stored = append(stored, model.Job{
+			JobID:       payload.ID,
+			RunID:       runID,
+			WorkflowID:  workflowID,
+			Name:        payload.Name,
+			Status:      payload.Status,
+			Conclusion:  conclusion,
+			StartedAt:   payload.StartedAt,
+			CompletedAt: payload.CompletedAt,
+			DurationSec: duration,
+			RunnerName:  payload.RunnerName,
+		})
+	}
+	return stored
 }
 
 func (s *Service) touchProject(ctx context.Context, projectID int64) {

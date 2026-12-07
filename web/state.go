@@ -60,13 +60,42 @@ type RunInfo struct {
 	HTMLURL     string    `json:"html_url"`
 }
 
+// DurationDay mirrors one day of workflow durations.
+type DurationDay struct {
+	Date           string `json:"date"`
+	Runs           int    `json:"runs"`
+	AverageSeconds *int64 `json:"average_s"`
+	P50Seconds     *int64 `json:"p50_s"`
+	MaxSeconds     *int64 `json:"max_s"`
+}
+
+// JobComponent mirrors one job name aggregate.
+type JobComponent struct {
+	Name           string `json:"name"`
+	Samples        int    `json:"samples"`
+	AverageSeconds *int64 `json:"average_s"`
+	P50Seconds     *int64 `json:"p50_s"`
+}
+
+// JobInfo mirrors one job of the latest run.
+type JobInfo struct {
+	JobID       int64      `json:"job_id"`
+	Name        string     `json:"name"`
+	Conclusion  string     `json:"conclusion"`
+	DurationSec int64      `json:"duration_s"`
+	StartedAt   *time.Time `json:"started_at"`
+}
+
 // WorkflowInfo mirrors one CI workflow of a project.
 type WorkflowInfo struct {
-	WorkflowID int64       `json:"workflow_id"`
-	Name       string      `json:"name"`
-	Path       string      `json:"path"`
-	Stats      WindowStats `json:"stats"`
-	LastRun    *RunInfo    `json:"last_run"`
+	WorkflowID    int64          `json:"workflow_id"`
+	Name          string         `json:"name"`
+	Path          string         `json:"path"`
+	Stats         WindowStats    `json:"stats"`
+	LastRun       *RunInfo       `json:"last_run"`
+	DurationTrend []DurationDay  `json:"duration_trend"`
+	Components    []JobComponent `json:"components"`
+	LatestJobs    []JobInfo      `json:"latest_jobs"`
 }
 
 // ProjectInfo mirrors one project card.

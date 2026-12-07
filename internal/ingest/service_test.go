@@ -168,6 +168,8 @@ type memStore struct {
 	byName        map[string]int64
 	workflows     map[int64]map[int64]*model.Workflow
 	metrics       map[string]memMetric
+	jobs          map[string][]model.Job
+	jobsFetched   map[string]bool
 	syncs         map[int64]*model.SyncRun
 	results       map[int64]model.SyncResult
 	locked        map[int64]bool
@@ -181,6 +183,8 @@ func newMemStore() *memStore {
 		byName:        map[string]int64{},
 		workflows:     map[int64]map[int64]*model.Workflow{},
 		metrics:       map[string]memMetric{},
+		jobs:          map[string][]model.Job{},
+		jobsFetched:   map[string]bool{},
 		syncs:         map[int64]*model.SyncRun{},
 		results:       map[int64]model.SyncResult{},
 		locked:        map[int64]bool{},
@@ -329,6 +333,46 @@ func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byt
 	return !exists, nil
 }
 
+func (m *memStore) JobCandidates(_ context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type candidate struct {
+		runID   int64
+		created time.Time
+	}
+	var candidates []candidate
+	for key, entry := range m.metrics {
+		if entry.projectID != projectID || entry.metric.WorkflowID != workflowID {
+			continue
+		}
+		if entry.metric.CreatedAt.Before(since) {
+			continue
+		}
+		if m.jobsFetched[key] {
+			continue
+		}
+		candidates = append(candidates, candidate{runID: entry.metric.RunID, created: entry.metric.CreatedAt})
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].created.After(candidates[j].created) })
+	var ids []int64
+	for _, candidate := range candidates {
+		if len(ids) >= limit {
+			break
+		}
+		ids = append(ids, candidate.runID)
+	}
+	return ids, nil
+}
+
+func (m *memStore) SaveJobs(_ context.Context, projectID, runID int64, _, _ int, _ []byte, jobs []model.Job) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", projectID, runID)
+	m.jobs[key] = jobs
+	m.jobsFetched[key] = true
+	return nil
+}
+
 func (m *memStore) UpdateProjectSync(_ context.Context, projectID, watermark int64, syncedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -404,6 +448,68 @@ func (m *memStore) FinishSyncRun(_ context.Context, id int64, result model.SyncR
 }
 
 func (m *memStore) Ping(context.Context) error { return nil }
+
+func (m *memStore) AllJobComponents(_ context.Context, since time.Time) (map[int64]map[int64][]model.JobComponent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := map[int64]map[int64][]model.JobComponent{}
+	type agg struct {
+		total   int64
+		samples int
+		values  []int64
+	}
+	groups := map[string]*agg{}
+	keys := map[string][3]int64{}
+	for key, jobs := range m.jobs {
+		var projectID, runID int64
+		fmt.Sscanf(key, "%d/%d", &projectID, &runID)
+		for _, job := range jobs {
+			if job.StartedAt == nil || job.StartedAt.Before(since) || job.DurationSec <= 0 {
+				continue
+			}
+			groupKey := fmt.Sprintf("%d/%d/%s", projectID, job.WorkflowID, job.Name)
+			if groups[groupKey] == nil {
+				groups[groupKey] = &agg{}
+				keys[groupKey] = [3]int64{projectID, job.WorkflowID, 0}
+			}
+			groups[groupKey].total += job.DurationSec
+			groups[groupKey].samples++
+			groups[groupKey].values = append(groups[groupKey].values, job.DurationSec)
+		}
+	}
+	for groupKey, group := range groups {
+		ids := keys[groupKey]
+		average := group.total / int64(group.samples)
+		sort.Slice(group.values, func(i, j int) bool { return group.values[i] < group.values[j] })
+		p50 := group.values[len(group.values)/2]
+		if result[ids[0]] == nil {
+			result[ids[0]] = map[int64][]model.JobComponent{}
+		}
+		result[ids[0]][ids[1]] = append(result[ids[0]][ids[1]], model.JobComponent{
+			Name: groupKey[len(fmt.Sprintf("%d/%d/", ids[0], ids[1])):], WorkflowID: ids[1],
+			Samples: group.samples, AverageSeconds: &average, P50Seconds: &p50})
+	}
+	return result, nil
+}
+
+func (m *memStore) AllLatestJobs(context.Context) (map[int64]map[int64][]model.Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := map[int64]map[int64][]model.Job{}
+	for key, jobs := range m.jobs {
+		var projectID, runID int64
+		fmt.Sscanf(key, "%d/%d", &projectID, &runID)
+		if len(jobs) == 0 {
+			continue
+		}
+		workflowID := jobs[0].WorkflowID
+		if result[projectID] == nil {
+			result[projectID] = map[int64][]model.Job{}
+		}
+		result[projectID][workflowID] = jobs
+	}
+	return result, nil
+}
 
 func (m *memStore) CountMetrics(context.Context) (int, error) {
 	m.mu.Lock()
@@ -666,7 +772,7 @@ func TestSyncProjectSyncsSelectedWorkflows(t *testing.T) {
 	if result.Status != "done" {
 		t.Errorf("status = %q, want done", result.Status)
 	}
-	if result.Pages != 2 || result.Requests != 3 || result.RunsSeen != 102 || result.RunsInserted != 102 {
+	if result.Pages != 2 || result.Requests != 11 || result.RunsSeen != 102 || result.RunsInserted != 102 {
 		t.Errorf("result = %+v", result)
 	}
 	selected, _ := st.ListSelectedWorkflows(context.Background(), project.ID)
@@ -788,8 +894,8 @@ func TestWorkflowFetchesJobsForFailures(t *testing.T) {
 	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
 		t.Fatalf("SyncProject error = %v", err)
 	}
-	if gh.jobRequests != 1 {
-		t.Errorf("job requests = %d, want 1", gh.jobRequests)
+	if gh.jobRequests != 2 {
+		t.Errorf("job requests = %d, want 2", gh.jobRequests)
 	}
 	var failed *model.Metric
 	for _, entry := range st.metrics {
@@ -906,3 +1012,63 @@ func TestSlowSyncDoesNotBlockAPI(t *testing.T) {
 }
 
 func ptr(value string) *string { return &value }
+
+func TestWorkflowSamplesJobsWithinBudget(t *testing.T) {
+	started := baseTime
+	completed := baseTime.Add(2 * time.Minute)
+	jobs := &github.JobsPage{
+		TotalCount: 2,
+		Jobs: []github.JobPayload{
+			{ID: 1, Name: "test", Status: "completed", Conclusion: ptr("success"), StartedAt: &started, CompletedAt: &completed},
+			{ID: 2, Name: "vet", Status: "completed", Conclusion: ptr("success"), StartedAt: &started, CompletedAt: &completed},
+		},
+	}
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages: map[int64][][]github.RunPayload{42: {
+			{makeRun(3, "success", baseTime), makeRun(2, "success", baseTime.Add(-time.Minute)), makeRun(1, "success", baseTime.Add(-2*time.Minute))},
+		}},
+		jobs: map[int64]*github.JobsPage{1: jobs, 2: jobs, 3: jobs},
+	}
+	st := newMemStore()
+	orgID, _ := st.UpsertOrg(context.Background(), "nsgo-dev")
+	project, _ := st.UpsertProject(context.Background(), orgID, "nsgo-dev/nsgo", false)
+	svc := ingest.New(gh, st, ingest.Options{
+		MaxPages: 10, ProjectTimeout: time.Minute, JobsPerProject: 2, JobTrendDays: 14,
+		Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+
+	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if gh.jobRequests != 2 {
+		t.Errorf("first job requests = %d, want 2", gh.jobRequests)
+	}
+	if got := len(st.jobs); got != 2 {
+		t.Errorf("stored job runs = %d, want 2", got)
+	}
+
+	project = st.projectByName(t, "nsgo-dev/nsgo")
+	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if gh.jobRequests != 3 {
+		t.Errorf("second job requests = %d, want 3", gh.jobRequests)
+	}
+	if got := len(st.jobs); got != 3 {
+		t.Errorf("stored job runs = %d, want 3", got)
+	}
+
+	project = st.projectByName(t, "nsgo-dev/nsgo")
+	if _, err := svc.SyncProject(context.Background(), project, 10); err != nil {
+		t.Fatalf("third sync: %v", err)
+	}
+	if gh.jobRequests != 3 {
+		t.Errorf("third job requests = %d, want no more than 3", gh.jobRequests)
+	}
+	first := st.jobs["1/1"]
+	if len(first) != 2 || first[0].DurationSec != 120 || first[0].WorkflowID != 42 {
+		t.Errorf("stored jobs = %+v", first)
+	}
+}
