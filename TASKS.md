@@ -311,3 +311,47 @@ scope.
 - Round 1 (2026-12-07, full coverage): passed. Verified the duration strip,
   per-row deltas, 1440/375/dark rendering, and the 30-minute ingestion
   window. Commands and results are recorded in PR #5. No follow-up rounds.
+
+## CI-006 — Dot-matrix duration timeline with a scan pulse
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-07
+
+### Goal
+
+Restyle the time-series charts after the supplied monitoring reference: a
+monochrome dot matrix, a live clock, and a scanning highlight that moves
+across the timeline.
+
+### Scope
+
+In: dot-matrix rendering for the recent executions strip and each
+workflow's daily duration trend; a scan pulse; a live clock; monospace
+labels; reduced-motion support; tests.
+
+Out: changes to data, API, ingestion, or other cards; a full monochrome
+restyle of the page.
+
+### Acceptance criteria
+
+1. Both time-series charts render as columns of dots whose filled height
+   represents duration and whose empty dots stay faint.
+2. A highlight moves across the columns on a loop, and the highlight
+   transition is smooth; with reduced motion the highlight stays still.
+3. The dashboard header shows a live clock that updates every second.
+4. Labels for the duration chart use monospace uppercase technical style.
+5. Hover/accessibility labels keep the date and duration values.
+6. Existing data, deltas, components, and job panels are unchanged.
+7. Root and web tests pass; the NSGo build passes; 1440, 375, and dark
+   render correctly; no credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
