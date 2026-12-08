@@ -515,7 +515,7 @@ Out: data, API, drawer content, statistics.
 
 ## CI-010 — Reduce the single viewport further
 
-- Status: In Progress
+- Status: Rejected — superseded by the CI-011 observatory design
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-07
@@ -546,6 +546,60 @@ Out: data, API, drawer content, statistics.
 5. No page scroll at 1440x900.
 6. Root and web tests pass; NSGo build passes; 375/dark render.
 7. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
+
+## CI-011 — Implement the CI observatory design
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-08
+
+### Goal
+
+Replace the single dashboard with the supplied four-view observatory:
+Pulse (concurrency over a day and workflow lanes), Anatomy (runs/day ×
+duration scatter), Audit (findings and what-if savings), and Ledger (raw
+table, filters, search, sort), with a persistent inspector. Use the real
+seven-day data and state sampled or inferred figures honestly.
+
+### Scope
+
+In: observatory API with readouts, pulse curve and lanes, repo/workflow
+aggregates, platform estimates, findings, what-if levers, and ledger
+entries; NSGo shell with left navigation, readouts, four views, and
+inspector; filters, search, sort, sliders, timeline playback; tests.
+
+Out: schema changes; exact platform attribution beyond job name and runner
+name; queued time, artifact storage, and log traffic.
+
+### Acceptance criteria
+
+1. `/api/observatory?days=7` returns real readouts, a 144-point pulse, at
+   least four lanes, repo and workflow aggregates, platform estimates,
+   findings, three what-if levers, and ledger entries.
+2. Readouts match SQL: runs/day, runner-hours/day, average and peak
+   concurrency.
+3. Pulse uses run intervals from stored runs; lanes use sampled runs and
+   are labelled as such where sampling applies.
+4. Anatomy toggles repo/workflow, places bubbles on log-log axes, and
+   selecting a bubble updates the inspector.
+5. Audit shows generated findings, clickable targets, three sliders that
+   recompute savings, and the never-success workflow when present.
+6. Ledger filters by kind, searches, sorts, and selecting a row updates the
+   inspector.
+7. Pulse slider and play/pause work; reduce motion is respected.
+8. Root and web tests pass; NSGo build passes; 1440 and narrow render; no
+   credentials or local paths.
+9. README documents the observatory, sampling, and platform inference.
 
 ### Environment
 
