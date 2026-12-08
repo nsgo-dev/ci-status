@@ -673,7 +673,7 @@ Out: data, layout, and custom component behavior.
 
 ## CI-013 — Rebuild the page as the CI construction game
 
-- Status: In Review
+- Status: Done (nsgo-dev/ci-status#2, #3)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-08
@@ -721,4 +721,9 @@ or changes to the existing analytics aggregates.
   and `go tool nsgo build -target web` exit 0. Live API on a local server
   returns the game block; screenshots at 1440×920, 1100×780, and 800×720
   show no page scrolling; CDP click on the canvas opens the repository
-  detail card. No follow-up rounds yet.
+  detail card.
+
+- Round 2 (2026-12-08): a long run title pushed the duration and age into
+  the middle log column. Constrain and clip both log rows; `make check`
+  exits 0 and the 1440×920 screenshot shows the ellipsis before the time
+  column.
