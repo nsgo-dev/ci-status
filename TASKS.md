@@ -628,7 +628,7 @@ name; queued time, artifact storage, and log traffic.
 
 ## CI-012 — Align NSGo controls with the observatory palette
 
-- Status: In Progress
+- Status: Done (nsgo-dev/ci-status#1)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-08
@@ -658,9 +658,15 @@ Out: data, layout, and custom component behavior.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-08 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-08, full coverage): passed. Verified the themed slider
+  and ledger search field, tests, NSGo build, and screenshots. Commands and
+  results are recorded in nsgo-dev/ci-status#1. No follow-up rounds.
