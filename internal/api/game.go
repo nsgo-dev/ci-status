@@ -341,6 +341,14 @@ func buildGame(now time.Time, days int, projects []model.Project, all []model.Me
 			}
 		}
 	}
+	// Keep the eight sites in a stable order so the city does not reshuffle
+	// whenever another run finishes.
+	sort.Slice(repos, func(i, j int) bool {
+		if repos[i].Name != repos[j].Name {
+			return repos[i].Name < repos[j].Name
+		}
+		return repos[i].ID < repos[j].ID
+	})
 
 	quests := ledger.quests()
 	coins := ledger.coins
