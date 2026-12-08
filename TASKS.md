@@ -730,7 +730,7 @@ or changes to the existing analytics aggregates.
 
 ## CI-014 — Match the construction game to the supplied design
 
-- Status: In Progress
+- Status: In Review
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-08
@@ -863,7 +863,11 @@ Engineering
 
 ### Rounds
 
-- Not started.
+- Round 1 (2026-12-08): full acceptance. `make check`, `gofmt -l` and
+  `go vet` in both modules; 1440×920 geometry dump within ±1 px; 1024×900
+  and 800×900 screenshots; row, canvas, close, collapse, hide and show
+  actions; toast queue; localStorage persistence; live API against the
+  local database. Passed.
 
 ### Milestones
 
