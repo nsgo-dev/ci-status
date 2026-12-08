@@ -22,6 +22,7 @@ const (
 	gameEventLimit    = 24
 	gameRepoEvents    = 4
 	gameRepoFlows     = 6
+	gameRepoLimit     = 8
 	gameLevelStep     = 12
 	gameMaxLevel      = 6
 	gameStreakCap     = 10
@@ -281,12 +282,16 @@ func buildGame(now time.Time, days int, projects []model.Project, all []model.Me
 		}
 	}
 	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
-	repos := make([]gameRepo, 0, len(ledger.repos))
+	type repoEntry struct {
+		repo   gameRepo
+		lastAt time.Time
+	}
+	entries := make([]repoEntry, 0, len(ledger.repos))
 	for id, tally := range ledger.repos {
 		if running[id] == 0 && !tally.lastAt.After(windowStart) {
 			continue
 		}
-		repos = append(repos, gameRepo{
+		entries = append(entries, repoEntry{lastAt: tally.lastAt, repo: gameRepo{
 			ID:             tally.project.FullName,
 			Name:           shortRepo(tally.project.FullName),
 			FullName:       tally.project.FullName,
@@ -303,14 +308,39 @@ func buildGame(now time.Time, days int, projects []model.Project, all []model.Me
 			History:        append([]string{}, tally.history...),
 			Workflows:      ledger.workflowsOf(id, starts),
 			Recent:         repoRecent(candidates, id, gameRepoEvents),
-		})
+		}})
 	}
-	sort.Slice(repos, func(i, j int) bool {
-		if repos[i].Name != repos[j].Name {
-			return repos[i].Name < repos[j].Name
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].lastAt.Equal(entries[j].lastAt) {
+			return entries[i].lastAt.After(entries[j].lastAt)
 		}
-		return repos[i].ID < repos[j].ID
+		return entries[i].repo.Name < entries[j].repo.Name
 	})
+	repos := make([]gameRepo, 0, len(entries))
+	for _, entry := range entries {
+		repos = append(repos, entry.repo)
+	}
+	if len(repos) > gameRepoLimit {
+		repos = repos[:gameRepoLimit]
+		if ledger.boss != nil {
+			bossName := projectByID[ledger.bossRepo].FullName
+			found := false
+			for _, repo := range repos {
+				if repo.ID == bossName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				for _, entry := range entries {
+					if entry.repo.ID == bossName {
+						repos[gameRepoLimit-1] = entry.repo
+						break
+					}
+				}
+			}
+		}
+	}
 
 	quests := ledger.quests()
 	coins := ledger.coins

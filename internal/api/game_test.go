@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -182,5 +183,39 @@ func TestHeatBucketsUseJapanTime(t *testing.T) {
 	}
 	if total != 2 {
 		t.Errorf("total = %d, want 2 (the run before the window is excluded)", total)
+	}
+}
+
+func TestGameCapsReposAtEightAndKeepsBoss(t *testing.T) {
+	projects := make([]model.Project, 0, 10)
+	rows := make([]model.MetricRow, 0, 11)
+	for i := 1; i <= 10; i++ {
+		id := int64(i)
+		projects = append(projects, model.Project{ID: id, OrgLogin: "org", FullName: fmt.Sprintf("org/repo%d", i), DefaultBranch: "main"})
+		rows = append(rows, model.MetricRow{RunID: id, ProjectID: id, WorkflowID: 1, Workflow: "CI",
+			Branch: "main", Conclusion: "success", Status: "completed", DurationSec: 60,
+			CreatedAt: gameTestNow.Add(-time.Duration(i) * time.Hour)})
+	}
+	// The oldest repository keeps an unresolved main failure, so it is a boss
+	// outside the eight most recently active repositories.
+	rows = append(rows, model.MetricRow{RunID: 100, ProjectID: 10, WorkflowID: 2, Workflow: "Test",
+		Branch: "main", Conclusion: "failure", Status: "completed", DurationSec: 60,
+		CreatedAt: gameTestNow.Add(-9*time.Hour - 30*time.Minute)})
+
+	game := buildGame(gameTestNow, 7, projects, rows, nil, nil)
+	if len(game.Repos) != gameRepoLimit {
+		t.Fatalf("repos = %d, want %d", len(game.Repos), gameRepoLimit)
+	}
+	foundBoss := false
+	for _, repo := range game.Repos {
+		if repo.Name == "repo10" {
+			foundBoss = true
+		}
+	}
+	if !foundBoss {
+		t.Fatalf("boss repository missing: %+v", game.Repos)
+	}
+	if game.Repos[0].Name != "repo1" {
+		t.Fatalf("most recent repository = %q, want repo1", game.Repos[0].Name)
 	}
 }
