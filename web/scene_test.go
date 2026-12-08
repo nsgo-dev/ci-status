@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -107,5 +108,32 @@ func TestFreshEventsKeepsFirstLoadQuiet(t *testing.T) {
 	}
 	if !next["a/failure"] || !next["b/success"] {
 		t.Fatalf("next = %+v", next)
+	}
+}
+
+func TestIsoProjectionMatchesTheDesignCamera(t *testing.T) {
+	p := makeIso(23, 0, 0, math.Pi/4)
+	x, y := p.point(1, 0, 0)
+	if math.Abs(float64(x)-isoA*23) > 0.01 || math.Abs(float64(y)-isoB*23) > 0.01 {
+		t.Fatalf("projection = (%g,%g), want (%g,%g)", x, y, isoA*23, isoB*23)
+	}
+	x, y = p.point(0, 1, 0)
+	if math.Abs(float64(x)) > 0.01 || math.Abs(float64(y)+isoC*23) > 0.01 {
+		t.Fatalf("height projection = (%g,%g)", x, y)
+	}
+}
+
+func TestCelebrationsRaiseEffectsAndStayCapped(t *testing.T) {
+	game := Game{Repos: []GameRepo{{Name: "repo", Level: 2}}}
+	scene := &cityScene{}
+	scene.addCelebrations([]GameEvent{{Kind: "success", Repo: "repo", XP: 12, LevelUp: 2}}, game, 30)
+	if len(scene.effects) < 4 {
+		t.Fatalf("effects = %d, want at least 4", len(scene.effects))
+	}
+	for i := 0; i < 40; i++ {
+		scene.addCelebrations([]GameEvent{{Kind: "success", Repo: "repo", XP: 12}}, game, 60+i)
+	}
+	if len(scene.effects) > effectLimit {
+		t.Fatalf("effects = %d, want at most %d", len(scene.effects), effectLimit)
 	}
 }

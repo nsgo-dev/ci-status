@@ -868,9 +868,18 @@ Engineering
   and 800×900 screenshots; row, canvas, close, collapse, hide and show
   actions; toast queue; localStorage persistence; live API against the
   local database. Passed.
+- Round 2 (2026-12-08, M3): `make check`, `gofmt -l` and `go vet` pass in
+  both modules. At 1440×920 with the GPU the scene redraws 30.9 times a
+  second over 7 s; a screencast of the page measures 35.4 fps. With the
+  page hidden the canvas is unchanged over 1.8 s and resumes when shown.
+  With reduced motion the canvas is unchanged over 2 s and the HUD loops
+  stop. A fresh completion raises the level-up toast and the `LEVEL UP`
+  and `+XP` float text. Pulse uses 1.2 s, spin 1 s, pop 0.5 s and hot
+  1.6 s. Rise is not applied: NSGo v0.5.0 has no translate keyframe below
+  a quarter of the view's height, so the focus card appears at rest.
 
 ### Milestones
 
 - M1 layout, copy, data and behaviour: implemented; in review.
 - M2 isometric city: implemented; in review.
-- M3 motion and effects: pending.
+- M3 motion and effects: implemented; in review.
