@@ -636,6 +636,20 @@ func (m *memStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow,
 	return rows, nil
 }
 
+func (m *memStore) ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error) {
+	return m.ListMetricRows(ctx, nil, time.Time{})
+}
+
+func (m *memStore) ListActiveRuns(_ context.Context, since time.Time) ([]model.RunRow, error) {
+	var active []model.RunRow
+	for _, row := range m.runRows() {
+		if row.Status != "completed" && !row.CreatedAt.Before(since) {
+			active = append(active, row)
+		}
+	}
+	return active, nil
+}
+
 func (m *memStore) ListSyncs(_ context.Context, limit int) ([]model.SyncRun, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

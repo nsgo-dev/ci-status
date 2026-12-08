@@ -55,6 +55,7 @@ type Metric struct {
 // MetricRow is the read model used for aggregation.
 type MetricRow struct {
 	ProjectID   int64
+	RunID       int64
 	WorkflowID  int64
 	Workflow    string
 	Branch      string
@@ -86,11 +87,15 @@ type RunRow struct {
 	Status       string
 	Conclusion   string
 	CreatedAt    time.Time
+	StartedAt    *time.Time
+	CompletedAt  *time.Time
 	DurationSec  int64
 	HTMLURL      string
 	DisplayTitle string
 	HeadSHA      string
 	PRNumber     *int
+	RunNumber    int64
+	Actor        string
 }
 
 // Job is one job of a workflow run.

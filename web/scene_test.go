@@ -1,0 +1,111 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestHeatLevel(t *testing.T) {
+	cases := []struct {
+		count int
+		want  int
+	}{
+		{0, 0}, {1, 1}, {3, 1}, {4, 2}, {7, 2}, {8, 3}, {10, 3}, {11, 4}, {40, 4},
+	}
+	for _, c := range cases {
+		if got := heatLevel(c.count); got != c.want {
+			t.Fatalf("heatLevel(%d) = %d, want %d", c.count, got, c.want)
+		}
+	}
+}
+
+func TestCityViewport(t *testing.T) {
+	cases := []struct {
+		name          string
+		w, h          float32
+		embedded, hud bool
+		x, y, vw, vh  float32
+	}{
+		{"wide", 1440, 920, false, true, 336, 135, 718, 565},
+		{"medium", 1024, 900, false, true, 284, 135, 496, 545},
+		{"hidden hud", 1440, 920, false, false, 0, 0, 1440, 870},
+		{"embedded", 760, 420, true, true, 0, 0, 760, 356},
+	}
+	for _, c := range cases {
+		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud)
+		if x != c.x || y != c.y || vw != c.vw || vh != c.vh {
+			t.Fatalf("%s: got (%g,%g,%g,%g), want (%g,%g,%g,%g)", c.name, x, y, vw, vh, c.x, c.y, c.vw, c.vh)
+		}
+	}
+}
+
+func TestBuildingHitCoversProjectedBase(t *testing.T) {
+	p := iso{s: 23, ox: 700, oy: 400}
+	b := cityBuilding{repo: GameRepo{ID: "org/repo"}, bx: -4, bz: -6, height: 2.6}
+	hit := buildingHit(p, b)
+	cx, cy := p.point(b.bx, 0, b.bz)
+	if cx < hit.x0 || cx > hit.x1 || cy < hit.y0 || cy > hit.y1 {
+		t.Fatalf("base (%g,%g) outside hit box %+v", cx, cy, hit)
+	}
+	if hit.id != "org/repo" {
+		t.Fatalf("hit id = %q", hit.id)
+	}
+}
+
+func TestEventToastsOrder(t *testing.T) {
+	ev := GameEvent{
+		Kind: "success", Repo: "org/repo", Workflow: "Site", DurationSec: 95,
+		Fix: true, LevelUp: 3, Combo: 10, Record: true, BossKill: true, BossName: "404 虫",
+	}
+	got := eventToasts(ev)
+	want := []string{"力挽狂澜", "工地升级", "连击", "新纪录", "BOSS 击杀"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d toasts, want %d", len(got), len(want))
+	}
+	for i, kicker := range want {
+		if got[i].kicker != kicker {
+			t.Fatalf("toast %d kicker = %q, want %q", i, got[i].kicker, kicker)
+		}
+	}
+}
+
+func TestToastQueueLimitAndLifetime(t *testing.T) {
+	now := time.Now()
+	var q toastQueue
+	for i := 0; i < 6; i++ {
+		q = enqueueToasts(q, toastItem{kicker: "k"})
+	}
+	if len(q.queue) != toastQueueLimit {
+		t.Fatalf("queue length = %d, want %d", len(q.queue), toastQueueLimit)
+	}
+	q, changed := advanceToasts(q, now)
+	if !changed || q.current == nil {
+		t.Fatal("first advance should show a toast")
+	}
+	if !q.until.Equal(now.Add(toastLifetime)) {
+		t.Fatalf("until = %v, want %v", q.until, now.Add(toastLifetime))
+	}
+	q, changed = advanceToasts(q, now.Add(time.Second))
+	if changed || q.current == nil {
+		t.Fatal("a live toast should stay")
+	}
+	q, changed = advanceToasts(q, now.Add(4*time.Second))
+	if !changed || q.current == nil {
+		t.Fatal("an expired toast should be replaced")
+	}
+}
+
+func TestFreshEventsKeepsFirstLoadQuiet(t *testing.T) {
+	events := []GameEvent{
+		{ID: "b", Kind: "success"},
+		{ID: "a", Kind: "failure"},
+	}
+	seen := map[string]bool{"a/failure": true, "b/success": true}
+	fresh, next := freshEvents(events, seen)
+	if len(fresh) != 0 {
+		t.Fatalf("fresh = %d, want 0", len(fresh))
+	}
+	if !next["a/failure"] || !next["b/success"] {
+		t.Fatalf("next = %+v", next)
+	}
+}

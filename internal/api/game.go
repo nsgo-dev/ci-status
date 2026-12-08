@@ -2,6 +2,8 @@ package api
 
 import (
 	"fmt"
+	"hash/fnv"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -11,83 +13,46 @@ import (
 )
 
 const (
-	gameHeatDays  = 7
-	gameHeatHours = 24
-	gameHistory   = 14
-	gameRecent    = 8
-	gameEvents    = 10
-	gameLevelStep = 12
-	gameMaxLevel  = 6
+	gameHeatDays      = 7
+	gameHeatHours     = 24
+	gameHistory       = 14
+	gameRateWindow    = 40
+	gameMedianWindow  = 80
+	gameAverageWindow = 12
+	gameEventLimit    = 24
+	gameRepoEvents    = 4
+	gameRepoFlows     = 6
+	gameLevelStep     = 12
+	gameMaxLevel      = 6
+	gameStreakCap     = 10
+	gameComboCap      = 30
+	gameBrokenCombo   = 8
+	gameFixXP         = 40
+	gameBossXP        = 60
+	gameActiveWindow  = 2 * time.Hour
 )
 
-var gameAccents = []string{
-	"#4493F8", "#AB7DF8", "#F778BA", "#E3B341",
-	"#3FB950", "#DB6D28", "#56D4DD", "#8B949E",
-}
-
-type gameRun struct {
-	Workflow    string    `json:"workflow"`
-	Branch      string    `json:"branch"`
-	Title       string    `json:"title"`
-	Conclusion  string    `json:"conclusion"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	DurationSec int64     `json:"duration_sec"`
-	URL         string    `json:"url"`
-}
-
-type gameWorkflow struct {
-	Name        string `json:"name"`
-	State       string `json:"state"`
-	DurationSec int64  `json:"duration_sec"`
-}
-
-type gameRepo struct {
-	ID             string         `json:"id"`
-	Name           string         `json:"name"`
-	FullName       string         `json:"full_name"`
-	Level          int            `json:"level"`
-	XP             int            `json:"xp"`
-	Streak         int            `json:"streak"`
-	OKTotal        int            `json:"ok_total"`
-	Rate           float64        `json:"rate"`
-	AverageSeconds float64        `json:"average_seconds"`
-	Running        int            `json:"running"`
-	Boss           bool           `json:"boss"`
-	Accent         string         `json:"accent"`
-	History        []string       `json:"history"`
-	Workflows      []gameWorkflow `json:"workflows"`
-	Recent         []gameRun      `json:"recent"`
-}
-
-type gameEvent struct {
-	Repo        string    `json:"repo"`
-	Workflow    string    `json:"workflow"`
-	Branch      string    `json:"branch"`
-	Title       string    `json:"title"`
-	Conclusion  string    `json:"conclusion"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	DurationSec int64     `json:"duration_sec"`
-	URL         string    `json:"url"`
-}
-
-type gameBoss struct {
-	Repo     string    `json:"repo"`
-	Workflow string    `json:"workflow"`
-	Name     string    `json:"name"`
-	Since    time.Time `json:"since"`
-	HP       int       `json:"hp"`
-}
-
-type gameQuest struct {
-	Key     string `json:"key"`
-	Title   string `json:"title"`
-	Current int    `json:"current"`
-	Goal    int    `json:"goal"`
-	Reward  int    `json:"reward"`
-	Done    bool   `json:"done"`
-}
+var (
+	gameJST     = time.FixedZone("JST", 9*60*60)
+	gameAccents = []string{
+		"#4493F8", "#AB7DF8", "#F778BA", "#E3B341",
+		"#3FB950", "#DB6D28", "#56D4DD", "#8B949E",
+	}
+	gameBugNames = map[string]string{
+		"ci":                  "构建虫",
+		"check":               "检查虫",
+		"test":                "Flaky 虫",
+		"codeql":              "漏洞虫",
+		"release":             "发版虫",
+		"package":             "打包虫",
+		"site":                "404 虫",
+		"website":             "404 虫",
+		"pages":               "404 虫",
+		"chrome":              "扩展虫",
+		"admin browser smoke": "超时虫",
+		"agent eval":          "幻觉虫",
+	}
+)
 
 type observatoryGame struct {
 	Org           string      `json:"org"`
@@ -112,288 +77,607 @@ type observatoryGame struct {
 	PeaceSince    *time.Time  `json:"peace_since,omitempty"`
 }
 
-type gameAgg struct {
-	projectID int64
-	fullName  string
-	name      string
-	runs      int
-	success   int
-	failure   int
-	other     int
-	seconds   int64
-	durations []int64
-	okTotal   int
-	streak    int
-	history   []string
-	running   int
-	queued    int
-	lastMain  *model.MetricRow
+type gameRepo struct {
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	FullName       string         `json:"full_name"`
+	Level          int            `json:"level"`
+	XP             int            `json:"xp"`
+	Streak         int            `json:"streak"`
+	OKTotal        int            `json:"ok_total"`
+	Rate           float64        `json:"rate"`
+	AverageSeconds float64        `json:"average_seconds"`
+	Running        int            `json:"running"`
+	Status         string         `json:"status"`
+	Boss           bool           `json:"boss"`
+	Accent         string         `json:"accent"`
+	History        []string       `json:"history"`
+	Workflows      []gameWorkflow `json:"workflows"`
+	Recent         []gameEvent    `json:"recent"`
 }
 
-func buildGame(now time.Time, days int, projects []model.Project, rows []model.MetricRow,
-	recent []model.RunRow) observatoryGame {
-	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
+type gameWorkflow struct {
+	Name        string  `json:"name"`
+	State       string  `json:"state"`
+	DurationSec int64   `json:"duration_sec"`
+	Progress    float64 `json:"progress"`
+}
+
+type gameEvent struct {
+	ID          string    `json:"id"`
+	Repo        string    `json:"repo"`
+	Workflow    string    `json:"workflow"`
+	Branch      string    `json:"branch"`
+	Title       string    `json:"title"`
+	RunNumber   int64     `json:"run_number"`
+	Actor       string    `json:"actor"`
+	Kind        string    `json:"kind"`
+	At          time.Time `json:"at"`
+	DurationSec int64     `json:"duration_sec"`
+	Progress    float64   `json:"progress"`
+	XP          int       `json:"xp"`
+	URL         string    `json:"url"`
+	Fix         bool      `json:"fix,omitempty"`
+	Record      bool      `json:"record,omitempty"`
+	BossKill    bool      `json:"boss_kill,omitempty"`
+	BossName    string    `json:"boss_name,omitempty"`
+	LevelUp     int       `json:"level_up,omitempty"`
+	Combo       int       `json:"combo,omitempty"`
+	BrokenCombo int       `json:"broken_combo,omitempty"`
+}
+
+type gameBoss struct {
+	Repo     string    `json:"repo"`
+	Workflow string    `json:"workflow"`
+	Name     string    `json:"name"`
+	Since    time.Time `json:"since"`
+	HP       int       `json:"hp"`
+	FixRun   int64     `json:"fix_run,omitempty"`
+}
+
+type gameQuest struct {
+	Key     string `json:"key"`
+	Title   string `json:"title"`
+	Current int    `json:"current"`
+	Goal    int    `json:"goal"`
+	Reward  int    `json:"reward"`
+	Done    bool   `json:"done"`
+}
+
+type gameFlowKey struct {
+	project  int64
+	workflow int64
+}
+
+type gameRunKey struct {
+	project int64
+	run     int64
+}
+
+type gameFlow struct {
+	name      string
+	last      string
+	lastDur   int64
+	durations []int64
+}
+
+type gameRepoTally struct {
+	id        int64
+	project   model.Project
+	okTotal   int
+	streak    int
+	xp        int
+	history   []string
+	durations []int64
+	lastAt    time.Time
+}
+
+type gameRunFact struct {
+	xp          int
+	combo       int
+	brokenCombo int
+	levelUp     int
+	fix         bool
+	record      bool
+	bossKill    bool
+	bossName    string
+}
+
+type gameLedger struct {
+	now       time.Time
+	todayAt   time.Time
+	repos     map[int64]*gameRepoTally
+	flows     map[gameFlowKey]*gameFlow
+	facts     map[gameRunKey]gameRunFact
+	best      map[string]int64
+	orgDurs   []int64
+	orgRecent []string
+	bestCI    int64
+	xp        int
+	coins     int
+	combo     int
+	bestCombo int
+	kills     int
+	lastKill  time.Time
+	todayOK   int
+	todayFail int
+	todayFix  int
+	todayShip int
+	todayKill int
+	boss      *gameBoss
+	bossRepo  int64
+	bossFlow  gameFlowKey
+}
+
+type gameCandidate struct {
+	project int64
+	event   gameEvent
+}
+
+// buildGame derives the single-screen game view from completed runs in order,
+// the runs in progress and the most recent completed runs.
+func buildGame(now time.Time, days int, projects []model.Project, all []model.MetricRow,
+	active []model.RunRow, recent []model.RunRow) observatoryGame {
 	projectByID := map[int64]model.Project{}
 	for _, project := range projects {
 		projectByID[project.ID] = project
 	}
+	ledger := playGame(now, projectByID, all)
 
-	asc := append([]model.MetricRow(nil), rows...)
-	sort.Slice(asc, func(i, j int) bool { return asc[i].CreatedAt.Before(asc[j].CreatedAt) })
-	desc := reverse(asc)
-
-	aggs := map[int64]*gameAgg{}
-	active := map[int64]bool{}
-	for _, row := range asc {
-		project := projectByID[row.ProjectID]
-		agg := aggs[row.ProjectID]
-		if agg == nil {
-			agg = &gameAgg{projectID: row.ProjectID, fullName: project.FullName, name: shortRepo(project.FullName)}
-			aggs[row.ProjectID] = agg
-		}
-		if row.Status != "completed" {
-			// A run left open for days is stale, not live work.
-			if row.CreatedAt.Before(now.Add(-2 * time.Hour)) {
-				continue
-			}
-			if row.Status == "queued" || row.Status == "requested" || row.Status == "waiting" || row.Status == "pending" {
-				agg.queued++
-			} else {
-				agg.running++
-			}
+	running := map[int64]int{}
+	queued := 0
+	starts := map[gameFlowKey]gameEvent{}
+	candidates := make([]gameCandidate, 0, len(active)+len(recent))
+	for _, run := range active {
+		if queuedStatus(run.Status) {
+			queued++
 			continue
 		}
-		active[row.ProjectID] = true
-		agg.runs++
-		agg.durations = append(agg.durations, row.DurationSec)
-		agg.seconds += row.DurationSec
+		running[run.ProjectID]++
+		at := run.CreatedAt
+		if run.StartedAt != nil {
+			at = *run.StartedAt
+		}
+		event := ledger.event(run, "start", at)
+		key := gameFlowKey{project: run.ProjectID, workflow: run.WorkflowID}
+		if _, seen := starts[key]; !seen {
+			starts[key] = event
+		}
+		candidates = append(candidates, gameCandidate{project: run.ProjectID, event: event})
+	}
+	for _, run := range recent {
+		if run.Status != "completed" {
+			continue
+		}
+		var kind string
 		switch {
-		case metrics.IsSuccess(row.Conclusion):
-			agg.success++
-			agg.okTotal++
-			agg.history = append(agg.history, "success")
-		case metrics.IsFailure(row.Conclusion):
-			agg.failure++
-			agg.history = append(agg.history, "failure")
+		case metrics.IsSuccess(run.Conclusion):
+			kind = "success"
+		case metrics.IsFailure(run.Conclusion):
+			kind = "failure"
 		default:
-			agg.other++
-			agg.history = append(agg.history, "other")
-		}
-		if len(agg.history) > gameHistory {
-			agg.history = agg.history[len(agg.history)-gameHistory:]
-		}
-		if isMainBranch(project, row) {
-			copied := row
-			agg.lastMain = &copied
-		}
-	}
-
-	// Current streak counts back from the newest completed run per repository.
-	streakDone := map[int64]bool{}
-	for _, row := range desc {
-		if row.Status != "completed" || streakDone[row.ProjectID] ||
-			(!metrics.IsSuccess(row.Conclusion) && !metrics.IsFailure(row.Conclusion)) {
 			continue
 		}
-		streakDone[row.ProjectID] = true
-		agg := aggs[row.ProjectID]
-		if agg == nil {
-			continue
+		at := run.CreatedAt.Add(time.Duration(run.DurationSec) * time.Second)
+		if run.CompletedAt != nil {
+			at = *run.CompletedAt
 		}
-		for _, candidate := range desc {
-			if candidate.ProjectID != row.ProjectID || candidate.Status != "completed" {
-				continue
-			}
-			if metrics.IsSuccess(candidate.Conclusion) {
-				agg.streak++
-				continue
-			}
-			break
-		}
+		candidates = append(candidates, gameCandidate{project: run.ProjectID, event: ledger.event(run, kind, at)})
 	}
-
-	recentByProject := map[int64][]model.RunRow{}
-	for _, run := range recent {
-		recentByProject[run.ProjectID] = append(recentByProject[run.ProjectID], run)
-	}
-
-	ids := make([]int64, 0, len(aggs))
-	for id, agg := range aggs {
-		if active[id] || agg.running > 0 || agg.queued > 0 {
-			ids = append(ids, id)
-		}
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, b := aggs[ids[i]], aggs[ids[j]]
-		if a.running != b.running {
-			return a.running > b.running
-		}
-		if a.runs != b.runs {
-			return a.runs > b.runs
-		}
-		return a.name < b.name
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].event.At.After(candidates[j].event.At)
 	})
-
-	repos := make([]gameRepo, 0, len(ids))
-	for index, id := range ids {
-		agg := aggs[id]
-		repo := gameRepo{
-			ID:        agg.fullName,
-			Name:      agg.name,
-			FullName:  agg.fullName,
-			Level:     levelOf(agg.okTotal),
-			XP:        agg.okTotal * 12,
-			Streak:    agg.streak,
-			OKTotal:   agg.okTotal,
-			Running:   agg.running,
-			Accent:    gameAccents[index%len(gameAccents)],
-			History:   append([]string{}, agg.history...),
-			Boss:      agg.lastMain != nil && metrics.IsFailure(agg.lastMain.Conclusion),
-			Recent:    gameRuns(recentByProject[id], gameRecent),
-			Workflows: gameWorkflows(agg.projectID, asc, recentByProject[id]),
-		}
-		if denom := agg.success + agg.failure; denom > 0 {
-			repo.Rate = float64(agg.success) / float64(denom)
-		}
-		if agg.runs > 0 {
-			repo.AverageSeconds = float64(agg.seconds) / float64(agg.runs)
-		}
-		repos = append(repos, repo)
-	}
-
-	events := make([]gameEvent, 0, gameEvents)
-	for _, run := range recent {
-		if len(events) >= gameEvents {
+	events := make([]gameEvent, 0, gameEventLimit)
+	for _, candidate := range candidates {
+		if len(events) >= gameEventLimit {
 			break
 		}
-		if !metrics.IsSuccess(run.Conclusion) && !metrics.IsFailure(run.Conclusion) {
+		events = append(events, candidate.event)
+	}
+
+	for project := range running {
+		if _, ok := ledger.repos[project]; !ok {
+			ledger.repo(project, projectByID[project])
+		}
+	}
+	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
+	repos := make([]gameRepo, 0, len(ledger.repos))
+	for id, tally := range ledger.repos {
+		if running[id] == 0 && !tally.lastAt.After(windowStart) {
 			continue
 		}
-		events = append(events, gameEvent{
-			Repo: shortRepo(run.Project), Workflow: run.Workflow, Branch: run.Branch,
-			Title: run.DisplayTitle, Conclusion: run.Conclusion, Status: run.Status,
-			CreatedAt: run.CreatedAt, DurationSec: run.DurationSec, URL: run.HTMLURL,
+		repos = append(repos, gameRepo{
+			ID:             tally.project.FullName,
+			Name:           shortRepo(tally.project.FullName),
+			FullName:       tally.project.FullName,
+			Level:          gameLevel(tally.okTotal),
+			XP:             tally.xp,
+			Streak:         tally.streak,
+			OKTotal:        tally.okTotal,
+			Rate:           gameRate(tally.history),
+			AverageSeconds: meanSeconds(tally.durations),
+			Running:        running[id],
+			Status:         ledger.repoStatus(id, running[id]),
+			Boss:           ledger.boss != nil && ledger.bossRepo == id,
+			Accent:         gameAccent(tally.project.FullName),
+			History:        append([]string{}, tally.history...),
+			Workflows:      ledger.workflowsOf(id, starts),
+			Recent:         repoRecent(candidates, id, gameRepoEvents),
 		})
 	}
+	sort.Slice(repos, func(i, j int) bool {
+		if repos[i].Name != repos[j].Name {
+			return repos[i].Name < repos[j].Name
+		}
+		return repos[i].ID < repos[j].ID
+	})
 
-	var boss *gameBoss
-	for _, id := range ids {
-		agg := aggs[id]
-		if agg.lastMain == nil || !metrics.IsFailure(agg.lastMain.Conclusion) {
-			continue
-		}
-		failure := agg.lastMain
-		hp := 100 - int(now.Sub(failure.CreatedAt).Hours()*4)
-		if hp < 10 {
-			hp = 10
-		}
-		if hp > 100 {
-			hp = 100
-		}
-		if boss == nil || failure.CreatedAt.After(boss.Since) {
-			boss = &gameBoss{
-				Repo: agg.name, Workflow: failure.Workflow, Name: bugName(failure.Workflow),
-				Since: failure.CreatedAt, HP: hp,
-			}
+	quests := ledger.quests()
+	coins := ledger.coins
+	for _, quest := range quests {
+		if quest.Done {
+			coins += quest.Reward
 		}
 	}
 
 	game := observatoryGame{
-		Org:    "",
-		Level:  1,
-		Repos:  repos,
-		Events: events,
-		Boss:   boss,
-		Heat:   buildHeat(now, rows),
-		Quests: []gameQuest{},
-		Kills:  mainRecoveries(asc, projectByID, windowStart),
+		Level:         orgLevel(ledger.xp),
+		XP:            ledger.xp,
+		Coins:         coins,
+		Combo:         ledger.combo,
+		BestCombo:     ledger.bestCombo,
+		Repos:         repos,
+		Events:        events,
+		Boss:          ledger.bossView(starts),
+		Quests:        quests,
+		RunsToday:     ledger.todayOK + ledger.todayFail,
+		SuccessRate:   gameRate(ledger.orgRecent),
+		MedianSeconds: median(ledger.orgDurs),
+		Running:       sumRunning(running),
+		Queued:        queued,
+		BestBuild:     ledger.bestCI,
+		Kills:         ledger.kills,
+		Heat:          buildHeat(now, all),
 	}
 	if len(projects) > 0 {
 		game.Org = projects[0].OrgLogin
 	}
 	game.Initials = initials(game.Org)
-
-	var totalOK int
-	var bestDurations []int64
-	for _, row := range asc {
-		if row.Status != "completed" || !metrics.IsSuccess(row.Conclusion) {
-			continue
+	if ledger.boss == nil {
+		since := ledger.lastKill
+		if since.IsZero() {
+			since = windowStart
 		}
-		bestDurations = append(bestDurations, row.DurationSec)
-	}
-	for _, agg := range aggs {
-		totalOK += agg.okTotal
-	}
-	game.XP = totalOK * 12
-	game.Level = levelOf(totalOK)
-	game.BestBuild = minDuration(bestDurations)
-
-	// Daily reads use the last 24 hours; the window reads stay for context.
-	var dayRows []model.MetricRow
-	var dayDurations []int64
-	successToday, successes, failures := 0, 0, 0
-	for _, row := range asc {
-		if row.Status != "completed" {
-			continue
-		}
-		if row.CreatedAt.After(now.Add(-24 * time.Hour)) {
-			dayRows = append(dayRows, row)
-			if metrics.IsSuccess(row.Conclusion) {
-				successToday++
-				successes++
-			} else if metrics.IsFailure(row.Conclusion) {
-				failures++
-			}
-			if row.DurationSec > 0 {
-				dayDurations = append(dayDurations, row.DurationSec)
-			}
-		}
-	}
-	game.RunsToday = len(dayRows)
-	if denom := successes + failures; denom > 0 {
-		game.SuccessRate = float64(successes) / float64(denom)
-	}
-	game.MedianSeconds = median(dayDurations)
-	game.Running, game.Queued = countRunning(rows, now.Add(-2*time.Hour))
-	game.BestCombo, game.Combo = combos(asc)
-	game.Coins = totalOK*3 + game.BestCombo*2
-
-	fixes := workflowFixes(dayRows)
-	ship := 0
-	for _, row := range dayRows {
-		if metrics.IsSuccess(row.Conclusion) && isShipWorkflow(row.Workflow) {
-			ship++
-		}
-	}
-	killsToday := mainRecoveries(asc, projectByID, now.Add(-24*time.Hour))
-	game.Quests = []gameQuest{
-		{Key: "ok", Title: "成功跑完 40 次 workflow", Current: successToday, Goal: 40, Reward: 50},
-		{Key: "fix", Title: "修好 3 个失败的 workflow", Current: fixes, Goal: 3, Reward: 80},
-		{Key: "ship", Title: "发版 / 发布站点成功 4 次", Current: ship, Goal: 4, Reward: 60},
-		{Key: "kill", Title: "击杀 1 只 BUG Boss", Current: killsToday, Goal: 1, Reward: 120},
-	}
-	for i := range game.Quests {
-		if game.Quests[i].Current >= game.Quests[i].Goal {
-			game.Quests[i].Current = game.Quests[i].Goal
-			game.Quests[i].Done = true
-		}
-	}
-	if boss == nil {
-		since := peaceSince(asc, projectByID, windowStart)
 		game.PeaceSince = &since
 	}
 	return game
 }
 
-func isMainBranch(project model.Project, row model.MetricRow) bool {
-	branch := project.DefaultBranch
-	if branch == "" {
-		branch = "main"
+func playGame(now time.Time, projects map[int64]model.Project, rows []model.MetricRow) *gameLedger {
+	ledger := &gameLedger{
+		now:     now,
+		todayAt: jstDayStart(now),
+		repos:   map[int64]*gameRepoTally{},
+		flows:   map[gameFlowKey]*gameFlow{},
+		facts:   map[gameRunKey]gameRunFact{},
+		best:    map[string]int64{},
 	}
-	return row.Branch == "" || row.Branch == branch
+	for _, row := range rows {
+		if row.Status != "completed" {
+			continue
+		}
+		ledger.record(row, projects[row.ProjectID])
+	}
+	return ledger
 }
 
-func levelOf(okTotal int) int {
+func (l *gameLedger) repo(project int64, info model.Project) *gameRepoTally {
+	tally := l.repos[project]
+	if tally == nil {
+		tally = &gameRepoTally{id: project, project: info}
+		l.repos[project] = tally
+	}
+	return tally
+}
+
+func (l *gameLedger) record(row model.MetricRow, project model.Project) {
+	repo := l.repo(row.ProjectID, project)
+	key := gameFlowKey{project: row.ProjectID, workflow: row.WorkflowID}
+	flow := l.flows[key]
+	if flow == nil {
+		flow = &gameFlow{name: row.Workflow}
+		l.flows[key] = flow
+	}
+	at := completedAt(row)
+	if at.After(repo.lastAt) {
+		repo.lastAt = at
+	}
+	today := !at.Before(l.todayAt)
+	category := conclusionCategory(row.Conclusion)
+	run := gameRunKey{project: row.ProjectID, run: row.RunID}
+	switch category {
+	case "success":
+		l.facts[run] = l.succeed(row, repo, flow, key, at, today)
+	case "failure":
+		l.facts[run] = l.fail(row, repo, key, at, today)
+	}
+	repo.history = appendCapped(repo.history, category, gameHistory)
+	flow.last = category
+	if row.DurationSec > 0 {
+		flow.lastDur = row.DurationSec
+	}
+}
+
+func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gameFlow,
+	key gameFlowKey, at time.Time, today bool) gameRunFact {
+	var fact gameRunFact
+	oldLevel := gameLevel(repo.okTotal)
+	repo.okTotal++
+	repo.streak++
+	newLevel := gameLevel(repo.okTotal)
+	l.combo++
+	if l.combo > l.bestCombo {
+		l.bestCombo = l.combo
+	}
+	fact.combo = l.combo
+	xp := 12 + minInt(repo.streak, gameStreakCap)
+	if flow.last == "failure" {
+		fact.fix = true
+		xp += gameFixXP
+		if today {
+			l.todayFix++
+		}
+	}
+	if l.boss != nil && l.bossRepo == repo.id && l.bossFlow == key {
+		fact.bossKill = true
+		fact.bossName = l.boss.Name
+		xp += gameBossXP
+		l.kills++
+		l.boss = nil
+		l.lastKill = at
+		if today {
+			l.todayKill++
+		}
+	}
+	if newLevel > oldLevel {
+		fact.levelUp = newLevel
+	}
+	fact.xp = xp
+	repo.xp += xp
+	l.xp += xp
+	l.coins += 3 + minInt(l.combo, gameComboCap)/3
+	if d := row.DurationSec; d > 0 {
+		prev, seen := l.best[flow.name]
+		fact.record = seen && d < prev
+		if !seen || d < prev {
+			l.best[flow.name] = d
+		}
+		repo.durations = appendCapped(repo.durations, d, gameAverageWindow)
+		flow.durations = appendCapped(flow.durations, d, gameAverageWindow)
+		l.orgDurs = appendCapped(l.orgDurs, d, gameMedianWindow)
+		if flow.name == "CI" && (l.bestCI == 0 || d < l.bestCI) {
+			l.bestCI = d
+		}
+	}
+	l.orgRecent = appendCapped(l.orgRecent, "success", gameRateWindow)
+	if today {
+		l.todayOK++
+		if isShipWorkflow(flow.name) {
+			l.todayShip++
+		}
+	}
+	return fact
+}
+
+func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, key gameFlowKey,
+	at time.Time, today bool) gameRunFact {
+	fact := gameRunFact{brokenCombo: l.combo}
+	l.combo = 0
+	repo.streak = 0
+	l.orgRecent = appendCapped(l.orgRecent, "failure", gameRateWindow)
+	if today {
+		l.todayFail++
+	}
+	if l.boss == nil && row.Branch != "" && row.Branch == defaultBranch(repo.project) {
+		l.boss = &gameBoss{
+			Repo:     shortRepo(repo.project.FullName),
+			Workflow: row.Workflow,
+			Name:     bugName(row.Workflow),
+			Since:    at,
+		}
+		l.bossRepo = repo.id
+		l.bossFlow = key
+	}
+	return fact
+}
+
+func (l *gameLedger) event(run model.RunRow, kind string, at time.Time) gameEvent {
+	event := gameEvent{
+		ID:        fmt.Sprintf("%d:%d", run.ProjectID, run.RunID),
+		Repo:      shortRepo(run.Project),
+		Workflow:  run.Workflow,
+		Branch:    run.Branch,
+		Title:     run.DisplayTitle,
+		RunNumber: run.RunNumber,
+		Actor:     run.Actor,
+		Kind:      kind,
+		At:        at,
+		URL:       run.HTMLURL,
+		Progress:  -1,
+	}
+	key := gameFlowKey{project: run.ProjectID, workflow: run.WorkflowID}
+	if kind == "start" {
+		event.Progress = l.progressOf(key, at)
+		return event
+	}
+	event.DurationSec = run.DurationSec
+	fact := l.facts[gameRunKey{project: run.ProjectID, run: run.RunID}]
+	event.XP = fact.xp
+	event.Fix = fact.fix
+	event.Record = fact.record
+	event.BossKill = fact.bossKill
+	event.BossName = fact.bossName
+	event.LevelUp = fact.levelUp
+	if kind == "success" {
+		event.Combo = fact.combo
+	} else {
+		event.BrokenCombo = fact.brokenCombo
+	}
+	return event
+}
+
+func (l *gameLedger) progressOf(key gameFlowKey, at time.Time) float64 {
+	flow := l.flows[key]
+	if flow == nil {
+		return -1
+	}
+	average := meanSeconds(flow.durations)
+	if average <= 0 {
+		return -1
+	}
+	progress := l.now.Sub(at).Seconds() / average
+	return math.Min(0.99, math.Max(0, progress))
+}
+
+func (l *gameLedger) repoStatus(project int64, running int) string {
+	if running > 0 {
+		return "running"
+	}
+	status := "idle"
+	for key, flow := range l.flows {
+		if key.project != project {
+			continue
+		}
+		switch flow.last {
+		case "failure":
+			return "failure"
+		case "success":
+			status = "success"
+		}
+	}
+	return status
+}
+
+func (l *gameLedger) workflowsOf(project int64, starts map[gameFlowKey]gameEvent) []gameWorkflow {
+	keys := map[gameFlowKey]bool{}
+	for key := range l.flows {
+		if key.project == project {
+			keys[key] = true
+		}
+	}
+	for key := range starts {
+		if key.project == project {
+			keys[key] = true
+		}
+	}
+	out := make([]gameWorkflow, 0, len(keys))
+	for key := range keys {
+		flow := l.flows[key]
+		var item gameWorkflow
+		if flow != nil {
+			item = gameWorkflow{Name: flow.name, State: flow.last, DurationSec: flow.lastDur, Progress: -1}
+		}
+		if event, ok := starts[key]; ok {
+			item.Name = event.Workflow
+			item.State = "running"
+			item.Progress = event.Progress
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].State < out[j].State
+	})
+	if len(out) > gameRepoFlows {
+		out = out[:gameRepoFlows]
+	}
+	return out
+}
+
+func (l *gameLedger) bossView(starts map[gameFlowKey]gameEvent) *gameBoss {
+	if l.boss == nil {
+		return nil
+	}
+	boss := *l.boss
+	boss.HP = 100
+	if event, ok := starts[l.bossFlow]; ok {
+		boss.FixRun = event.RunNumber
+		progress := math.Max(0, event.Progress)
+		boss.HP = int(math.Max(5, math.Round(100*(1-0.95*progress))))
+	}
+	return &boss
+}
+
+func (l *gameLedger) quests() []gameQuest {
+	quests := []gameQuest{
+		{Key: "ok", Title: "成功跑完 40 次 workflow", Current: l.todayOK, Goal: 40, Reward: 50},
+		{Key: "fix", Title: "修好 3 个失败的 workflow", Current: l.todayFix, Goal: 3, Reward: 80},
+		{Key: "ship", Title: "发版 / 发布站点成功 4 次", Current: l.todayShip, Goal: 4, Reward: 60},
+		{Key: "kill", Title: "击杀 1 只 BUG Boss", Current: l.todayKill, Goal: 1, Reward: 120},
+	}
+	for i := range quests {
+		if quests[i].Current >= quests[i].Goal {
+			quests[i].Current = quests[i].Goal
+			quests[i].Done = true
+		}
+	}
+	return quests
+}
+
+func repoRecent(candidates []gameCandidate, project int64, limit int) []gameEvent {
+	out := []gameEvent{}
+	for _, candidate := range candidates {
+		if candidate.project != project {
+			continue
+		}
+		out = append(out, candidate.event)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func queuedStatus(status string) bool {
+	switch status {
+	case "queued", "requested", "waiting", "pending":
+		return true
+	}
+	return false
+}
+
+func conclusionCategory(conclusion string) string {
+	switch {
+	case metrics.IsSuccess(conclusion):
+		return "success"
+	case metrics.IsFailure(conclusion):
+		return "failure"
+	}
+	return "other"
+}
+
+func completedAt(row model.MetricRow) time.Time {
+	if row.CompletedAt != nil {
+		return *row.CompletedAt
+	}
+	return row.CreatedAt.Add(time.Duration(row.DurationSec) * time.Second)
+}
+
+func defaultBranch(project model.Project) string {
+	if project.DefaultBranch == "" {
+		return "main"
+	}
+	return project.DefaultBranch
+}
+
+func jstDayStart(now time.Time) time.Time {
+	year, month, day := now.In(gameJST).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, gameJST)
+}
+
+func gameLevel(okTotal int) int {
 	level := 1 + okTotal/gameLevelStep
 	if level > gameMaxLevel {
 		level = gameMaxLevel
@@ -404,65 +688,61 @@ func levelOf(okTotal int) int {
 	return level
 }
 
-func gameRuns(runs []model.RunRow, limit int) []gameRun {
-	out := make([]gameRun, 0, limit)
-	for _, run := range runs {
-		if len(out) >= limit {
-			break
-		}
-		out = append(out, gameRun{
-			Workflow: run.Workflow, Branch: run.Branch, Title: run.DisplayTitle,
-			Conclusion: run.Conclusion, Status: run.Status, CreatedAt: run.CreatedAt,
-			DurationSec: run.DurationSec, URL: run.HTMLURL,
-		})
-	}
-	return out
+func orgLevel(xp int) int {
+	return int(math.Floor(math.Sqrt(float64(xp)/60))) + 1
 }
 
-func gameWorkflows(projectID int64, rows []model.MetricRow, runs []model.RunRow) []gameWorkflow {
-	out := []gameWorkflow{}
-	seen := map[string]bool{}
-	for _, run := range runs {
-		if seen[run.Workflow] {
-			continue
-		}
-		seen[run.Workflow] = true
-		out = append(out, gameWorkflow{Name: run.Workflow, State: run.Conclusion, DurationSec: run.DurationSec})
-		if len(out) >= 4 {
-			return out
+func gameRate(history []string) float64 {
+	if len(history) == 0 {
+		return 0
+	}
+	success := 0
+	for _, value := range history {
+		if value == "success" {
+			success++
 		}
 	}
-	for i := len(rows) - 1; i >= 0; i-- {
-		row := rows[i]
-		if row.ProjectID != projectID || row.Status != "completed" || seen[row.Workflow] {
-			continue
-		}
-		seen[row.Workflow] = true
-		out = append(out, gameWorkflow{Name: row.Workflow, State: row.Conclusion, DurationSec: row.DurationSec})
-		if len(out) >= 4 {
-			break
-		}
-	}
-	return out
+	return float64(success) / float64(len(history))
 }
 
-func buildHeat(now time.Time, rows []model.MetricRow) [][]int {
-	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, -(gameHeatDays - 1))
-	heat := make([][]int, gameHeatDays)
-	for i := range heat {
-		heat[i] = make([]int, gameHeatHours)
+func meanSeconds(values []int64) float64 {
+	if len(values) == 0 {
+		return 0
 	}
-	for _, row := range rows {
-		if row.CreatedAt.Before(start) || row.CreatedAt.After(now) {
-			continue
-		}
-		day := int(row.CreatedAt.Sub(start).Hours() / 24)
-		if day < 0 || day >= gameHeatDays {
-			continue
-		}
-		heat[day][row.CreatedAt.Hour()]++
+	var sum int64
+	for _, value := range values {
+		sum += value
 	}
-	return heat
+	return float64(sum) / float64(len(values))
+}
+
+func gameAccent(name string) string {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(name))
+	return gameAccents[int(hash.Sum32()%uint32(len(gameAccents)))]
+}
+
+func sumRunning(running map[int64]int) int {
+	total := 0
+	for _, count := range running {
+		total += count
+	}
+	return total
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func appendCapped[T any](values []T, value T, limit int) []T {
+	values = append(values, value)
+	if len(values) > limit {
+		values = values[len(values)-limit:]
+	}
+	return values
 }
 
 func median(values []int64) int64 {
@@ -474,97 +754,52 @@ func median(values []int64) int64 {
 	return copied[len(copied)/2]
 }
 
-func minDuration(values []int64) int64 {
-	best := int64(0)
-	for _, value := range values {
-		if value > 0 && (best == 0 || value < best) {
-			best = value
-		}
+func buildHeat(now time.Time, rows []model.MetricRow) [][]int {
+	start := jstDayStart(now).AddDate(0, 0, -(gameHeatDays - 1))
+	heat := make([][]int, gameHeatDays)
+	for i := range heat {
+		heat[i] = make([]int, gameHeatHours)
 	}
-	return best
+	for _, row := range rows {
+		if row.CreatedAt.Before(start) || row.CreatedAt.After(now) {
+			continue
+		}
+		day := int(row.CreatedAt.Sub(start) / (24 * time.Hour))
+		if day < 0 || day >= gameHeatDays {
+			continue
+		}
+		heat[day][row.CreatedAt.In(gameJST).Hour()]++
+	}
+	return heat
 }
 
-func countRunning(rows []model.MetricRow, since time.Time) (int, int) {
-	running, queued := 0, 0
-	for _, row := range rows {
-		if row.Status == "completed" || row.CreatedAt.Before(since) {
-			continue
-		}
-		switch row.Status {
-		case "queued", "requested", "waiting", "pending":
-			queued++
-		default:
-			running++
-		}
-	}
-	return running, queued
+var gameBugSubstrings = []struct {
+	match string
+	name  string
+}{
+	{"test", "Flaky 虫"},
+	{"check", "检查虫"},
+	{"codeql", "漏洞虫"},
+	{"security", "漏洞虫"},
+	{"release", "发版虫"},
+	{"package", "打包虫"},
+	{"site", "404 虫"},
+	{"pages", "404 虫"},
+	{"website", "404 虫"},
+	{"build", "构建虫"},
 }
 
-func combos(rows []model.MetricRow) (best, current int) {
-	for _, row := range rows {
-		if row.Status != "completed" {
-			continue
-		}
-		if metrics.IsSuccess(row.Conclusion) {
-			current++
-			if current > best {
-				best = current
-			}
-		} else if metrics.IsFailure(row.Conclusion) {
-			current = 0
+func bugName(workflow string) string {
+	lower := strings.ToLower(strings.TrimSpace(workflow))
+	if name, ok := gameBugNames[lower]; ok {
+		return name
+	}
+	for _, item := range gameBugSubstrings {
+		if strings.Contains(lower, item.match) {
+			return item.name
 		}
 	}
-	cur := 0
-	for i := len(rows) - 1; i >= 0; i-- {
-		row := rows[i]
-		if row.Status != "completed" {
-			continue
-		}
-		if metrics.IsSuccess(row.Conclusion) {
-			cur++
-			continue
-		}
-		if metrics.IsFailure(row.Conclusion) {
-			break
-		}
-	}
-	return best, cur
-}
-
-func mainRecoveries(rows []model.MetricRow, projects map[int64]model.Project, since time.Time) int {
-	failed := map[int64]bool{}
-	count := 0
-	for _, row := range rows {
-		if row.Status != "completed" || !isMainBranch(projects[row.ProjectID], row) {
-			continue
-		}
-		if metrics.IsFailure(row.Conclusion) {
-			failed[row.ProjectID] = true
-		} else if metrics.IsSuccess(row.Conclusion) && failed[row.ProjectID] {
-			failed[row.ProjectID] = false
-			if row.CreatedAt.After(since) {
-				count++
-			}
-		}
-	}
-	return count
-}
-
-func workflowFixes(rows []model.MetricRow) int {
-	key := func(row model.MetricRow) string {
-		return fmt.Sprintf("%d/%d", row.ProjectID, row.WorkflowID)
-	}
-	failed := map[string]bool{}
-	fixes := 0
-	for _, row := range rows {
-		if metrics.IsFailure(row.Conclusion) {
-			failed[key(row)] = true
-		} else if metrics.IsSuccess(row.Conclusion) && failed[key(row)] {
-			failed[key(row)] = false
-			fixes++
-		}
-	}
-	return fixes
+	return "Bug 虫"
 }
 
 func isShipWorkflow(name string) bool {
@@ -575,47 +810,6 @@ func isShipWorkflow(name string) bool {
 		}
 	}
 	return false
-}
-
-func peaceSince(rows []model.MetricRow, projects map[int64]model.Project, windowStart time.Time) time.Time {
-	var lastFailure time.Time
-	for _, row := range rows {
-		if row.Status == "completed" && isMainBranch(projects[row.ProjectID], row) && metrics.IsFailure(row.Conclusion) {
-			lastFailure = row.CreatedAt
-		}
-	}
-	if lastFailure.IsZero() {
-		return windowStart
-	}
-	for _, row := range rows {
-		if row.CreatedAt.After(lastFailure) && row.Status == "completed" &&
-			isMainBranch(projects[row.ProjectID], row) && metrics.IsSuccess(row.Conclusion) {
-			return row.CreatedAt
-		}
-	}
-	return lastFailure
-}
-
-func bugName(workflow string) string {
-	lower := strings.ToLower(workflow)
-	switch {
-	case strings.Contains(lower, "test"):
-		return "Flaky 虫"
-	case strings.Contains(lower, "check"):
-		return "检查虫"
-	case strings.Contains(lower, "codeql") || strings.Contains(lower, "security"):
-		return "漏洞虫"
-	case strings.Contains(lower, "release"):
-		return "发版虫"
-	case strings.Contains(lower, "package"):
-		return "打包虫"
-	case strings.Contains(lower, "site") || strings.Contains(lower, "pages") || strings.Contains(lower, "website"):
-		return "404 虫"
-	case strings.Contains(lower, "build") || strings.Contains(lower, "ci"):
-		return "构建虫"
-	default:
-		return "Bug 虫"
-	}
 }
 
 func initials(org string) string {
@@ -632,12 +826,4 @@ func initials(org string) string {
 		return string(letters[0])
 	}
 	return "CI"
-}
-
-func reverse(rows []model.MetricRow) []model.MetricRow {
-	out := make([]model.MetricRow, len(rows))
-	for i := range rows {
-		out[i] = rows[len(rows)-1-i]
-	}
-	return out
 }

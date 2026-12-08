@@ -755,9 +755,10 @@ NSGo upgrade (v0.5.0 stays); new Go dependencies; database migrations;
 workflow changes; sync or ingestion changes; the design's simulated data
 generator and its editor-only simSpeed prop.
 
-Delivery: three pull requests, one per milestone. M1 covers layout, copy,
-data and behaviour (MVP). M2 is the static isometric city. M3 is motion and
-effects.
+Delivery: M1 (layout, copy, data and behaviour) and M2 (the static
+isometric city) ship together, because the first review showed the city was
+still a placeholder. M3 (motion and effects) follows in its own pull
+request.
 
 ### Decisions
 
@@ -866,6 +867,6 @@ Engineering
 
 ### Milestones
 
-- M1 layout, copy, data and behaviour: pending.
-- M2 isometric city: pending.
+- M1 layout, copy, data and behaviour: implemented; in review.
+- M2 isometric city: implemented; in review.
 - M3 motion and effects: pending.
