@@ -560,7 +560,7 @@ func focusCard(cx *core.Scope, ui *gameUI, repo GameRepo, game Game) core.Node {
 		if len(logs) >= 4 {
 			break
 		}
-		logs = append(logs, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+		logs = append(logs, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
 			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: statusColor(run.Conclusion)}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
 				core.Text{Content: run.Workflow, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 12, FontWeight: core.FontWeightSemibold}},
@@ -614,12 +614,12 @@ func eventPanel(ui *gameUI) core.Node {
 					}},
 				}},
 				core.View{Style: core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
-					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4}, Children: []core.Node{
+					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
 						core.Text{Content: e.Repo, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeightSemibold}},
 						core.Text{Content: conclusionZh(e.Conclusion), Style: core.Style{Color: color, FontSize: 12}},
 						core.Text{Content: e.Workflow, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13, FlexShrink: core.Shrink(1)}},
 					}},
-					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5}, Children: []core.Node{
+					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
 						core.Text{Content: e.Branch, MaxLines: 1, Style: core.Style{Color: gBlue, FontSize: 12, FontFamily: gMono}},
 						core.Text{Content: "· " + e.Title, MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 12, FlexShrink: core.Shrink(1)}},
 					}},
