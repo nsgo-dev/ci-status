@@ -50,6 +50,8 @@ type Store interface {
 	AllLatestJobs(ctx context.Context) (map[int64]map[int64][]model.Job, error)
 	CountMetrics(ctx context.Context) (int, error)
 	JobPlatformRows(ctx context.Context, since time.Time) ([]model.JobPlatformRow, error)
+	ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error)
+	ListActiveRuns(ctx context.Context, since time.Time) ([]model.RunRow, error)
 }
 
 // Server serves the JSON API and static assets.

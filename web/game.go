@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
+	"math"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -13,7 +13,7 @@ import (
 var (
 	gBg      = core.RGB(0x0D1117)
 	gSurface = core.RGB(0x161B22)
-	gPanel   = core.RGBA(0x0D1117, 0.94)
+	gPanel   = core.RGBA(0x0D1117, 0.92)
 	gBorder  = core.RGB(0x30363D)
 	gLine    = core.RGB(0x21262D)
 	gTrack   = core.RGB(0x21262D)
@@ -28,10 +28,11 @@ var (
 	gAmber   = core.RGB(0xD29922)
 	gRed     = core.RGB(0xF85149)
 	gRedSoft = core.RGB(0xFF7B72)
+	gRedPale = core.RGB(0xFFA198)
 	gBlue    = core.RGB(0x4493F8)
 	gPurple  = core.RGB(0xAB7DF8)
-	gGame    = "Rubik, Noto Sans SC, -apple-system, BlinkMacSystemFont, sans-serif"
-	gMono    = "SFMono-Regular, Menlo, Consolas, monospace"
+	gGame    = `"Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif`
+	gMono    = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 )
 
 type gameUI struct {
@@ -44,22 +45,33 @@ type gameUI struct {
 	hud      *core.Signal[bool]
 	anim     *core.Signal[int]
 	clock    *core.Signal[int]
+	toasts   toastQueue
+
+	toastRev   *core.Signal[int]
+	scene      *cityScene
+	seenEvents map[string]bool
+	doneQuests map[string]bool
+	seeded     bool
 }
 
 // GameRoot builds the single-screen construction game over the live CI data.
 func GameRoot(cx *core.Scope, source Source) core.Node {
 	cx.SetTheme(gameTheme())
 	cx.SetSubtreeAppearance(core.AppearanceDark)
+	saved := storedPanels()
 	ui := &gameUI{
-		cx:       cx,
-		state:    core.NewSignal(cx, viewState{}),
-		selected: core.NewSignal(cx, ""),
-		left:     core.NewSignal(cx, true),
-		right:    core.NewSignal(cx, true),
-		bottom:   core.NewSignal(cx, true),
-		hud:      core.NewSignal(cx, true),
-		anim:     core.NewSignal(cx, 0),
-		clock:    core.NewSignal(cx, 0),
+		cx:         cx,
+		state:      core.NewSignal(cx, viewState{}),
+		selected:   core.NewSignal(cx, ""),
+		left:       core.NewSignal(cx, saved.Left),
+		right:      core.NewSignal(cx, saved.Right),
+		bottom:     core.NewSignal(cx, saved.Bottom),
+		hud:        core.NewSignal(cx, saved.HUD),
+		anim:       core.NewSignal(cx, 0),
+		clock:      core.NewSignal(cx, 0),
+		toastRev:   core.NewSignal(cx, 0),
+		seenEvents: map[string]bool{},
+		doneQuests: map[string]bool{},
 	}
 
 	var load func()
@@ -75,6 +87,7 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 				} else {
 					current.snapshot = &snapshot
 					current.err = ""
+					ui.absorb(snapshot)
 				}
 				ui.state.Set(current)
 				cx.AfterFunc(30*time.Second, load)
@@ -84,55 +97,145 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 	cx.AfterFunc(time.Millisecond, load)
 
 	var tick func()
+	frames := 0
 	tick = func() {
-		ui.anim.Set(ui.anim.Get() + 1)
-		delay := 2200 * time.Millisecond
-		if ui.Reduce() {
-			delay = 5 * time.Second
+		frames++
+		if frames%4 == 0 {
+			ui.clock.Set(ui.clock.Get() + 1)
 		}
-		cx.AfterFunc(delay, tick)
+		ui.anim.Set(ui.anim.Get() + 1)
+		queue, changed := advanceToasts(ui.toasts, time.Now())
+		ui.toasts = queue
+		if changed {
+			ui.toastRev.Set(ui.toastRev.Get() + 1)
+		}
+		cx.AfterFunc(250*time.Millisecond, tick)
 	}
-	cx.AfterFunc(2200*time.Millisecond, tick)
-	cx.AfterFunc(time.Second, func() { ui.clock.Set(ui.clock.Get() + 1) })
+	cx.AfterFunc(time.Second, tick)
 
 	return core.Dynamic(func(cx *core.Scope) core.Node {
-		width := cx.Env().Window().Width
+		window := cx.Env().Window()
+		_ = ui.toastRev.Get()
+		children := []core.Node{}
+		// Narrow layouts draw the city inside the scrolling column, beside its legend.
+		if window.Width > 900 || !ui.hud.Get() {
+			children = append(children, cityCanvas(ui, false))
+		}
+		children = append(children,
+			core.Show{When: func() bool { return ui.hud.Get() }, Then: func(cx *core.Scope) core.Node {
+				return gameHUD(cx, ui, window.Width)
+			}, Else: func(cx *core.Scope) core.Node {
+				return hiddenHUD(ui)
+			}},
+			loadNotice(ui))
 		return core.View{Style: core.Style{Width: core.Pct(100), Height: core.Pct(100),
 			Background: gBg, Color: gInk, Position: core.Relative, Overflow: core.Hidden},
-			Children: []core.Node{
-				cityCanvas(ui),
-				core.Show{When: func() bool { return ui.hud.Get() }, Then: func(cx *core.Scope) core.Node {
-					return gameHUD(cx, ui, width)
-				}, Else: func(cx *core.Scope) core.Node {
-					return hiddenHUD(ui)
-				}},
-				loadNotice(ui),
-			}}
+			Children: children}
 	})
+}
+
+// absorb turns fresh events and completed quests into toasts. The first
+// snapshot only records what was already there.
+func (u *gameUI) absorb(snapshot Snapshot) {
+	game := snapshot.Observatory.Game
+	fresh, seen := freshEvents(game.Events, u.seenEvents)
+	u.seenEvents = seen
+	done, quests := newlyDone(game.Quests, u.doneQuests)
+	u.doneQuests = quests
+	if !u.seeded {
+		u.seeded = true
+		return
+	}
+	var items []toastItem
+	for _, event := range fresh {
+		items = append(items, eventToasts(event)...)
+	}
+	for _, quest := range done {
+		items = append(items, questToast(quest))
+	}
+	if len(items) == 0 {
+		return
+	}
+	u.toasts = enqueueToasts(u.toasts, items...)
+	u.toastRev.Set(u.toastRev.Get() + 1)
 }
 
 // Reduce reports the platform's reduced-motion setting.
 func (u *gameUI) Reduce() bool { return uikit.ReduceMotion(u.cx) }
 
-func gameHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
-	wide := width >= 1180
-	children := []core.Node{
-		gameTop(cx, ui, width),
-		gameMid(cx, ui, width),
+func (u *gameUI) pulse() core.KeyframeAnimation {
+	if u.Reduce() {
+		return core.KeyframeAnimation{}
 	}
-	children = append(children, core.Show{
-		When: func() bool { return wide && ui.bottom.Get() },
-		Then: func(cx *core.Scope) core.Node { return gameBottom(ui) },
-		Else: func(cx *core.Scope) core.Node {
-			if !wide {
-				return core.View{}
-			}
-			return collapsedBottom(ui)
-		},
-	})
-	return core.View{Style: core.Style{Width: core.Pct(100), Height: core.Pct(100),
-		Direction: core.Column, Gap: 12, Padding: core.Edges{Top: 16, Right: 20, Bottom: 18, Left: 20},
-		PointerEvents: core.PointerEventsNone}, Children: children}
+	return core.KeyframeAnimation{Keyframes: core.KeyframesPulse}
+}
+
+func (u *gameUI) spin() core.KeyframeAnimation {
+	if u.Reduce() {
+		return core.KeyframeAnimation{}
+	}
+	return core.KeyframeAnimation{Keyframes: core.KeyframesSpin, Duration: time.Second}
+}
+
+func (u *gameUI) toggleLeft() {
+	value := !u.left.Get()
+	u.left.Set(value)
+	storePanels(panelState{Left: value, Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get()})
+}
+
+func (u *gameUI) toggleRight() {
+	value := !u.right.Get()
+	u.right.Set(value)
+	storePanels(panelState{Left: u.left.Get(), Right: value, Bottom: u.bottom.Get(), HUD: u.hud.Get()})
+}
+
+func (u *gameUI) toggleBottom() {
+	value := !u.bottom.Get()
+	u.bottom.Set(value)
+	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: value, HUD: u.hud.Get()})
+}
+
+func (u *gameUI) toggleHUD() {
+	value := !u.hud.Get()
+	u.hud.Set(value)
+	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: value})
+}
+
+func gameHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
+	if width <= 900 {
+		return mobileHUD(cx, ui, width)
+	}
+	ratio := float32(2.3)
+	if width <= 1180 {
+		ratio = 1.6
+	}
+	return core.View{Style: core.Style{Position: core.Relative, ZIndex: 1, Width: core.Pct(100), Height: core.Pct(100), Direction: core.Column, Gap: 12,
+		Padding: core.Edges{Top: 16, Right: 20, Bottom: 18, Left: 20}, PointerEvents: core.PointerEventsNone},
+		Children: []core.Node{
+			gameTop(cx, ui, width),
+			gameMid(cx, ui, width),
+			core.Show{When: func() bool { return ui.bottom.Get() },
+				Then: func(cx *core.Scope) core.Node { return gameBottom(ui, ratio, width) },
+				Else: func(cx *core.Scope) core.Node { return collapsedBottom(ui) }},
+		}}
+}
+
+func mobileHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
+	return uikit.ScrollView{Style: core.Style{Position: core.Relative, ZIndex: 1, Width: core.Pct(100), Height: core.Pct(100)},
+		ContentStyle: core.Style{Width: core.Pct(100), Direction: core.Column, Gap: 12,
+			Padding: core.Edges{Top: 16, Right: 20, Bottom: 18, Left: 20}},
+		Children: []core.Node{
+			gameTitleBlock(ui, gameData(ui), width),
+			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
+				Gap: 12, Width: core.Pct(100)}, Children: []core.Node{
+				orgCard(gameData(ui)), clockCard(cx, ui, gameData(ui), true)}},
+			repoPanel(ui, width),
+			coreCenter(cx, ui, width, core.Pt(420)),
+			eventPanel(ui, width),
+			core.Show{When: func() bool { return ui.bottom.Get() },
+				Then: func(cx *core.Scope) core.Node { return mobileBottom(ui, width) },
+				Else: func(cx *core.Scope) core.Node { return collapsedBottom(ui) }},
+		}}
 }
 
 func loadNotice(ui *gameUI) core.Node {
@@ -148,625 +251,817 @@ func loadNotice(ui *gameUI) core.Node {
 	}
 	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pct(44), Right: core.Pt(0), Left: core.Pt(0),
 		AlignItems: core.AlignCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
-		core.View{Style: panelStyle(12).Merge(core.Style{Padding: core.Symmetric(10, 18), PointerEvents: core.PointerEventsAuto}), Children: []core.Node{
+		core.View{Style: panel(12).Merge(core.Style{Padding: core.Symmetric(10, 18), PointerEvents: core.PointerEventsOn}), Children: []core.Node{
 			core.Text{Content: message, Style: core.Style{Color: color, FontSize: 13}},
 		}},
 	}}
 }
 
 func hiddenHUD(ui *gameUI) core.Node {
-	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(16), Right: core.Pt(20),
+	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(16), Right: core.Pt(20), ZIndex: 2,
 		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10, PointerEvents: core.PointerEventsNone},
 		Children: []core.Node{
 			core.Text{ContentFunc: func() string { return gameClockText(ui) },
 				Style: core.Style{Color: core.RGBA(0x9198A1, 0.8), FontSize: 12, FontFamily: gGame}},
-			ghostButton("show-hud", "显示界面", "👁", func() { ui.hud.Set(true) }, true),
+			core.View{TestID: "show-hud", Role: core.RoleButton, Label: "显示界面", OnPress: func(core.PressEvent) { ui.toggleHUD() },
+				Style: core.Style{Width: core.Pt(40), Height: core.Pt(40), CornerRadius: 20, BorderWidth: 1, BorderColor: gBorder,
+					Background: core.RGBA(0x0D1117, 0.7), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+					PointerEvents: core.PointerEventsOn},
+				Children: []core.Node{eyeIcon(true, 16, gInk)}},
 		}}
 }
 
 func gameTop(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
 	game := gameData(ui)
-	small := width < 1080
-	left := orgCard(game, small)
-	center := gameTitle(game, width)
-	right := clockCard(cx, ui, game, width >= 900)
-	if small {
-		left = compactOrg(game)
-	}
-	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignStart, Gap: 12,
-		Width: core.Pct(100), PointerEvents: core.PointerEventsNone},
-		Children: []core.Node{left, center, right}}
+	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignStart, JustifyContent: core.JustifySpaceBetween,
+		Gap: 12, Width: core.Pct(100), PointerEvents: core.PointerEventsNone},
+		Children: []core.Node{orgCard(game), gameTitleBlock(ui, game, width), clockCard(cx, ui, game, true)}}
 }
 
-func orgCard(game Game, small bool) core.Node {
-	if game.Org == "" {
-		game.Org = "ci"
-		game.Initials = "CI"
+func orgCard(game Game) core.Node {
+	initials := game.Initials
+	if initials == "" {
+		initials = "GH"
 	}
 	if game.Level < 1 {
 		game.Level = 1
 	}
-	xpPct := 0.0
-	if game.Level >= 6 {
-		xpPct = 1
-	} else {
-		xpPct = float64(game.XP-(game.Level-1)*144) / 144
-		if xpPct < 0 {
-			xpPct = 0
-		}
-		if xpPct > 1 {
-			xpPct = 1
-		}
-	}
+	xpPct, xpText := orgProgress(game.XP, game.Level)
 	avatar := core.View{Style: core.Style{Width: core.Pt(58), Height: core.Pt(58), CornerRadius: 16,
 		Gradients:  []core.Gradient{core.LinearGradient(160, gGreenD, gGreenDD)},
 		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Position: core.Relative,
-		BorderWidth: 1, BorderColor: core.RGBA(0xF0F6FC, 0.15)},
+		Shadows: []core.BoxShadow{{Inset: true, Spread: 1, Color: core.RGBA(0xF0F6FC, 0.15)}}},
 		Children: []core.Node{
-			core.Text{Content: game.Initials, Style: core.Style{Color: gInk, FontSize: 22, FontWeight: core.FontWeightBold, FontFamily: gGame}},
+			core.Text{Content: initials, Style: core.Style{Color: gInk, FontSize: 22, FontWeight: core.FontWeight(800), FontFamily: gGame, LineHeight: 26}},
 			core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(-6), Bottom: core.Pt(-6),
 				MinWidth: core.Pt(22), Height: core.Pt(22), Padding: core.Symmetric(0, 5), CornerRadius: 999,
 				Background: gYellow, BorderWidth: 2, BorderColor: gBg, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-				Children: []core.Node{core.Text{Content: fmt.Sprint(game.Level), Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeightBold}}}},
+				Children: []core.Node{core.Text{Content: fmt.Sprint(game.Level), Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LineHeight: 13}}}},
 		}}
 	details := []core.Node{
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignBaseline, Gap: 10}, Children: []core.Node{
-			core.Text{Content: game.Org, Style: core.Style{Color: gInk, FontSize: 20, FontWeight: core.FontWeightBold, FontFamily: gGame}},
+			core.Text{Content: game.Org, Style: core.Style{Color: gInk, FontSize: 20, FontWeight: core.FontWeightBold, FontFamily: gGame, LineHeight: 20}},
 			core.Text{Content: fmt.Sprintf("LV %d · %s", game.Level, rankName(game.Level)),
-				Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightSemibold}},
+				Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 16}},
 		}},
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
 			core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(8), CornerRadius: 999, Background: gTrack, Overflow: core.Hidden},
 				Children: []core.Node{core.View{Style: core.Style{Height: core.Pct(100), Width: core.Pct(float32(xpPct * 100)),
 					CornerRadius: 999, Gradients: []core.Gradient{core.LinearGradient(90, gGreenD, gGreen)}}}}},
-			core.Text{Content: fmt.Sprintf("%d XP", game.XP), Style: core.Style{Color: gMuted, FontSize: 12}},
+			core.Text{Content: xpText + " XP", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
 		}},
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			pill(fmt.Sprintf("● %d", game.Coins), gYellow, core.RGBA(0xE3B341, 0.12)),
-			pill(fmt.Sprintf("连击 ×%d", game.Combo), comboColor(game.Combo), comboBG(game.Combo)),
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Padding: core.Edges{Top: 2, Right: 9, Bottom: 2, Left: 5},
+				CornerRadius: 999, Background: core.RGBA(0xE3B341, 0.12)}, Children: []core.Node{
+				coin(14),
+				core.Text{Content: fmt.Sprint(game.Coins), Style: core.Style{Color: gYellow, FontSize: 13, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
+			}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Padding: core.Symmetric(2, 9),
+				CornerRadius: 999, Background: comboBackground(game.Combo)}, Children: []core.Node{
+				flameIcon(12, comboColor(game.Combo)),
+				core.Text{Content: fmt.Sprintf("连击 ×%d", game.Combo), Style: core.Style{Color: comboColor(game.Combo), FontSize: 13, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
+			}},
 		}},
 	}
-	if small {
-		details = details[:1]
-	}
-	return core.View{Style: panelStyle(14).Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
-		Padding: core.Edges{Top: 12, Right: 18, Bottom: 12, Left: 12}, PointerEvents: core.PointerEventsAuto}), Children: append([]core.Node{avatar},
-		core.View{Style: core.Style{Direction: core.Column, Gap: 7, MinWidth: core.Pt(200)}, Children: details})}
+	return core.View{TestID: "org-card", Style: panel(14).Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
+		Padding: core.Edges{Top: 12, Right: 18, Bottom: 12, Left: 12}, PointerEvents: core.PointerEventsOn}),
+		Children: []core.Node{avatar, core.View{Style: core.Style{Direction: core.Column, Gap: 7, MinWidth: core.Pt(214)}, Children: details}}}
 }
 
-func compactOrg(game Game) core.Node {
-	return core.View{Style: panelStyle(14).Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10,
-		Padding: core.Symmetric(10, 14), PointerEvents: core.PointerEventsAuto}),
-		Children: []core.Node{
-			core.Text{Content: game.Initials, Style: core.Style{Color: gGreen, FontSize: 16, FontWeight: core.FontWeightBold}},
-			core.Text{Content: game.Org, Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold}},
-			pill(fmt.Sprintf("LV%d", game.Level), gYellow, core.RGBA(0xE3B341, 0.12)),
-		}}
-}
-
-func gameTitle(game Game, width core.Points) core.Node {
-	title := []core.Node{
-		core.Text{Content: "CI 建造大作战", Style: core.Style{Color: gInk, FontSize: 30, FontWeight: core.FontWeightBold,
-			LetterSpacing: 1.4, FontFamily: gGame}},
-		core.Text{Content: "GitHub Actions · " + game.Org, Style: core.Style{Color: gMuted, FontSize: 12, LetterSpacing: 1}},
+func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
+	children := []core.Node{
+		core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignCenter, Gap: 2}, Children: []core.Node{
+			core.Text{Content: "CI 建造大作战", Style: core.Style{Color: gInk, FontSize: 30, FontWeight: core.FontWeight(800),
+				LetterSpacing: 1.8, LineHeight: 33, FontFamily: gGame, TextAlign: core.TextAlignCenter,
+				TextShadowColor: core.RGBA(0x010409, 0.9), TextShadowOffset: core.Point{Y: 2}, TextShadowRadius: 16}},
+			core.Text{Content: "GitHub Actions · " + game.Org, Style: core.Style{Color: gMuted, FontSize: 12, LetterSpacing: 0.96,
+				LineHeight: 14, TextAlign: core.TextAlignCenter, TextShadowColor: core.RGBA(0x010409, 0.9),
+				TextShadowOffset: core.Point{Y: 1}, TextShadowRadius: 8}},
+		}},
 	}
 	if game.Boss != nil {
 		boss := game.Boss
-		pct := boss.HP
-		title = append(title, core.View{Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(380),
+		hp, hint, fraction := bossState(game, time.Now())
+		children = append(children, core.View{Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(380), Direction: core.Column, Gap: 7,
 			Padding: core.Edges{Top: 10, Right: 14, Bottom: 11, Left: 14}, CornerRadius: 14,
 			Gradients:   []core.Gradient{core.LinearGradient(180, core.RGBA(0x400E0E, 0.95), core.RGBA(0x240A0A, 0.95))},
-			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.7), Gap: 7, PointerEvents: core.PointerEventsAuto},
+			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.7), PointerEvents: core.PointerEventsOn,
+			Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)},
+				{Blur: 30, Color: core.RGBA(0xF85149, 0.18)}}},
 			Children: []core.Node{
-				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter}, Children: []core.Node{
+				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 12}, Children: []core.Node{
 					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-						pill("BOSS", gBg, gRed),
-						core.Text{Content: boss.Name + " · " + boss.Repo, Style: core.Style{Color: gRedSoft, FontSize: 16, FontWeight: core.FontWeightBold}},
+						core.View{Style: core.Style{Padding: core.Edges{Top: 1, Right: 7, Bottom: 1, Left: 7}, CornerRadius: 6, Background: gRed},
+							Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LetterSpacing: 0.88, LineHeight: 15}}}},
+						core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 16, FontWeight: core.FontWeightBold, LineHeight: 20}},
 					}},
-					core.Text{Content: fmt.Sprintf("HP %d", boss.HP), Style: core.Style{Color: gRedSoft, FontSize: 13, FontWeight: core.FontWeightBold}},
+					core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 17}},
 				}},
-				bar(float32(pct)/100, 10, gRed, core.RGB(0x3D1D1D)),
-				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
-					core.Text{Content: "盘踞在 " + boss.Workflow + " · main", Style: core.Style{Color: gRedSoft, FontSize: 12}},
-					core.Text{Content: "修好它就能恢复绿色", Style: core.Style{Color: gRedSoft, FontSize: 12}},
+				gradientBar(fraction, 10, gRed, gRedSoft, core.RGB(0x3D1D1D)),
+				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, Gap: 10}, Children: []core.Node{
+					core.Text{Content: fmt.Sprintf("盘踞在 %s / %s · main", boss.Repo, boss.Workflow),
+						Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
+					core.Text{Content: hint, Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
 				}},
 			}})
 	} else if game.PeaceSince != nil {
-		title = append(title, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
-			Padding: core.Symmetric(5, 14), CornerRadius: 999, Background: core.RGBA(0x0D1117, 0.85),
-			BorderWidth: 1, BorderColor: core.RGBA(0x2EA043, 0.6), PointerEvents: core.PointerEventsAuto},
-			Children: []core.Node{
-				core.Text{Content: "✓", Style: core.Style{Color: gGreen, FontSize: 13, FontWeight: core.FontWeightBold}},
-				core.Text{Content: "和平时期", Style: core.Style{Color: gGreen, FontSize: 13, FontWeight: core.FontWeightBold}},
-				core.Text{Content: "所有仓库的 main 都是绿的 · 已持续 " + fmtSpan(time.Since(*game.PeaceSince)),
-					Style: core.Style{Color: gGreen, FontSize: 13}},
-			}})
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter,
+			AlignItems: core.AlignCenter, RowGap: 4, ColumnGap: 8, MaxWidth: core.Pct(100), Padding: core.Symmetric(5, 14),
+			Background: core.RGBA(0x0D1117, 0.85), BorderWidth: 1, BorderColor: core.RGBA(0x2EA043, 0.6), CornerRadius: 999,
+			PointerEvents: core.PointerEventsOn}, Children: []core.Node{
+			checkCircle(13, gGreen),
+			core.Text{Content: "和平时期", Style: core.Style{Color: gGreen, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
+			core.Text{Content: "所有仓库的 main 都是绿的 · 已持续 " + peaceText(game, time.Now()),
+				Style: core.Style{Color: gGreen, FontSize: 13, LineHeight: 18}},
+		}})
 	}
-	gap := core.Points(10)
-	if width < 1080 {
-		gap = 6
-	}
-	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Direction: core.Column,
-		AlignItems: core.AlignCenter, Gap: gap, TextAlign: core.TextAlignCenter}, Children: title}
+	return core.View{TestID: "game-title", Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column,
+		AlignItems: core.AlignCenter, Gap: 10, TextAlign: core.TextAlignCenter}, Children: children}
 }
 
 func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node {
 	children := []core.Node{
 		core.Text{ContentFunc: func() string { return gameClockText(ui) },
-			Style: core.Style{Color: gInk, FontSize: 26, FontWeight: core.FontWeightMedium, FontVariant: core.FontTabularNums}},
+			Style: core.Style{Color: gInk, FontSize: 26, FontWeight: core.FontWeight(600), FontVariant: core.FontTabularNums, LineHeight: 26}},
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen}},
-			core.Text{Content: "LIVE · 实时数据", Style: core.Style{Color: gMuted, FontSize: 12}},
+			core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen, Animation: ui.pulse()}},
+			core.Text{Content: "JST · 实时数据", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 17}},
 		}},
 	}
 	if showLinks {
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
-			core.Text{Content: "在 GitHub 打开 " + game.Org, Style: core.Style{Color: gBlue, FontSize: 12},
+			core.Text{Content: "在 GitHub 打开 " + game.Org, MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
+				Style: core.Style{Color: gBlue, FontSize: 12, LineHeight: 16, TextDecoration: core.TextDecorationUnderline},
 				OnPress: func(core.PressEvent) {
 					if game.Org != "" {
 						cx.OpenURL("https://github.com/"+game.Org, nil)
 					}
 				}},
-			ghostButton("hide-hud", "隐藏界面", "👁", func() { ui.hud.Set(false) }, false),
+			core.View{TestID: "hide-hud", Role: core.RoleButton, Label: "隐藏界面，只看场景",
+				OnPress: func(core.PressEvent) { ui.toggleHUD() },
+				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Height: core.Pt(26),
+					Padding: core.Symmetric(0, 9), BorderWidth: 1, BorderColor: gBorder, CornerRadius: 999},
+				Children: []core.Node{
+					eyeIcon(false, 14, gMuted),
+					core.Text{Content: "隐藏界面", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+				}},
 		}})
 	}
-	return core.View{Style: panelStyle(14).Merge(core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 6,
-		Padding: core.Edges{Top: 12, Right: 16, Bottom: 12, Left: 16}, PointerEvents: core.PointerEventsAuto}), Children: children}
+	return core.View{TestID: "clock-card", Style: panel(14).Merge(core.Style{Width: core.Pt(268), MinHeight: core.Pt(107),
+		Direction: core.Column, AlignItems: core.AlignEnd, Gap: 6,
+		Padding: core.Edges{Top: 12, Right: 16, Bottom: 12, Left: 16}, PointerEvents: core.PointerEventsOn}), Children: children}
 }
 
 func gameMid(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
 	children := []core.Node{
-		core.Show{
-			When: func() bool { return width >= 1080 && ui.left.Get() },
-			Then: func(cx *core.Scope) core.Node { return repoPanel(ui) },
-			Else: func(cx *core.Scope) core.Node {
-				if width < 1080 {
-					return core.View{}
-				}
-				return collapsedLeft(ui)
-			},
-		},
-		coreCenter(cx, ui, width),
-		core.Show{
-			When: func() bool { return width >= 1240 && ui.right.Get() },
-			Then: func(cx *core.Scope) core.Node { return eventPanel(ui) },
-			Else: func(cx *core.Scope) core.Node {
-				if width < 1240 {
-					return core.View{}
-				}
-				return collapsedRight(ui)
-			},
-		},
+		core.Show{When: func() bool { return ui.left.Get() },
+			Then: func(cx *core.Scope) core.Node { return repoPanel(ui, width) },
+			Else: func(cx *core.Scope) core.Node { return collapsedLeft(ui) }},
+		coreCenter(cx, ui, width, core.Pt(0)),
+		core.Show{When: func() bool { return ui.right.Get() },
+			Then: func(cx *core.Scope) core.Node { return eventPanel(ui, width) },
+			Else: func(cx *core.Scope) core.Node { return collapsedRight(ui) }},
 	}
 	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Direction: core.Row,
 		AlignItems: core.AlignStretch, Gap: 14, PointerEvents: core.PointerEventsNone}, Children: children}
 }
 
-func repoPanel(ui *gameUI) core.Node {
+func repoPanel(ui *gameUI, width core.Points) core.Node {
 	game := gameData(ui)
-	rows := core.Each(func() []GameRepo { return gameData(ui).Repos }, func(repo GameRepo) string { return repo.ID },
+	basis, minWidth := core.Points(302), core.Points(252)
+	if width <= 1180 {
+		basis, minWidth = 252, 212
+	}
+	style := panel(14).Merge(core.Style{FlexBasis: core.Pt(basis), FlexGrow: 0, FlexShrink: core.Shrink(0), MinWidth: core.Pt(minWidth),
+		MaxHeight: core.Pct(100), AlignSelf: core.AlignStart, Direction: core.Column, Overflow: core.Hidden,
+		PointerEvents: core.PointerEventsOn})
+	mobile := width <= 900
+	if mobile {
+		style = panel(14).Merge(core.Style{Width: core.Pct(100), Direction: core.Column, Overflow: core.Hidden,
+			PointerEvents: core.PointerEventsOn})
+	}
+	rows := core.Each(func() []GameRepo { return visibleRepos(gameData(ui).Repos) }, func(repo GameRepo) string { return repo.ID },
 		func(cx *core.Scope, repo func() GameRepo, index func() int) core.Node {
 			return repoRow(ui, repo())
 		})
-	return core.View{Style: panelStyle(14).Merge(core.Style{FlexBasis: core.Pt(292), FlexShrink: core.Shrink(0), Width: core.Pt(292),
-		MaxHeight: core.Pct(100), Direction: core.Column, Overflow: core.Hidden,
-		PointerEvents: core.PointerEventsAuto}), Children: []core.Node{
-		panelHeader("工地", fmt.Sprintf("%d", len(game.Repos)), "血条 = 最近 14 次",
-			func() { ui.left.Set(false) }, "‹", "collapse-left"),
-		uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{rows}},
-		core.Text{Content: "点列表或场景里的工地看详情 · ×N = 连续成功",
-			Style: core.Style{Color: gMuted, FontSize: 12, Padding: core.Symmetric(9, 14),
-				BorderColors: core.EdgeColors{Top: gLine}, BorderWidth: 0, Background: core.Transparent}},
+	body := core.Node(core.View{Children: []core.Node{rows}})
+	if !mobile {
+		body = uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{rows}}
+	}
+	return core.View{TestID: "repo-panel", Style: style, Children: []core.Node{
+		core.View{TestID: "repo-header", Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter,
+			Padding: core.Symmetric(10, 14), Borders: core.Edges{Bottom: 1}, BorderColor: gLine}, Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignBaseline, Gap: 6}, Children: []core.Node{
+				core.Text{Content: "工地", Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold, LineHeight: 20}},
+				core.Text{Content: fmt.Sprintf("· %d", len(game.Repos)), Style: core.Style{Color: gMuted, FontSize: 15, FontWeight: core.FontWeight(500), LineHeight: 20}},
+			}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+				core.Text{Content: "血条 = 最近 14 次", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+				headerButton("collapse-left", "收起工地列表", "left", ui.toggleLeft),
+			}},
+		}},
+		body,
+		core.Text{Content: "点列表或场景里的工地看详情 · ×N = 连续成功", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 18,
+			Padding: core.Symmetric(9, 14), BorderColors: core.EdgeColors{Top: gLine}, BorderWidth: 0}},
 	}}
 }
 
 func repoRow(ui *gameUI, repo GameRepo) core.Node {
-	status := statusOf(repo)
-	color := statusColor(status)
-	return core.View{TestID: "repo-" + repo.Name, Role: core.RoleButton, Label: repo.Name,
-		OnPress: func(core.PressEvent) { ui.selected.Set(repo.ID) },
+	status := repo.Status
+	color := repoStatusColor(status)
+	accent := hexColor(repo.Accent)
+	return core.View{TestID: "repo-" + repo.Name, Role: core.RoleButton, Label: "工地 " + repo.Name,
+		OnPress: func(core.PressEvent) {
+			if ui.selected.Get() == repo.ID {
+				ui.selected.Set("")
+				return
+			}
+			ui.selected.Set(repo.ID)
+		},
 		StyleFunc: func() core.Style {
-			selected := ui.selected.Get() == repo.ID
-			s := core.Style{Direction: core.Row, Width: core.Pct(100), Padding: core.Edges{Top: 8, Right: 12, Bottom: 8, Left: 0},
-				Borders: core.Edges{Bottom: 1}, BorderColor: gLine}
-			if selected {
-				s.Background = core.RGBA(0x161B22, 0.95)
-				s.Borders.Left = 3
-				s.BorderColors.Left = hexColor(repo.Accent)
+			s := core.Style{Direction: core.Column, Gap: 7, Width: core.Pct(100),
+				Padding: core.Edges{Top: 9, Right: 14, Bottom: 9, Left: 12},
+				Borders: core.Edges{Left: 3, Bottom: 1}, BorderColors: core.EdgeColors{Left: accent, Bottom: gLine}}
+			if ui.selected.Get() == repo.ID {
+				s.Background = gSurface
 			}
 			return s
 		},
 		Children: []core.Node{
-			core.View{Style: core.Style{Direction: core.Column, Gap: 5, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
-				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 7}, Children: []core.Node{
-					core.Text{Content: glyph(status), Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold}},
-					core.Text{Content: repo.Name, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 14, FontWeight: core.FontWeightSemibold, FlexShrink: core.Shrink(1)}},
-					pill(fmt.Sprintf("LV%d", repo.Level), gYellow, core.RGBA(0xE3B341, 0.14)),
+			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 8, Width: core.Pct(100)}, Children: []core.Node{
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}, Children: []core.Node{
+					repoStatusIcon(status, 14, color, ui),
+					core.Text{Content: repo.Name, MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gInk, FontSize: 14, FontWeight: core.FontWeightSemibold, LineHeight: 17, FlexShrink: core.Shrink(1)}},
+					core.View{Style: core.Style{Padding: core.Symmetric(0, 6), CornerRadius: 6, Background: core.RGBA(0xE3B341, 0.14)},
+						Children: []core.Node{core.Text{Content: fmt.Sprintf("LV%d", repo.Level), Style: core.Style{Color: gYellow, FontSize: 11, FontWeight: core.FontWeightBold, LineHeight: 17}}}},
 					core.Show{When: func() bool { return repo.Boss }, Then: func(cx *core.Scope) core.Node {
-						return pill("BOSS", gRedSoft, core.RGBA(0xF85149, 0.16))
+						return core.View{Style: core.Style{Padding: core.Symmetric(0, 6), CornerRadius: 6, Background: core.RGBA(0xF85149, 0.16)},
+							Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gRedSoft, FontSize: 11, FontWeight: core.FontWeightBold, LineHeight: 17}}}}
 					}},
-					core.View{Style: core.Style{FlexGrow: 1}},
-					core.Text{Content: fmt.Sprintf("×%d", repo.Streak), Style: core.Style{Color: streakColor(repo.Streak), FontSize: 12, FontWeight: core.FontWeightSemibold}},
 				}},
-				healthBar(repo.History),
+				core.Text{Content: fmt.Sprintf("×%d", repo.Streak), Style: core.Style{Color: streakColor(repo.Streak), FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
 			}},
+			healthBar(repo.History),
 		}}
+}
+
+func repoStatusIcon(status string, size core.Points, color core.Color, ui *gameUI) core.Node {
+	switch status {
+	case "success":
+		return checkCircle(size, gGreen)
+	case "failure":
+		return crossCircle(size, gRed)
+	case "running":
+		return core.View{Style: core.Style{Animation: ui.spin()}, Children: []core.Node{spinner(size, core.RGBA(0xD29922, 0.35), gAmber, 2)}}
+	}
+	return openRing(size, gDim, 1.5)
 }
 
 func healthBar(history []string) core.Node {
 	segments := make([]core.Node, 0, 14)
+	start := len(history) - 14
+	if start < 0 {
+		start = 0
+	}
+	recent := history[start:]
 	for i := 0; i < 14; i++ {
 		c := gTrack
-		if i < len(history) {
-			switch history[i] {
+		if i < len(recent) {
+			switch recent[i] {
 			case "success":
 				c = gGreen
 			case "failure":
 				c = gRed
-			case "other":
+			default:
 				c = gDim
 			}
-		}
-		if i >= len(history) {
-			c = gBorder
 		}
 		segments = append(segments, core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(5), CornerRadius: 3, Background: c}})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 2, Width: core.Pct(100)}, Children: segments}
 }
 
-func panelHeader(title, count, note string, collapse func(), glyph, testID string) core.Node {
-	children := []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignBaseline, Gap: 6}, Children: []core.Node{
-			core.Text{Content: title, Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold}},
-			core.Text{Content: "· " + count, Style: core.Style{Color: gMuted, FontSize: 15}},
-		}},
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			core.Text{Content: note, Style: core.Style{Color: gMuted, FontSize: 12}},
-			iconButton(glyph, "collapse panel", collapse, testID),
-		}},
+func headerButton(testID, label, direction string, action func()) core.Node {
+	if direction == "" {
+		direction = "left"
 	}
-	return core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter,
-		Padding: core.Symmetric(10, 14), Borders: core.Edges{Bottom: 1}, BorderColor: gLine}, Children: children}
-}
-
-func coreCenter(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
-	game := gameData(ui)
-	top := latestToast(game)
-	bottom := []core.Node{}
-	bottom = append(bottom, core.Show{
-		When: func() bool { return findRepo(gameData(ui), ui.selected.Get()) != nil },
-		Then: func(cx *core.Scope) core.Node {
-			repo := findRepo(gameData(ui), ui.selected.Get())
-			if repo == nil {
-				return core.View{}
-			}
-			return focusCard(cx, ui, *repo, gameData(ui))
-		},
-	})
-	bottom = append(bottom, legendPill(width))
-	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0),
-		Direction: core.Column, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 12},
-		Children: []core.Node{
-			core.View{Style: core.Style{MinHeight: core.Pt(62), JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
-				PointerEvents: core.PointerEventsNone}, Children: []core.Node{top}},
-			core.View{Style: core.Style{Width: core.Pct(100), MinHeight: core.Pt(0), Direction: core.Column,
-				AlignItems: core.AlignCenter, JustifyContent: core.JustifyEnd, Gap: 10}, Children: bottom},
-		}}
-}
-
-func latestToast(game Game) core.Node {
-	if len(game.Events) == 0 {
-		return core.View{}
-	}
-	event := game.Events[0]
-	color := statusColor(event.Conclusion)
-	kicker := "最新施工"
-	title := event.Repo + " / " + event.Workflow + " " + conclusionZh(event.Conclusion)
-	sub := fmt.Sprintf("%s · %s", event.Branch, fmtAgo(event.CreatedAt))
-	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12,
-		Padding: core.Edges{Top: 8, Right: 20, Bottom: 8, Left: 8}, CornerRadius: 999,
-		Background: core.RGBA(0x0D1117, 0.95), BorderWidth: 1, BorderColor: color,
-		PointerEvents: core.PointerEventsAuto}, Children: []core.Node{
-		core.View{Style: core.Style{Width: core.Pt(38), Height: core.Pt(38), CornerRadius: 19, Background: core.RGBA(0xF85149, 0.18),
-			BorderWidth: 2, BorderColor: color, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-			Children: []core.Node{core.Text{Content: glyph(event.Conclusion), Style: core.Style{Color: color, FontSize: 18, FontWeight: core.FontWeightBold}}}},
-		core.View{Style: core.Style{Direction: core.Column, Gap: 1}, Children: []core.Node{
-			core.Text{Content: kicker, Style: core.Style{Color: color, FontSize: 11, FontWeight: core.FontWeightBold, LetterSpacing: 1}},
-			core.Text{Content: title, Style: core.Style{Color: gInk, FontSize: 16, FontWeight: core.FontWeightBold}},
-			core.Text{Content: sub, Style: core.Style{Color: gMuted, FontSize: 12}},
-		}},
-	}}
-}
-
-func legendPill(width core.Points) core.Node {
-	items := []string{"地面 = 近 7 天热力图", "楼层 = 等级", "工人 = 运行中", "着火 = 失败", "BUG = main 红了"}
-	children := make([]core.Node, 0, len(items))
-	for _, item := range items {
-		children = append(children, core.Text{Content: item, Style: core.Style{Color: gMuted, FontSize: 12}})
-	}
-	if width < 1180 {
-		children = children[:3]
-	}
-	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter,
-		AlignItems: core.AlignCenter, RowGap: 4, ColumnGap: 16, Padding: core.Symmetric(6, 14), CornerRadius: 999,
-		Background: core.RGBA(0x0D1117, 0.78), BorderWidth: 1, BorderColor: gLine,
-		PointerEvents: core.PointerEventsAuto}, Children: children}
-}
-
-func focusCard(cx *core.Scope, ui *gameUI, repo GameRepo, game Game) core.Node {
-	accent := hexColor(repo.Accent)
-	status := statusOf(repo)
-	children := []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
-			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0)}, Children: []core.Node{
-				core.Text{Content: "工地", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold}},
-				core.Text{Content: repo.Name, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 19, FontWeight: core.FontWeightBold}},
-				pill(fmt.Sprintf("LV%d", repo.Level), gYellow, core.RGBA(0xE3B341, 0.14)),
-				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5}, Children: []core.Node{
-					core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: statusColor(status)}},
-					core.Text{Content: statusZh(status), Style: core.Style{Color: statusColor(status), FontSize: 12}},
-				}},
-			}},
-			iconButton("✕", "close details", func() { ui.selected.Set("") }, "close-focus"),
-		}},
-	}
-	if repo.Boss && game.Boss != nil {
-		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
-			Padding: core.Symmetric(7, 10), CornerRadius: 10, Background: core.RGBA(0xF85149, 0.12),
-			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.45), PointerEvents: core.PointerEventsAuto},
-			Children: []core.Node{
-				pill("BOSS", gBg, gRed),
-				core.Text{Content: fmt.Sprintf("%s 盘踞在这里 · HP %d · 修好它", game.Boss.Name, game.Boss.HP),
-					Style: core.Style{Color: core.RGB(0xFFA198), FontSize: 12}},
-			}})
-	}
-	stats := []core.Node{
-		statBox("近 14 次成功率", fmt.Sprintf("%.0f%%", repo.Rate*100), rateColor(repo.Rate)),
-		statBox("平均耗时", fmtDur(int64(repo.AverageSeconds)), gInk),
-		statBox("连续成功", fmt.Sprintf("×%d", repo.Streak), gYellow),
-		statBox("在场工人", fmt.Sprint(repo.Running), gAmber),
-	}
-	children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: stats})
-
-	levelPct := 0.0
-	if repo.Level >= 6 {
-		levelPct = 1
-	} else {
-		levelPct = float64(repo.XP-(repo.Level-1)*144) / 144
-	}
-	levelText := fmt.Sprintf("距 LV%d 还差 %d 次成功", repo.Level+1, maxInt(0, 12-repo.OKTotal%12))
-	if repo.Level >= 6 {
-		levelText = "已达最高等级"
-	}
-	children = append(children, core.View{Style: core.Style{Direction: core.Column, Gap: 5}, Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
-			core.Text{Content: levelText, Style: core.Style{Color: gMuted, FontSize: 12}},
-			core.Text{Content: fmt.Sprintf("累计成功 %d 次", repo.OKTotal), Style: core.Style{Color: gMuted, FontSize: 12}},
-		}},
-		bar(float32(levelPct), 7, gYellow, gTrack),
-	}})
-
-	flows := make([]core.Node, 0, len(repo.Workflows))
-	for _, flow := range repo.Workflows {
-		flows = append(flows, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: statusColor(flow.State)}},
-			core.Text{Content: flow.Name, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13, FlexGrow: 1}},
-			core.Text{Content: fmtDur(flow.DurationSec), Style: core.Style{Color: gMuted, FontSize: 12}},
-		}})
-	}
-	logs := make([]core.Node, 0, len(repo.Recent))
-	for _, run := range repo.Recent {
-		if len(logs) >= 4 {
-			break
-		}
-		logs = append(logs, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
-			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: statusColor(run.Conclusion)}},
-			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
-				core.Text{Content: run.Workflow, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 12, FontWeight: core.FontWeightSemibold}},
-				core.Text{Content: run.Branch, MaxLines: 1, Style: core.Style{Color: gBlue, FontSize: 12, FontFamily: gMono}},
-				core.Text{Content: run.Title, MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 12, FlexShrink: core.Shrink(1)}},
-			}},
-			core.Text{Content: fmtDur(run.DurationSec), Style: core.Style{Color: statusColor(run.Conclusion), FontSize: 12, FontWeight: core.FontWeightSemibold}},
-		}})
-	}
-	children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, ColumnGap: 18, RowGap: 12}, Children: []core.Node{
-		core.View{Style: core.Style{FlexBasis: core.Pt(180), FlexGrow: 1, Direction: core.Column, Gap: 4}, Children: append([]core.Node{
-			core.Text{Content: "流水线", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold}}}, flows...)},
-		core.View{Style: core.Style{FlexBasis: core.Pt(260), FlexGrow: 2, Direction: core.Column, Gap: 4}, Children: append([]core.Node{
-			core.Text{Content: "最近施工记录", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold}}}, logs...)},
-	}})
-	children = append(children, core.Text{Content: "在 GitHub 查看 " + repo.Name + " 的 Actions", Style: core.Style{Color: gBlue, FontSize: 12},
-		OnPress: func(core.PressEvent) { cx.OpenURL("https://github.com/"+repo.FullName+"/actions", nil) }})
-
-	body := core.View{Style: core.Style{Direction: core.Column, Gap: 12, Width: core.Pct(100)}, Children: children}
-	return core.View{TestID: "focus-card", Style: panelStyle(14).Merge(core.Style{Width: core.Pt(540), MaxWidth: core.Pct(100), MaxHeight: core.Pct(100),
-		Padding: core.Edges{Top: 14, Right: 16, Bottom: 14, Left: 16}, Borders: core.Edges{Top: 3}, BorderColors: core.EdgeColors{Top: accent}, PointerEvents: core.PointerEventsAuto}),
-		Children: []core.Node{uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
-			ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{body}}}}
-}
-
-func statBox(label, value string, color core.Color) core.Node {
-	return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Column, Gap: 2, Padding: core.Symmetric(8, 10),
-		CornerRadius: 10, Background: gSurface}, Children: []core.Node{
-		core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 11}},
-		core.Text{Content: value, Style: core.Style{Color: color, FontSize: 18, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums}},
-	}}
-}
-
-func eventPanel(ui *gameUI) core.Node {
-	game := gameData(ui)
-	rows := core.Each(func() []GameEvent { return gameData(ui).Events }, func(event GameEvent) string {
-		return fmt.Sprintf("%d/%s", event.CreatedAt.UnixNano(), event.Workflow)
-	}, func(cx *core.Scope, event func() GameEvent, index func() int) core.Node {
-		e := event()
-		color := statusColor(e.Conclusion)
-		accent := eventAccent(game, e.Repo)
-		return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10,
-			Padding: core.Edges{Top: 8, Right: 14, Bottom: 8, Left: 12}, Borders: core.Edges{Bottom: 1}, BorderColor: gLine},
-			Children: []core.Node{
-				core.View{Style: core.Style{Width: core.Pt(26), Height: core.Pt(26), CornerRadius: 13, Background: accent,
-					AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Position: core.Relative}, Children: []core.Node{
-					core.Text{Content: initialOf(e.Repo), Style: core.Style{Color: gBg, FontSize: 12, FontWeight: core.FontWeightBold}},
-					core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(-4), Bottom: core.Pt(-4), Width: core.Pt(14), Height: core.Pt(14),
-						CornerRadius: 7, Background: gBg, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{
-						core.Text{Content: glyph(e.Conclusion), Style: core.Style{Color: color, FontSize: 10, FontWeight: core.FontWeightBold}},
-					}},
-				}},
-				core.View{Style: core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
-					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
-						core.Text{Content: e.Repo, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeightSemibold}},
-						core.Text{Content: conclusionZh(e.Conclusion), Style: core.Style{Color: color, FontSize: 12}},
-						core.Text{Content: e.Workflow, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13, FlexShrink: core.Shrink(1)}},
-					}},
-					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, MinWidth: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
-						core.Text{Content: e.Branch, MaxLines: 1, Style: core.Style{Color: gBlue, FontSize: 12, FontFamily: gMono}},
-						core.Text{Content: "· " + e.Title, MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 12, FlexShrink: core.Shrink(1)}},
-					}},
-				}},
-				core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 2}, Children: []core.Node{
-					core.Text{Content: fmtDur(e.DurationSec), Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold}},
-					core.Text{Content: fmtAgo(e.CreatedAt), Style: core.Style{Color: gMuted, FontSize: 11}},
-				}},
-			}}
-	})
-	return core.View{Style: panelStyle(14).Merge(core.Style{FlexBasis: core.Pt(344), FlexShrink: core.Shrink(0), Width: core.Pt(344),
-		MaxHeight: core.Pct(100), Direction: core.Column, Overflow: core.Hidden,
-		PointerEvents: core.PointerEventsAuto}), Children: []core.Node{
-		panelHeader("任务日志", "runs", "LIVE", func() { ui.right.Set(false) }, "›", "collapse-right"),
-		uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{rows}},
-	}}
-}
-
-func gameBottom(ui *gameUI) core.Node {
-	game := gameData(ui)
-	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Width: core.Pct(100), PointerEvents: core.PointerEventsNone}, Children: []core.Node{
-		questCard(ui, game),
-		statCard("今日运行", fmt.Sprint(game.RunsToday), fmt.Sprintf("成功率 %.0f%% · 中位 %s", game.SuccessRate*100, fmtDur(game.MedianSeconds)), rateColor(game.SuccessRate)),
-		statCard("施工中", fmt.Sprint(game.Running), fmt.Sprintf("排队 %d · CI 纪录 %s", game.Queued, fmtDur(game.BestBuild)), gAmber),
-		statCard("最高连击", fmt.Sprintf("×%d", game.BestCombo), fmt.Sprintf("已击杀 BUG %d 只", game.Kills), gYellow),
-	}}
-}
-
-func questCard(ui *gameUI, game Game) core.Node {
-	quests := game.Quests
-	for len(quests) < 4 {
-		quests = append(quests, GameQuest{Title: "—"})
-	}
-	pair := func(a, b GameQuest) core.Node {
-		return core.View{Style: core.Style{Direction: core.Row, Gap: 20, Width: core.Pct(100)}, Children: []core.Node{questRow(a), questRow(b)}}
-	}
-	done := 0
-	for _, quest := range game.Quests {
-		if quest.Done {
-			done++
-		}
-	}
-	return core.View{Style: panelStyle(14).Merge(core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Direction: core.Column, Gap: 10,
-		Padding: core.Edges{Top: 12, Right: 16, Bottom: 12, Left: 16}, PointerEvents: core.PointerEventsAuto}),
-		Children: []core.Node{
-			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter}, Children: []core.Node{
-				core.Text{Content: "每日任务", Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold}},
-				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
-					core.Text{Content: fmt.Sprintf("已完成 %d/4 · 0 点刷新", done), Style: core.Style{Color: gMuted, FontSize: 12}},
-					iconButton("⌄", "collapse daily quests", func() { ui.bottom.Set(false) }, "collapse-bottom"),
-				}},
-			}},
-			pair(quests[0], quests[1]),
-			pair(quests[2], quests[3]),
-		}}
-}
-
-func questRow(quest GameQuest) core.Node {
-	pct := 0.0
-	if quest.Goal > 0 {
-		pct = float64(quest.Current) / float64(quest.Goal)
-	}
-	if pct > 1 {
-		pct = 1
-	}
-	color := gGreen
-	if quest.Done {
-		color = gYellow
-	}
-	prefix := "○"
-	if quest.Done {
-		prefix = "✓"
-	}
-	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Direction: core.Column, Gap: 5}, Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0)}, Children: []core.Node{
-				core.Text{Content: prefix, Style: core.Style{Color: color, FontSize: 12}},
-				core.Text{Content: quest.Title, MaxLines: 1, Style: core.Style{Color: gInk, FontSize: 13}},
-			}},
-			core.Text{Content: fmt.Sprintf("%d", quest.Reward), Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightBold}},
-		}},
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(6), CornerRadius: 999, Background: gTrack, Overflow: core.Hidden}, Children: []core.Node{
-				core.View{Style: core.Style{Height: core.Pct(100), Width: core.Pct(float32(pct * 100)), CornerRadius: 999, Background: color}},
-			}},
-			core.Text{Content: fmt.Sprintf("%d/%d", quest.Current, quest.Goal), Style: core.Style{Color: gMuted, FontSize: 12, MinWidth: core.Pt(40), TextAlign: core.TextAlignRight}},
-		}},
-	}}
-}
-
-func statCard(label, value, sub string, color core.Color) core.Node {
-	return core.View{Style: panelStyle(14).Merge(core.Style{Width: core.Pt(190), FlexShrink: core.Shrink(0), Direction: core.Column, Gap: 5,
-		Padding: core.Edges{Top: 12, Right: 16, Bottom: 12, Left: 16}, PointerEvents: core.PointerEventsAuto}),
-		Children: []core.Node{
-			core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 12}},
-			core.Text{Content: value, Style: core.Style{Color: color, FontSize: 30, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums}},
-			core.Text{Content: sub, Style: core.Style{Color: gMuted, FontSize: 12}},
-		}}
-}
-
-func collapsedBottom(ui *gameUI) core.Node {
-	game := gameData(ui)
-	done := 0
-	for _, quest := range game.Quests {
-		if quest.Done {
-			done++
-		}
-	}
-	return core.View{Style: core.Style{JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
-		core.View{Style: panelStyle(999).Merge(core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, Gap: 14,
-			Padding: core.Symmetric(8, 18), CornerRadius: 999, PointerEvents: core.PointerEventsAuto}),
-			OnPress: func(core.PressEvent) { ui.bottom.Set(true) }, Children: []core.Node{
-				core.Text{Content: "⌃", Style: core.Style{Color: gInk, FontSize: 14}},
-				core.Text{Content: fmt.Sprintf("每日任务 %d/4", done), Style: core.Style{Color: gMuted, FontSize: 13}},
-				core.Text{Content: fmt.Sprintf("今日运行 %d", game.RunsToday), Style: core.Style{Color: gInk, FontSize: 13}},
-				core.Text{Content: fmt.Sprintf("成功率 %.0f%%", game.SuccessRate*100), Style: core.Style{Color: rateColor(game.SuccessRate), FontSize: 13}},
-				core.Text{Content: fmt.Sprintf("施工中 %d", game.Running), Style: core.Style{Color: gAmber, FontSize: 13}},
-				core.Text{Content: fmt.Sprintf("最高连击 ×%d", game.BestCombo), Style: core.Style{Color: gYellow, FontSize: 13}},
-			}},
-	}}
+	return core.View{TestID: testID, Role: core.RoleButton, Label: label, OnPress: func(core.PressEvent) { action() },
+		Style: core.Style{Width: core.Pt(28), Height: core.Pt(28), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,
+			CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{chevron(direction, 14, gMuted)}}
 }
 
 func collapsedLeft(ui *gameUI) core.Node {
 	game := gameData(ui)
 	dots := make([]core.Node, 0, len(game.Repos))
-	for _, repo := range game.Repos {
-		dots = append(dots, core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(9), CornerRadius: 5,
-			Background: statusColor(statusOf(repo)), BorderWidth: 2, BorderColor: gBg}})
+	for _, repo := range visibleRepos(game.Repos) {
+		ring := core.RGBA(0x6E7681, 0.25)
+		if game.Boss != nil && game.Boss.Repo == repo.Name {
+			ring = core.RGBA(0xF85149, 0.55)
+		}
+		dots = append(dots, core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5,
+			Background: repoStatusColor(repo.Status), Shadows: []core.BoxShadow{core.Ring(2, ring)}}})
 	}
-	return core.View{TestID: "expand-left", Role: core.RoleButton, Style: panelStyle(12).Merge(core.Style{Width: core.Pt(38), Padding: core.Symmetric(12, 0), Direction: core.Column,
-		AlignItems: core.AlignCenter, Gap: 10, PointerEvents: core.PointerEventsAuto}),
-		OnPress: func(core.PressEvent) { ui.left.Set(true) }, Children: append([]core.Node{
-			core.Text{Content: "›", Style: core.Style{Color: gInk, FontSize: 14}},
-			core.Text{Content: "工\n地", Style: core.Style{Color: gInk, FontSize: 12, FontWeight: core.FontWeightBold, TextAlign: core.TextAlignCenter}},
+	return core.View{TestID: "expand-left", Role: core.RoleButton, Label: "展开工地列表", OnPress: func(core.PressEvent) { ui.toggleLeft() },
+		Style: panel(14).Merge(core.Style{Width: core.Pt(46), FlexShrink: core.Shrink(0), AlignSelf: core.AlignStart,
+			Direction: core.Column, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Edges{Top: 12, Right: 0, Bottom: 14, Left: 0},
+			PointerEvents: core.PointerEventsOn}),
+		Children: append([]core.Node{
+			chevron("right", 14, gInk),
+			core.Text{Content: "工\n地", Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 20,
+				LetterSpacing: 4, TextAlign: core.TextAlignCenter}},
 		}, dots...)}
 }
 
 func collapsedRight(ui *gameUI) core.Node {
 	game := gameData(ui)
-	return core.View{TestID: "expand-left", Role: core.RoleButton, Style: panelStyle(12).Merge(core.Style{Width: core.Pt(38), Padding: core.Symmetric(12, 0), Direction: core.Column,
-		AlignItems: core.AlignCenter, Gap: 10, PointerEvents: core.PointerEventsAuto}),
-		OnPress: func(core.PressEvent) { ui.right.Set(true) }, Children: []core.Node{
-			core.Text{Content: "‹", Style: core.Style{Color: gInk, FontSize: 14}},
-			core.Text{Content: "任\n务", Style: core.Style{Color: gInk, FontSize: 12, FontWeight: core.FontWeightBold, TextAlign: core.TextAlignCenter}},
-			core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen}},
-			pill(fmt.Sprint(game.Running), gYellow, core.RGBA(0xD29922, 0.18)),
+	return core.View{TestID: "expand-right", Role: core.RoleButton, Label: "展开任务日志", OnPress: func(core.PressEvent) { ui.toggleRight() },
+		Style: panel(14).Merge(core.Style{Width: core.Pt(46), FlexShrink: core.Shrink(0), AlignSelf: core.AlignStart,
+			Direction: core.Column, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Edges{Top: 12, Right: 0, Bottom: 14, Left: 0},
+			PointerEvents: core.PointerEventsOn}),
+		Children: []core.Node{
+			chevron("left", 14, gInk),
+			core.Text{Content: "任\n务\n日\n志", Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 20,
+				LetterSpacing: 4, TextAlign: core.TextAlignCenter}},
+			core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen, Animation: ui.pulse()}},
+			core.View{Style: core.Style{MinWidth: core.Pt(24), Height: core.Pt(24), Padding: core.Symmetric(0, 6), CornerRadius: 999,
+				Background: core.RGBA(0xD29922, 0.18), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				Children: []core.Node{core.Text{Content: fmt.Sprint(game.Running), Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightBold, LineHeight: 16}}}},
 		}}
+}
+
+func coreCenter(cx *core.Scope, ui *gameUI, width core.Points, minHeight core.Length) core.Node {
+	style := core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0),
+		AlignSelf: core.AlignStretch, Direction: core.Column, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 12}
+	mobile := minHeight != core.Pt(0)
+	if mobile {
+		style.Position = core.Relative
+		style.MinHeight = minHeight
+	}
+	focus := core.Dynamic(func(cx *core.Scope) core.Node {
+		game := gameData(ui)
+		repo := findRepo(game.Repos, ui.selected.Get())
+		if repo == nil {
+			return core.View{}
+		}
+		return focusCard(cx, ui, *repo, game, width)
+	})
+	children := []core.Node{}
+	if mobile {
+		children = append(children, cityCanvas(ui, true))
+	}
+	return core.View{Style: style, Children: append(children,
+		core.View{Style: core.Style{FlexShrink: core.Shrink(0), MinHeight: core.Pt(70), JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
+			PointerEvents: core.PointerEventsNone}, Children: []core.Node{toastView(ui)}},
+		core.View{Style: core.Style{FlexGrow: 0, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Direction: core.Column,
+			JustifyContent: core.JustifyEnd, AlignItems: core.AlignCenter, Gap: 10, Width: core.Pct(100)}, Children: []core.Node{
+			focus,
+			legendPill(width),
+		}},
+	)}
+}
+
+func toastView(ui *gameUI) core.Node {
+	item := ui.toasts.current
+	if item == nil {
+		return core.View{}
+	}
+	glow := core.RGBA(0x3FB950, 0.18)
+	if item.glow != 0 {
+		glow = item.glow
+	}
+	return core.View{TestID: "toast", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
+		Padding: core.Edges{Top: 10, Right: 22, Bottom: 10, Left: 10}, Background: core.RGBA(0x0D1117, 0.95), BorderWidth: 1,
+		BorderColor: item.color, CornerRadius: 999, PointerEvents: core.PointerEventsOn,
+		Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)}, {Blur: 24, Color: glow}}},
+		Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(46), Height: core.Pt(46), CornerRadius: 23, Background: glow, BorderWidth: 2,
+				BorderColor: item.color, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				Children: []core.Node{trophyIcon(22, item.color)}},
+			core.View{Style: core.Style{Direction: core.Column, Gap: 1}, Children: []core.Node{
+				core.Text{Content: item.kicker, Style: core.Style{Color: item.color, FontSize: 11, FontWeight: core.FontWeightBold, LetterSpacing: 1.1, LineHeight: 15}},
+				core.Text{Content: item.title, Style: core.Style{Color: gInk, FontSize: 19, FontWeight: core.FontWeightBold, LineHeight: 23}},
+				core.Text{Content: item.sub, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+			}},
+		}}
+}
+
+func legendPill(width core.Points) core.Node {
+	swatches := core.View{Style: core.Style{Direction: core.Row, Gap: 2}, Children: []core.Node{
+		core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 2, Background: gGreenDD}},
+		core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 2, Background: core.RGB(0x26A641)}},
+		core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 2, Background: core.RGB(0x39D353)}},
+	}}
+	items := []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{swatches,
+			core.Text{Content: "地面 = 近 7 天热力图", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}}}},
+		core.Text{Content: "楼层 = 等级", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+		core.Text{Content: "工人 + 吊车 = 运行中", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+		core.Text{Content: "着火 = 失败", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+		core.Text{Content: "BUG = main 红了", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+	}
+	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
+		RowGap: 6, ColumnGap: 16, Padding: core.Symmetric(6, 14), Background: core.RGBA(0x0D1117, 0.78), BorderWidth: 1,
+		BorderColor: gLine, CornerRadius: 999, PointerEvents: core.PointerEventsOn}, Children: items}
+}
+
+func focusCard(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.Points) core.Node {
+	accent := hexColor(repo.Accent)
+	now := time.Now()
+	status := repo.Status
+	statusColor := repoStatusColor(status)
+	children := []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0)}, Children: []core.Node{
+				core.Text{Content: "工地", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 16}},
+				core.Text{Content: repo.Name, MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gInk, FontSize: 19, FontWeight: core.FontWeightBold, LineHeight: 23, FlexShrink: core.Shrink(1)}},
+				core.View{Style: core.Style{Padding: core.Symmetric(0, 7), CornerRadius: 6, Background: core.RGBA(0xE3B341, 0.14)},
+					Children: []core.Node{core.Text{Content: fmt.Sprintf("LV%d", repo.Level), Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightBold, LineHeight: 19}}}},
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5}, Children: []core.Node{
+					core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: statusColor}},
+					core.Text{Content: repoStatusText(status), Style: core.Style{Color: statusColor, FontSize: 12, LineHeight: 16}},
+				}},
+			}},
+			core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) { ui.selected.Set("") },
+				Style: core.Style{Width: core.Pt(32), Height: core.Pt(32), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,
+					CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				Children: []core.Node{closeIcon(14, gMuted)}},
+		}},
+	}
+	if repo.Boss && game.Boss != nil {
+		hp, hint, _ := bossState(game, now)
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
+			Padding: core.Symmetric(7, 10), CornerRadius: 10, Background: core.RGBA(0xF85149, 0.12),
+			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.45), PointerEvents: core.PointerEventsOn},
+			Children: []core.Node{
+				core.View{Style: core.Style{Padding: core.Symmetric(0, 6), CornerRadius: 5, Background: gRed},
+					Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 10, FontWeight: core.FontWeight(800), LineHeight: 14}}}},
+				core.Text{Content: fmt.Sprintf("%s 盘踞在这里 · HP %d · %s", game.Boss.Name, hp, hint),
+					Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
+			}})
+	}
+	children = append(children, focusStats(repo, width))
+	next, fraction := nextLevelText(repo)
+	children = append(children, core.View{Style: core.Style{Direction: core.Column, Gap: 5}, Children: []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween}, Children: []core.Node{
+			core.Text{Content: next, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 17}},
+			core.Text{Content: fmt.Sprintf("累计成功 %d 次", repo.OKTotal), Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 17}},
+		}},
+		gradientBar(fraction, 7, core.RGB(0x9E6A03), gYellow, gTrack),
+	}})
+
+	flows := make([]core.Node, 0, len(repo.Workflows))
+	for _, flow := range repo.Workflows {
+		color := repoStatusColor(flow.State)
+		state := "通过"
+		switch flow.State {
+		case "running":
+			progress := flow.Progress
+			if progress < 0 {
+				progress = liveProgress(game, GameEvent{Kind: "start", Repo: repo.Name, Workflow: flow.Name}, now)
+			}
+			if progress >= 0 {
+				state = percentText(progress)
+			} else {
+				state = "运行中"
+			}
+		case "failure":
+			state = "失败"
+		}
+		duration := fmtDur(flow.DurationSec)
+		flows = append(flows, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(24)}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: color}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
+				core.Text{Content: flow.Name, MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gInk, FontSize: 13, LineHeight: 18, FlexShrink: core.Shrink(1)}},
+				core.Text{Content: state, Style: core.Style{Color: color, FontSize: 12, LineHeight: 16}},
+			}},
+			core.Text{Content: duration, Style: core.Style{Color: gMuted, FontSize: 12, FontVariant: core.FontTabularNums, LineHeight: 16}},
+		}})
+	}
+	logs := make([]core.Node, 0, len(repo.Recent))
+	for _, event := range repo.Recent {
+		if len(logs) >= 4 {
+			break
+		}
+		color := eventColor(event.Kind)
+		result := "失败"
+		switch event.Kind {
+		case "start":
+			result = percentText(liveProgress(game, event, now))
+			if event.Progress < 0 {
+				result = "运行中"
+			}
+		case "success":
+			result = fmt.Sprintf("+%d XP", event.XP)
+		}
+		logs = append(logs, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(24)}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: color}},
+			core.Text{MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16,
+				FlexGrow: 1, MinWidth: core.Pt(0)}, Spans: []core.Span{
+				{Content: fmt.Sprintf("%s #%d", event.Workflow, event.RunNumber), Style: core.Style{Color: gInk, FontWeight: core.FontWeightSemibold}},
+				{Content: " " + event.Branch, Style: core.Style{Color: gBlue, FontFamily: gMono}},
+				{Content: " " + event.Title},
+			}},
+			core.Text{Content: result, Style: core.Style{Color: color, FontSize: 12, FontWeight: core.FontWeightSemibold, FontVariant: core.FontTabularNums, LineHeight: 16}},
+		}})
+	}
+	children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, ColumnGap: 18, RowGap: 12}, Children: []core.Node{
+		core.View{Style: core.Style{FlexBasis: core.Pt(180), FlexGrow: 1, MinWidth: core.Pt(0), Direction: core.Column, Gap: 4}, Children: append([]core.Node{
+			core.Text{Content: "流水线", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 17}}}, flows...)},
+		core.View{Style: core.Style{FlexBasis: core.Pt(260), FlexGrow: 2, MinWidth: core.Pt(0), Direction: core.Column, Gap: 4}, Children: append([]core.Node{
+			core.Text{Content: "最近施工记录", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 17}}}, logs...)},
+	}})
+	children = append(children, core.Text{Content: "在 GitHub 查看 " + repo.Name + " 的 Actions", Style: core.Style{Color: gBlue, FontSize: 12, LineHeight: 17},
+		OnPress: func(core.PressEvent) { cx.OpenURL("https://github.com/"+repo.FullName+"/actions", nil) }})
+
+	body := core.View{Style: core.Style{Direction: core.Column, Gap: 12, Width: core.Pct(100)}, Children: children}
+	return core.View{TestID: "focus-card", Style: panel(14).Merge(core.Style{Width: core.Pt(540), MaxWidth: core.Pct(100), FlexShrink: core.Shrink(1),
+		MaxHeight: core.Pct(100), Padding: core.Edges{Top: 14, Right: 16, Bottom: 14, Left: 16}, Borders: core.Edges{Top: 3},
+		BorderColors: core.EdgeColors{Top: accent}, PointerEvents: core.PointerEventsOn}),
+		Children: []core.Node{uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
+			ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{body}}}}
+}
+
+func focusStats(repo GameRepo, width core.Points) core.Node {
+	rate := percentText(repo.Rate)
+	rateTint := gGreen
+	if repo.Rate < 0.8 {
+		rateTint = gRed
+	}
+	stats := []core.Node{
+		statBox("近 14 次成功率", rate, rateTint),
+		statBox("平均耗时", fmtDur(int64(repo.AverageSeconds)), gInk),
+		statBox("连续成功", fmt.Sprintf("×%d", repo.Streak), gYellow),
+		statBox("在场工人", fmt.Sprint(repo.Running), gAmber),
+	}
+	if width > 900 && width <= 1180 {
+		return core.View{Style: core.Style{Direction: core.Column, Gap: 8}, Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: stats[:2]},
+			core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: stats[2:]},
+		}}
+	}
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: stats}
+}
+
+func statBox(label, value string, color core.Color) core.Node {
+	return core.View{Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column, Gap: 2,
+		Padding: core.Symmetric(8, 10), CornerRadius: 10, Background: gSurface}, Children: []core.Node{
+		core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 16}},
+		core.Text{Content: value, Style: core.Style{Color: color, FontSize: 18, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 23}},
+	}}
+}
+
+func eventPanel(ui *gameUI, width core.Points) core.Node {
+	game := gameData(ui)
+	basis, minWidth := core.Points(352), core.Points(262)
+	if width <= 1180 {
+		basis, minWidth = 252, 212
+	}
+	style := panel(14).Merge(core.Style{FlexBasis: core.Pt(basis), FlexGrow: 0, FlexShrink: core.Shrink(0), MinWidth: core.Pt(minWidth),
+		MaxHeight: core.Pct(100), AlignSelf: core.AlignStart, Direction: core.Column, Overflow: core.Hidden,
+		PointerEvents: core.PointerEventsOn})
+	mobile := width <= 900
+	if mobile {
+		style = panel(14).Merge(core.Style{Width: core.Pct(100), Direction: core.Column, Overflow: core.Hidden,
+			PointerEvents: core.PointerEventsOn})
+	}
+	events := game.Events
+	if len(events) > 8 {
+		events = events[:8]
+	}
+	rows := core.Each(func() []GameEvent { return events }, func(event GameEvent) string { return eventKey(event) },
+		func(cx *core.Scope, event func() GameEvent, index func() int) core.Node {
+			return eventRow(event(), index(), game, ui)
+		})
+	body := core.Node(core.View{Children: []core.Node{rows}})
+	if !mobile {
+		body = uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{rows}}
+	}
+	return core.View{TestID: "event-panel", Style: style, Children: []core.Node{
+		core.View{TestID: "event-header", Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter,
+			Padding: core.Symmetric(10, 14), Borders: core.Edges{Bottom: 1}, BorderColor: gLine}, Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignBaseline, Gap: 6}, Children: []core.Node{
+				core.Text{Content: "任务日志", Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold, LineHeight: 20}},
+				core.Text{Content: "· runs", Style: core.Style{Color: gMuted, FontSize: 15, FontWeight: core.FontWeight(500), LineHeight: 20}},
+			}},
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
+					core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen, Animation: ui.pulse()}},
+					core.Text{Content: "LIVE", Style: core.Style{Color: gGreen, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 16}},
+				}},
+				headerButton("collapse-right", "收起任务日志", "right", ui.toggleRight),
+			}},
+		}},
+		body,
+	}}
+}
+
+func eventRow(event GameEvent, index int, game Game, ui *gameUI) core.Node {
+	color := eventColor(event.Kind)
+	height := core.Points(55)
+	style := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10,
+		Padding: core.Edges{Top: 8, Right: 14, Bottom: 8, Left: 12}, Borders: core.Edges{Bottom: 1}, BorderColor: gLine}
+	if index == 0 {
+		height = 52
+		style.Padding = core.Edges{Top: 7.5, Right: 14, Bottom: 7.5, Left: 12}
+		style.Background = core.RGBA(0xD29922, 0.07)
+	}
+	style.MinHeight = core.Pt(height)
+	return core.View{TestID: "event-" + event.ID, Style: style, Children: []core.Node{
+		core.View{Style: core.Style{Width: core.Pt(26), Height: core.Pt(26), Position: core.Relative, FlexShrink: core.Shrink(0)}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(26), Height: core.Pt(26), CornerRadius: 13, Background: actorColor(event.Actor),
+				AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{
+				core.Text{Content: initialOf(event.Actor), Style: core.Style{Color: gBg, FontSize: 12, FontWeight: core.FontWeight(800), LineHeight: 14}},
+			}},
+			core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(-4), Bottom: core.Pt(-4), Width: core.Pt(14), Height: core.Pt(14),
+				CornerRadius: 7, Background: gBg, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				Children: []core.Node{eventBadge(event.Kind, ui)}},
+		}},
+		core.View{Style: core.Style{Direction: core.Column, Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
+			eventHeadline(event, color),
+			eventDetail(event),
+		}},
+		core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 2, FlexShrink: core.Shrink(0)}, Children: []core.Node{
+			core.Text{Content: rewardText(game, event, time.Now()), Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 18}},
+			core.Text{Content: eventAgo(event, time.Now()), MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 15}},
+		}},
+	}}
+}
+
+// eventHeadline is the row's first line: repository, verb, workflow and run.
+// Spans keep the styling inline so a long line ellipsizes like the design.
+func eventHeadline(event GameEvent, color core.Color) core.Node {
+	return core.Text{MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gInk, FontSize: 13,
+		FontWeight: core.FontWeightSemibold, LineHeight: 18}, Spans: []core.Span{
+		{Content: event.Repo},
+		{Content: " " + eventVerb(event.Kind), Style: core.Style{Color: color, FontWeight: core.FontWeight(400)}},
+		{Content: " " + event.Workflow},
+		{Content: fmt.Sprintf(" #%d", event.RunNumber), Style: core.Style{Color: gMuted, FontWeight: core.FontWeight(400)}},
+	}}
+}
+
+func eventDetail(event GameEvent) core.Node {
+	return core.Text{MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16},
+		Spans: []core.Span{
+			{Content: event.Branch, Style: core.Style{Color: gBlue, FontFamily: gMono}},
+			{Content: " · " + event.Title},
+		}}
+}
+
+func eventBadge(kind string, ui *gameUI) core.Node {
+	switch kind {
+	case "success":
+		return checkCircle(12, gGreen)
+	case "failure":
+		return crossCircle(12, gRed)
+	}
+	return core.View{Style: core.Style{Animation: ui.spin()}, Children: []core.Node{spinner(12, core.RGBA(0xD29922, 0.35), gAmber, 2.4)}}
+}
+
+func gameBottom(ui *gameUI, questGrow float32, width core.Points) core.Node {
+	game := gameData(ui)
+	inner := width - 40 - 36
+	questWidth := inner * core.Points(questGrow) / core.Points(questGrow+3)
+	statWidth := inner / core.Points(questGrow+3)
+	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Width: core.Pct(100), AlignItems: core.AlignStretch,
+		PointerEvents: core.PointerEventsNone}, Children: []core.Node{
+		sizedCard(questCard(ui, game, questGrow, false), questWidth),
+		sizedCard(statCard("今日运行", fmt.Sprint(game.RunsToday), runsSub(game), gInk), statWidth),
+		sizedCard(statCard("施工中", fmt.Sprint(game.Running), fmt.Sprintf("排队 %d · CI 纪录 %s", game.Queued, fmtDur(game.BestBuild)), gAmber), statWidth),
+		sizedCard(statCard("最高连击", fmt.Sprintf("×%d", game.BestCombo), fmt.Sprintf("已击杀 BUG %d 只", game.Kills), gYellow), statWidth),
+	}}
+}
+
+func sizedCard(node core.Node, width core.Points) core.Node {
+	return core.View{Style: core.Style{Width: core.Pt(width), FlexGrow: 0, FlexShrink: core.Shrink(0), MinWidth: core.Pt(0)},
+		Children: []core.Node{node}}
+}
+
+func mobileBottom(ui *gameUI, width core.Points) core.Node {
+	game := gameData(ui)
+	cellWidth := (width - 40 - 12) / 2
+	cell := func(node core.Node) core.Node {
+		return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Width: core.Pt(cellWidth),
+			FlexGrow: 0, MinWidth: core.Pt(0)}, Children: []core.Node{node}}
+	}
+	return core.View{Style: core.Style{Direction: core.Column, Gap: 12, Width: core.Pct(100), PointerEvents: core.PointerEventsNone},
+		Children: []core.Node{
+			questCard(ui, game, 1, true),
+			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 12, Width: core.Pct(100)}, Children: []core.Node{
+				cell(statCard("今日运行", fmt.Sprint(game.RunsToday), runsSub(game), gInk)),
+				cell(statCard("施工中", fmt.Sprint(game.Running), fmt.Sprintf("排队 %d · CI 纪录 %s", game.Queued, fmtDur(game.BestBuild)), gAmber)),
+				cell(statCard("最高连击", fmt.Sprintf("×%d", game.BestCombo), fmt.Sprintf("已击杀 BUG %d 只", game.Kills), gYellow)),
+			}},
+		}}
+}
+
+func runsSub(game Game) string {
+	return fmt.Sprintf("成功率 %s · 中位 %s", decimalPercent(game.SuccessRate), fmtDur(game.MedianSeconds))
+}
+
+func questCard(ui *gameUI, game Game, grow float32, narrow bool) core.Node {
+	quests := game.Quests
+	for len(quests) < 4 {
+		quests = append(quests, GameQuest{Title: "—"})
+	}
+	done := questCounts(game.Quests)
+	return core.View{TestID: "quest-card", Style: panel(14).Merge(core.Style{FlexGrow: grow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column, Gap: 10,
+		Padding: core.Symmetric(12, 16), PointerEvents: core.PointerEventsOn}),
+		Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignBaseline, Gap: 10}, Children: []core.Node{
+				core.Text{Content: "每日任务", Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold, LineHeight: 20}},
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+					core.Text{Content: fmt.Sprintf("已完成 %d/4 · 0 点刷新", done), Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+					headerButton("collapse-bottom", "收起底栏", "down", ui.toggleBottom),
+				}},
+			}},
+			questRows(quests, narrow),
+		}}
+}
+
+func questRows(quests []GameQuest, narrow bool) core.Node {
+	if narrow {
+		rows := make([]core.Node, 0, len(quests))
+		for _, quest := range quests {
+			rows = append(rows, questRow(quest))
+		}
+		return core.View{Style: core.Style{Direction: core.Column, Gap: 10, Width: core.Pct(100)}, Children: rows}
+	}
+	pair := func(a, b GameQuest) core.Node {
+		return core.View{Style: core.Style{Direction: core.Row, Gap: 20, Width: core.Pct(100)}, Children: []core.Node{questRow(a), questRow(b)}}
+	}
+	return core.View{Style: core.Style{Direction: core.Column, Gap: 10, Width: core.Pct(100)}, Children: []core.Node{
+		pair(quests[0], quests[1]),
+		pair(quests[2], quests[3]),
+	}}
+}
+
+func questRow(quest GameQuest) core.Node {
+	pct := 0.0
+	if quest.Goal > 0 {
+		pct = math.Min(1, float64(quest.Current)/float64(quest.Goal))
+	}
+	barColor := gYellow
+	textColor := gInk
+	reward := fmt.Sprintf("+%d", quest.Reward)
+	icon := openRing(14, gDim, 2)
+	if quest.Done {
+		barColor = gGreen
+		textColor = gMuted
+		reward = "已领取"
+		icon = checkCircle(14, gGreen)
+	}
+	return core.View{TestID: "quest-item", Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column, Gap: 5}, Children: []core.Node{
+		core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}, Children: []core.Node{
+				icon,
+				core.Text{Content: quest.Title, MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: textColor, FontSize: 13, LineHeight: 19, FlexShrink: core.Shrink(1)}},
+			}},
+			core.Text{Content: reward, Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightBold, LineHeight: 16}},
+		}},
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+			core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(6), CornerRadius: 999, Background: gTrack, Overflow: core.Hidden}, Children: []core.Node{
+				core.View{Style: core.Style{Height: core.Pct(100), Width: core.Pct(float32(pct * 100)), CornerRadius: 999, Background: barColor}},
+			}},
+			core.Text{Content: fmt.Sprintf("%d/%d", quest.Current, quest.Goal), Style: core.Style{Color: gMuted, FontSize: 12, FontVariant: core.FontTabularNums, MinWidth: core.Pt(40), TextAlign: core.TextAlignRight, LineHeight: 14}},
+		}},
+	}}
+}
+
+func statCard(label, value, sub string, color core.Color) core.Node {
+	id := map[string]string{"今日运行": "stat-runs", "施工中": "stat-running", "最高连击": "stat-combo"}[label]
+	return core.View{TestID: id, Style: panel(14).Merge(core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column, JustifyContent: core.JustifyCenter, Gap: 5,
+		Padding: core.Symmetric(12, 16), PointerEvents: core.PointerEventsOn}),
+		Children: []core.Node{
+			core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+			core.Text{Content: value, Style: core.Style{Color: color, FontSize: 30, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 30}},
+			core.Text{Content: sub, Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+		}}
+}
+
+func collapsedBottom(ui *gameUI) core.Node {
+	game := gameData(ui)
+	done := questCounts(game.Quests)
+	items := []core.Node{
+		chevron("up", 14, gInk),
+		segText("每日任务 ", fmt.Sprintf("%d/4", done), gYellow),
+		segText("今日运行 ", fmt.Sprint(game.RunsToday), gInk),
+		segText("成功率 ", decimalPercent(game.SuccessRate), healthColor(game.SuccessRate)),
+		segText("施工中 ", fmt.Sprint(game.Running), gAmber),
+		segText("最高连击 ", fmt.Sprintf("×%d", game.BestCombo), gYellow),
+	}
+	return core.View{Style: core.Style{JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
+		core.View{TestID: "expand-bottom", Role: core.RoleButton, Label: "展开底栏", OnPress: func(core.PressEvent) { ui.toggleBottom() },
+			Style: panel(999).Merge(core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
+				RowGap: 6, ColumnGap: 18, Padding: core.Symmetric(8, 18), CornerRadius: 999, PointerEvents: core.PointerEventsOn}),
+			Children: items},
+	}}
+}
+
+func segText(label, value string, color core.Color) core.Node {
+	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4}, Children: []core.Node{
+		core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 13, LineHeight: 18}},
+		core.Text{Content: value, Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
+	}}
 }
 
 func hexColor(s string) core.Color {
@@ -777,52 +1072,86 @@ func hexColor(s string) core.Color {
 	return c
 }
 
-func pill(text string, fg, bg core.Color) core.Node {
-	return core.View{Style: core.Style{Padding: core.Symmetric(1, 7), CornerRadius: 6, Background: bg,
-		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{
-		core.Text{Content: text, Style: core.Style{Color: fg, FontSize: 11, FontWeight: core.FontWeightBold}},
-	}}
+func panel(radius core.Points) core.Style {
+	return core.Style{Background: gPanel, BorderWidth: 1, BorderColor: gBorder, CornerRadius: radius,
+		Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)}}}
 }
 
-func bar(pct float32, height core.Points, fg, track core.Color) core.Node {
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 1 {
-		pct = 1
-	}
+func gradientBar(fraction float64, height core.Points, from, to, track core.Color) core.Node {
+	fraction = math.Min(1, math.Max(0, fraction))
 	children := []core.Node{}
-	if pct > 0 {
-		children = append(children, core.View{Style: core.Style{Height: core.Pct(100), Width: core.Pct(pct * 100), CornerRadius: 999, Background: fg}})
+	if fraction > 0 {
+		children = append(children, core.View{Style: core.Style{Height: core.Pct(100), Width: core.Pct(float32(fraction * 100)),
+			CornerRadius: 999, Gradients: []core.Gradient{core.LinearGradient(90, from, to)}}})
 	}
 	return core.View{Style: core.Style{Height: core.Pt(height), CornerRadius: 999, Background: track, Overflow: core.Hidden}, Children: children}
 }
 
-func iconButton(glyph, label string, action func(), testID string) core.Node {
-	return core.View{TestID: testID, Role: core.RoleButton, Label: label, Style: core.Style{Width: core.Pt(26), Height: core.Pt(26), CornerRadius: 8, BorderWidth: 1,
-		BorderColor: gBorder, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-		OnPress: func(core.PressEvent) { action() }, Children: []core.Node{
-			core.Text{Content: glyph, Style: core.Style{Color: gMuted, FontSize: 12}}}}
-}
-
-func ghostButton(testID, label, glyph string, action func(), round bool) core.Node {
-	style := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Height: core.Pt(26),
-		Padding: core.Symmetric(0, 9), BorderWidth: 1, BorderColor: gBorder, CornerRadius: 999}
-	if round {
-		style.Width = core.Pt(40)
-		style.Height = core.Pt(40)
-		style.CornerRadius = 20
-		style.JustifyContent = core.JustifyCenter
+func eventColor(kind string) core.Color {
+	switch kind {
+	case "start":
+		return gAmber
+	case "success":
+		return gGreen
+	case "failure":
+		return gRed
 	}
-	return core.View{TestID: testID, Role: core.RoleButton, Label: label, Style: style, OnPress: func(core.PressEvent) { action() }, Children: []core.Node{
-		core.Text{Content: glyph, Style: core.Style{Color: gMuted, FontSize: 12}},
-		core.Text{Content: label, Style: core.Style{Color: gMuted, FontSize: 12}},
-	}}
+	return gMuted
 }
 
-func panelStyle(radius core.Points) core.Style {
-	return core.Style{Background: gPanel, BorderWidth: 1, BorderColor: gBorder, CornerRadius: radius,
-		ShadowColor: core.RGBA(0x010409, 0.55), ShadowOffset: core.Point{X: 0, Y: 10}, ShadowRadius: 18}
+// liveProgress turns a start event into the fraction of its expected run
+// time that has elapsed. Unknown durations keep the snapshot's value.
+func liveProgress(game Game, event GameEvent, now time.Time) float64 {
+	if event.Kind != "start" {
+		return event.Progress
+	}
+	repo := findRepo(game.Repos, event.Repo)
+	if repo == nil {
+		return event.Progress
+	}
+	for _, flow := range repo.Workflows {
+		if flow.Name != event.Workflow || flow.DurationSec <= 0 {
+			continue
+		}
+		if event.At.IsZero() {
+			return event.Progress
+		}
+		fraction := now.Sub(event.At).Seconds() / float64(flow.DurationSec)
+		return math.Min(1, math.Max(0, fraction))
+	}
+	return event.Progress
+}
+
+func rewardText(game Game, event GameEvent, now time.Time) string {
+	if event.Kind != "start" {
+		return eventReward(event)
+	}
+	fraction := liveProgress(game, event, now)
+	if fraction < 0 {
+		return "—"
+	}
+	return percentText(fraction)
+}
+
+// bossState reports the boss's live hit points while its fix run is active.
+func bossState(game Game, now time.Time) (int, string, float64) {
+	if game.Boss == nil {
+		return 0, "", 0
+	}
+	if game.Boss.FixRun > 0 {
+		for _, event := range game.Events {
+			if event.Kind != "start" || event.RunNumber != game.Boss.FixRun || event.Workflow != game.Boss.Workflow {
+				continue
+			}
+			fraction := liveProgress(game, event, now)
+			if fraction >= 0 {
+				hp := int(math.Max(5, math.Round(100*(1-0.95*fraction))))
+				return hp, fmt.Sprintf("修复 #%d 正在攻击", game.Boss.FixRun), (100 - float64(hp)) / 95
+			}
+		}
+		return game.Boss.HP, fmt.Sprintf("修复 #%d 正在攻击", game.Boss.FixRun), (100 - float64(game.Boss.HP)) / 95
+	}
+	return 100, "已存活 " + fmtSpan(now.Sub(game.Boss.Since)), 0
 }
 
 func gameData(ui *gameUI) Game {
@@ -833,16 +1162,12 @@ func gameData(ui *gameUI) Game {
 	return state.snapshot.Observatory.Game
 }
 
-func findRepo(game Game, id string) *GameRepo {
-	for i := range game.Repos {
-		if game.Repos[i].ID == id {
-			return &game.Repos[i]
-		}
-	}
-	return nil
-}
+func statusColor(status string) core.Color { return repoStatusColor(status) }
 
 func statusOf(repo GameRepo) string {
+	if repo.Status != "" {
+		return repo.Status
+	}
 	if repo.Running > 0 {
 		return "running"
 	}
@@ -855,189 +1180,16 @@ func statusOf(repo GameRepo) string {
 	return "idle"
 }
 
-func statusColor(status string) core.Color {
-	switch status {
-	case "success":
-		return gGreen
-	case "failure":
-		return gRed
-	case "running":
-		return gAmber
-	case "other", "cancelled", "skipped":
-		return gMuted
-	default:
-		return gDim
-	}
-}
-
-func glyph(status string) string {
-	switch status {
-	case "success":
-		return "✓"
-	case "failure":
-		return "✕"
-	case "running":
-		return "◌"
-	default:
-		return "•"
-	}
-}
-
-func conclusionZh(status string) string {
-	switch status {
-	case "success":
-		return "成功"
-	case "failure":
-		return "失败"
-	case "cancelled":
-		return "取消"
-	case "skipped":
-		return "跳过"
-	case "running", "in_progress":
-		return "施工中"
-	default:
-		return "完成"
-	}
-}
-
-func statusZh(status string) string {
-	switch status {
-	case "running":
-		return "施工中"
-	case "failure":
-		return "着火"
-	case "success":
-		return "正常"
-	default:
-		return "待机"
-	}
-}
-
-func streakColor(streak int) core.Color {
-	if streak >= 8 {
-		return gYellow
-	}
-	if streak > 0 {
-		return gGreen
-	}
-	return gMuted
-}
-
-func comboColor(combo int) core.Color {
-	if combo >= 8 {
-		return gYellow
-	}
-	return gMuted
-}
-
-func comboBG(combo int) core.Color {
-	if combo >= 8 {
-		return core.RGBA(0xE3B341, 0.16)
-	}
-	return core.RGBA(0x6E7681, 0.16)
-}
-
-func rateColor(rate float64) core.Color {
-	switch {
-	case rate >= 0.9:
-		return gGreen
-	case rate >= 0.7:
-		return gYellow
-	default:
-		return gRed
-	}
-}
-
-func rankName(level int) string {
-	switch level {
-	case 1:
-		return "见习工"
-	case 2:
-		return "包工头"
-	case 3:
-		return "项目经理"
-	case 4:
-		return "总工程师"
-	case 5:
-		return "首席架构"
-	default:
-		return "传说建造者"
-	}
-}
-
-func fmtDur(seconds int64) string {
-	if seconds <= 0 {
-		return "—"
-	}
-	m, s := seconds/60, seconds%60
-	if m > 0 {
-		return fmt.Sprintf("%dm %02ds", m, s)
-	}
-	return fmt.Sprintf("%ds", s)
-}
-
-func fmtSpan(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	seconds := int64(d.Seconds())
-	if seconds < 60 {
-		return fmt.Sprintf("%d 秒", seconds)
-	}
-	if seconds < 3600 {
-		return fmt.Sprintf("%d 分钟", seconds/60)
-	}
-	return fmt.Sprintf("%d 小时 %d 分", seconds/3600, (seconds%3600)/60)
-}
-
-func fmtAgo(t time.Time) string {
-	if t.IsZero() {
-		return "—"
-	}
-	d := time.Since(t)
-	if d < 45*time.Second {
-		return "刚刚"
-	}
-	if d < time.Hour {
-		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
-	}
-	if d < 24*time.Hour {
-		return fmt.Sprintf("%d 小时前", int(d.Hours()))
-	}
-	return fmt.Sprintf("%d 天前", int(d.Hours()/24))
-}
-
-func fmtClock(t time.Time) string {
-	return t.Format("15:04:05")
-}
-
-func gameClockText(ui *gameUI) string {
-	_ = ui.clock.Get()
-	return fmtClock(time.Now())
-}
-
-func eventAccent(game Game, repo string) core.Color {
-	for _, item := range game.Repos {
-		if item.Name == repo {
-			return hexColor(item.Accent)
-		}
-	}
-	return gMuted
-}
-
-func initialOf(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "?"
-	}
-	return strings.ToUpper(string([]rune(name)[0]))
-}
-
 func maxInt(a, b int) int {
 	if a > b {
 		return a
 	}
 	return b
+}
+
+func gameClockText(ui *gameUI) string {
+	_ = ui.clock.Get()
+	return fmtClock(time.Now())
 }
 
 func gameTheme() *core.Theme {
@@ -1047,7 +1199,7 @@ func gameTheme() *core.Theme {
 		Border: gBorder, Text: gInk, TextMuted: gMuted,
 		Accent: gBlue, AccentHover: gBlue, AccentPressed: gBlue, AccentText: gBg,
 		Danger: gRed, Warning: gAmber, Success: gGreen,
-		Selection: core.RGBA(0x4493F8, 0.25), Focus: gBlue, Scrollbar: gBorder,
+		Selection: core.RGBA(0x4493F8, 0.25), Focus: gAmber, Scrollbar: gBorder,
 		Colors: map[string]core.Color{
 			"line": gLine, "track": gTrack, "knob": gInk, "accentFill": gBlue,
 			"inset": gSurface, "raised": gPanel, "field": gSurface, "fieldBorder": gBorder,

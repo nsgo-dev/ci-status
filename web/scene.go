@@ -1,12 +1,35 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
+
+const (
+	isoA = 0.70710678 // cos(45°), the camera azimuth
+	isoB = 0.39930718 // sin(45°) · sin(camera elevation)
+	isoC = 0.82533561 // cos(camera elevation)
+
+	gridCols = 25
+	gridRows = 15
+)
+
+// buildingPositions are the grid cells of the eight construction sites. The
+// order follows the repository order, so the first repository takes the
+// left plot.
+var buildingPositions = [8][2]int{
+	{3, 3}, {8, 1}, {17, 1}, {22, 4}, {21, 11}, {15, 13}, {8, 13}, {3, 10},
+}
+
+var accentColors = []core.Color{
+	core.RGB(0x4493F8), core.RGB(0xAB7DF8), core.RGB(0xF778BA), core.RGB(0xE3B341),
+	core.RGB(0x3FB950), core.RGB(0xDB6D28), core.RGB(0x56D4DD), core.RGB(0x8B949E),
+}
 
 type cityHit struct {
 	id     string
@@ -19,15 +42,20 @@ type cityScene struct {
 	hits []cityHit
 }
 
-// cityCanvas draws the isometric construction site behind the HUD.
-func cityCanvas(ui *gameUI) core.Node {
-	scene := &cityScene{}
+// cityCanvas draws the isometric construction site. On wide layouts the
+// canvas fills the window and the site is fitted between the side panels; on
+// narrow layouts the canvas lives inside the scrolling column.
+func cityCanvas(ui *gameUI, embedded bool) core.Node {
+	if ui.scene == nil {
+		ui.scene = &cityScene{}
+	}
+	scene := ui.scene
 	return core.Canvas{TestID: "city-scene", Label: "CI 建造场景：每栋楼是一个仓库，地面是近 7 天运行热力图",
-		Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
+		Style: core.Style{Position: core.Absolute, ZIndex: 0, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
 			Width: core.Pct(100), Height: core.Pct(100)},
 		Draw: func(d *core.Drawing, size core.Size) {
 			game := gameData(ui)
-			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get())
+			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), embedded, ui.hud.Get())
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -38,22 +66,45 @@ func cityCanvas(ui *gameUI) core.Node {
 			defer scene.mu.Unlock()
 			for _, hit := range scene.hits {
 				if x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1 {
-					ui.selected.Set(hit.id)
+					if ui.selected.Get() == hit.id {
+						ui.selected.Set("")
+					} else {
+						ui.selected.Set(hit.id)
+					}
 					return
 				}
 			}
+			ui.selected.Set("")
 		}}
 }
 
-type building struct {
-	repo   GameRepo
-	cx, cy float32
-	w, dep float32
-	h      float32
-	index  int
+// iso projects world coordinates onto the canvas with the design's orthographic
+// camera: 45° azimuth, 0.6 rad elevation.
+type iso struct {
+	s      float32 // screen pixels per world unit
+	ox, oy float32
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int) []cityHit {
+func (p iso) point(x, y, z float32) (float32, float32) {
+	return p.ox + (x-z)*isoA*p.s, p.oy + (x+z)*isoB*p.s - y*isoC*p.s
+}
+
+// cityViewport returns the rectangle the site is fitted into.
+func cityViewport(w, h float32, embedded, hud bool) (x, y, vw, vh float32) {
+	if embedded {
+		return 0, 0, w, h - 64
+	}
+	if !hud {
+		return 0, 0, w, h - 50
+	}
+	sideL, sideR := float32(302), float32(352)
+	if w <= 1180 {
+		sideL, sideR = 250, 210
+	}
+	return 20 + sideL + 14, 135, w - 40 - sideL - sideR - 28, h - 315 - 40
+}
+
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, embedded, hud bool) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -61,45 +112,1243 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	d.SetFillColor(gBg)
 	d.FillRect(0, 0, w, h)
 
-	// Cool rim light behind the skyline.
-	glow := core.CanvasRadial(w*0.5, h*0.54, 20, w*0.5, h*0.54, w*0.62,
-		core.GradientStop{Offset: 0, Color: core.RGBA(0x1F6FEB, 0.10)},
-		core.GradientStop{Offset: 0.55, Color: core.RGBA(0x0D1117, 0)},
-		core.GradientStop{Offset: 1, Color: core.RGBA(0x0D1117, 0)})
-	d.SetFillGradient(glow)
-	d.FillRect(0, 0, w, h)
-
-	drawHeatGround(d, w, h, game)
-
-	// Headquarters sits behind the sites.
-	hqX, hqY := w*0.5, h*0.40
-	drawTower(d, hqX, hqY, 80, 40, 100, gGreenD, gGreen, gGreenDD, game.Initials, "总部", 0)
-
-	repos := sceneRepos(game, selected)
-	positions := [][2]float32{
-		{0.300, 0.545}, {0.405, 0.510}, {0.595, 0.510}, {0.700, 0.545},
-		{0.300, 0.705}, {0.405, 0.735}, {0.595, 0.735}, {0.700, 0.705},
+	vx, vy, vw, vh := cityViewport(w, h, embedded, hud)
+	if vw <= 80 || vh <= 80 {
+		return nil
 	}
-	buildings := make([]building, 0, len(repos))
-	for i, repo := range repos {
-		pos := positions[i%len(positions)]
-		buildings = append(buildings, building{
-			repo: repo, cx: w * pos[0], cy: h * pos[1],
-			w: 58, dep: 28, h: 36 + float32(repo.Level)*10, index: i,
-		})
+	s := vw / 31
+	if f := vh / 18.5; f < s {
+		s = f
 	}
-	sort.SliceStable(buildings, func(i, j int) bool { return buildings[i].cy < buildings[j].cy })
+	if s <= 0 {
+		return nil
+	}
+	centerY := vy + vh/2
+	if embedded {
+		centerY = vy + h*0.54
+	}
+	p := iso{s: s, ox: vx + vw/2, oy: centerY + isoC*0.6*s}
+	t := float32(anim) * 0.25
+	focusMode := !embedded && selected != ""
+	// A focused site zooms in and keeps clear of the detail card below.
+	if focusMode {
+		for i, repo := range sceneRepos(game, selected) {
+			if repo.ID != selected {
+				continue
+			}
+			pos := buildingPositions[i%len(buildingPositions)]
+			bx, bz := float32(pos[0]-12), float32(pos[1]-7)
+			s *= 1.85
+			tx, ty := vx+vw/2, vy+(vh-280)/2
+			p = iso{s: s, ox: tx - (bx-bz)*isoA*s, oy: ty - ((bx+bz)*isoB*s - 1.6*isoC*s)}
+			break
+		}
+	}
 
-	hits := make([]cityHit, 0, len(buildings))
-	for _, b := range buildings {
-		drawBuilding(d, b, selected == b.repo.ID, anim)
-		hits = append(hits, cityHit{id: b.repo.ID,
-			x0: b.cx - b.w*0.9, x1: b.cx + b.w*0.9,
-			y0: b.cy - b.h - 70, y1: b.cy + b.dep})
+	if focusMode {
+		d.Save()
+		d.BeginPath()
+		d.Rect(vx, vy, vw, vh)
+		d.Clip()
+	}
+	drawSky(d, p, vx, vy, vw, vh)
+	drawSlab(d, p)
+
+	grid := buildGrid(game)
+	drawTiles(d, p, grid)
+
+	props := cityProps(game, selected)
+	sort.SliceStable(props, func(i, j int) bool { return props[i].depth < props[j].depth })
+	tags := make([]cityTag, 0, 10)
+	hits := make([]cityHit, 0, 8)
+	for _, item := range props {
+		switch {
+		case item.tree != nil:
+			drawTree(d, p, *item.tree, grid, t)
+		case item.lamp != nil:
+			drawLamp(d, p, *item.lamp)
+		case item.hq:
+			drawHQ(d, p, game)
+			tags = append(tags, cityTag{x: tagPoint(p, 0, 6.62, 0), kind: tagHQ, name: game.Org})
+		case item.building != nil:
+			b := item.building
+			drawBuilding(d, p, *b, game, selected == b.repo.ID, t)
+			tags = append(tags, cityTag{x: tagPoint(p, b.bx, b.height+1.92, b.bz), kind: tagRepo, repo: b.repo, name: b.repo.Name, level: b.floors})
+			hits = append(hits, buildingHit(p, *b))
+			if game.Boss != nil && matchesBoss(game.Boss, b.repo) {
+				drawBoss(d, p, *b, game.Boss, t)
+				bossHP, _, _ := bossState(game, time.Now())
+				tags = append(tags, cityTag{x: tagPoint(p, b.bx, 0.22+b.height+4.2, b.bz), kind: tagBoss, name: game.Boss.Name, hp: bossHP})
+			}
+		case item.worker != nil:
+			drawWorker(d, p, *item.worker, t)
+		}
+	}
+	drawVignette(d, w, h)
+	sort.SliceStable(tags, func(i, j int) bool { return tags[i].x.Y < tags[j].x.Y })
+	for _, tag := range tags {
+		drawTag(d, p, tag)
+	}
+	if focusMode {
+		d.Restore()
 	}
 	return hits
 }
 
+/* ---------- props and depth order ---------- */
+
+type cityProp struct {
+	depth    float32
+	tree     *treeSpot
+	lamp     *lampSpot
+	hq       bool
+	building *cityBuilding
+	worker   *workerSpot
+}
+
+type treeSpot struct {
+	x, z  float32
+	scale float32
+	color int
+}
+
+type lampSpot struct {
+	x, z float32
+}
+
+type workerSpot struct {
+	x, z  float32
+	index int
+}
+
+type cityBuilding struct {
+	repo    GameRepo
+	index   int
+	bx, bz  float32
+	depth   float32
+	floors  int
+	height  float32
+	accent  core.Color
+	flip    bool
+	running bool
+	queued  bool
+	failed  bool
+}
+
+func cityProps(game Game, selected string) []cityProp {
+	props := make([]cityProp, 0, 80)
+	props = append(props, cityProp{hq: true, depth: 0})
+	repos := sceneRepos(game, selected)
+	for i, repo := range repos {
+		pos := buildingPositions[i%len(buildingPositions)]
+		floors := repo.Level
+		if floors < 1 {
+			floors = 1
+		}
+		if floors > 6 {
+			floors = 6
+		}
+		accent := hexColor(repo.Accent)
+		if repo.Accent == "" {
+			accent = accentColors[i%len(accentColors)]
+		}
+		status := repo.Status
+		b := &cityBuilding{
+			repo: repo, index: i, bx: float32(pos[0] - 12), bz: float32(pos[1] - 7),
+			depth: float32(pos[0]+pos[1]-19) + 0.1, floors: floors, height: 0.3 + float32(floors)*0.85,
+			accent: accent, flip: pos[1] > 7, running: status == "running", queued: status == "queued",
+			failed: status == "failure",
+		}
+		props = append(props, cityProp{building: b, depth: b.depth})
+		if b.running {
+			props = append(props, cityProp{worker: &workerSpot{x: b.bx + 0.55, z: b.bz + 2.05, index: i}, depth: b.depth + 1.9})
+			if repo.Running > 1 {
+				props = append(props, cityProp{worker: &workerSpot{x: b.bx - 1.15, z: b.bz + 1.35, index: i}, depth: b.depth + 1.2})
+			}
+		}
+	}
+	// Trees on quiet tiles, chosen by a fixed hash so they never flicker.
+	for idx := 0; idx < gridCols*gridRows; idx++ {
+		c, r := idx%gridCols, idx/gridCols
+		if c == 12 && r == 7 {
+			continue
+		}
+		if hash01(idx) >= 0.18 {
+			continue
+		}
+		if onSite(c, r) {
+			continue
+		}
+		props = append(props, cityProp{
+			tree: &treeSpot{x: float32(c-12) + (hash01(idx+7)-0.5)*0.3,
+				z:     float32(r-7) + (hash01(idx+13)-0.5)*0.3,
+				scale: 0.8 + hash01(idx+3)*0.5, color: idx % 4},
+			depth: float32(c+r-19) + 0.2,
+		})
+	}
+	for _, spot := range [][3]float32{
+		{1, 7, 0.44}, {4, 7, -0.44}, {7, 7, 0.44}, {17, 7, -0.44}, {20, 7, 0.44}, {23, 7, -0.44},
+		{12, 1, 0.44}, {12, 3, -0.44}, {12, 11, 0.44}, {12, 13, -0.44},
+	} {
+		x, z := spot[0]-12, spot[1]-7
+		if spot[1] == 7 {
+			z += spot[2]
+		} else {
+			x += spot[2]
+		}
+		props = append(props, cityProp{lamp: &lampSpot{x: x, z: z}, depth: x + z})
+	}
+	return props
+}
+
+func matchesBoss(boss *GameBoss, repo GameRepo) bool {
+	return boss.Repo == repo.Name || boss.Repo == repo.ID || boss.Repo == repo.FullName
+}
+
+// onSite reports whether a tile belongs to a site, the HQ block, a road or a
+// tree-free plot.
+func onSite(c, r int) bool {
+	if c == 12 || r == 7 {
+		return true
+	}
+	if c >= 10 && c <= 14 && r >= 5 && r <= 9 {
+		return true
+	}
+	for _, pos := range buildingPositions {
+		if c >= pos[0]-1 && c <= pos[0]+1 && r >= pos[1]-1 && r <= pos[1]+1 {
+			return true
+		}
+	}
+	return false
+}
+
+/* ---------- ground ---------- */
+
+type groundGrid struct {
+	kind [gridCols * gridRows]int
+	lv   [gridCols * gridRows]int
+}
+
+func buildGrid(game Game) groundGrid {
+	var g groundGrid
+	mark := func(c, r, k int) {
+		if c < 0 || c >= gridCols || r < 0 || r >= gridRows {
+			return
+		}
+		if k > g.kind[r*gridCols+c] {
+			g.kind[r*gridCols+c] = k
+		}
+	}
+	for c := 0; c < gridCols; c++ {
+		mark(c, 7, 2)
+	}
+	for r := 0; r < gridRows; r++ {
+		mark(12, r, 2)
+	}
+	for _, pos := range buildingPositions {
+		bc, br := pos[0], pos[1]
+		door := br + 2
+		if br >= 7 {
+			door = br - 2
+		}
+		lo, hi := 7, door
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		for r := lo; r <= hi; r++ {
+			mark(bc, r, 2)
+		}
+		for dc := -1; dc <= 1; dc++ {
+			for dr := -1; dr <= 1; dr++ {
+				mark(bc+dc, br+dr, 3)
+			}
+		}
+	}
+	for c := 10; c <= 14; c++ {
+		for r := 5; r <= 9; r++ {
+			mark(c, r, 3)
+		}
+	}
+	for idx := 0; idx < gridCols*gridRows; idx++ {
+		if g.kind[idx] != 0 {
+			continue
+		}
+		h := idx % 168
+		day, hour := h/24, h%24
+		if day < len(game.Heat) && hour < len(game.Heat[day]) {
+			g.lv[idx] = heatLevel(game.Heat[day][hour])
+		}
+	}
+	return g
+}
+
+// heatLevel maps an hourly run count to the five ground shades of the design.
+func heatLevel(v int) int {
+	switch {
+	case v <= 0:
+		return 0
+	case v < 4:
+		return 1
+	case v < 8:
+		return 2
+	case v < 11:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func drawSky(d *core.Drawing, p iso, vx, vy, vw, vh float32) {
+	radius := vw
+	if vh > radius {
+		radius = vh
+	}
+	radius *= 0.75
+	drawGlow(d, vx+vw*0.5, vy+vh*0.5, radius, core.RGB(0x1F6FEB), 0.10)
+	drawGlow(d, vx+vw*0.5, vy+vh*0.58, radius*0.6, core.RGB(0x238636), 0.06)
+}
+
+func drawSlab(d *core.Drawing, p iso) {
+	hx, hz := float32(13.2), float32(8.2)
+	top := [][2]float32{
+		proj(p, -hx, 0.04, -hz), proj(p, hx, 0.04, -hz), proj(p, hx, 0.04, hz), proj(p, -hx, 0.04, hz),
+	}
+	poly(d, top, core.RGB(0x161B22))
+	d.SetStrokeColor(core.RGB(0x3A414A))
+	d.SetLineWidth(2)
+	strokePoly(d, top)
+	right := [][2]float32{
+		proj(p, hx, 0.04, -hz), proj(p, hx, -1.36, -hz), proj(p, hx, -1.36, hz), proj(p, hx, 0.04, hz),
+	}
+	poly(d, right, core.RGB(0x1A2028))
+	front := [][2]float32{
+		proj(p, -hx, 0.04, hz), proj(p, -hx, -1.36, hz), proj(p, hx, -1.36, hz), proj(p, hx, 0.04, hz),
+	}
+	poly(d, front, core.RGB(0x141A21))
+	base := [][2]float32{
+		proj(p, -hx, -1.36, hz), proj(p, hx, -1.36, hz), proj(p, hx, -1.36, -hz), proj(p, -hx, -1.36, -hz),
+	}
+	d.SetStrokeColor(core.RGB(0x21262D))
+	strokePoly(d, base)
+}
+
+func drawTiles(d *core.Drawing, p iso, g groundGrid) {
+	leaf := [5]core.Color{
+		core.RGB(0x1F262E), core.RGB(0x0E4429), core.RGB(0x006D32), core.RGB(0x26A641), core.RGB(0x39D353),
+	}
+	for sum := 0; sum <= gridCols+gridRows-2; sum++ {
+		for c := 0; c < gridCols; c++ {
+			r := sum - c
+			if r < 0 || r >= gridRows {
+				continue
+			}
+			idx := r*gridCols + c
+			top := leaf[g.lv[idx]]
+			switch g.kind[idx] {
+			case 2:
+				top = core.RGB(0x3A414A)
+			case 3:
+				top = core.RGB(0x262C34)
+			}
+			hgt := float32(0.22)
+			if g.kind[idx] == 0 {
+				hgt += float32(g.lv[idx]) * 0.2
+			}
+			drawBox(d, p, float32(c-12), 0, float32(r-7), 0.92, hgt, 0.92,
+				top, shade(top, 0.62), shade(top, 0.42))
+			if g.kind[idx] == 2 {
+				drawRoadDash(d, p, c, r, hgt)
+			}
+		}
+	}
+}
+
+func drawRoadDash(d *core.Drawing, p iso, c, r int, hgt float32) {
+	col := core.RGB(0x6E7681)
+	if r == 7 && c != 12 {
+		drawBox(d, p, float32(c-12), hgt, float32(r-7), 0.34, 0.02, 0.06, col, shade(col, 0.8), shade(col, 0.7))
+		return
+	}
+	drawBox(d, p, float32(c-12), hgt, float32(r-7), 0.06, 0.02, 0.34, col, shade(col, 0.8), shade(col, 0.7))
+}
+
+func drawTree(d *core.Drawing, p iso, tree treeSpot, g groundGrid, t float32) {
+	c := int(tree.x + 12)
+	r := int(tree.z + 7)
+	if c < 0 || c >= gridCols || r < 0 || r >= gridRows {
+		return
+	}
+	base := float32(0.22)
+	if g.kind[r*gridCols+c] == 0 {
+		base += float32(g.lv[r*gridCols+c]) * 0.2
+	}
+	scale := tree.scale
+	drawBox(d, p, tree.x, base, tree.z, 0.1*scale, 0.32*scale, 0.1*scale,
+		core.RGB(0x7A5432), core.RGB(0x6E4B2A), core.RGB(0x5C3E23))
+	greens := [4]core.Color{core.RGB(0x238636), core.RGB(0x1A7F37), core.RGB(0x2EA043), core.RGB(0x216E39)}
+	col := greens[tree.color%4]
+	cx, cy := p.point(tree.x, base+0.5*scale, tree.z)
+	rw := 0.3 * scale * p.s
+	rh := 0.25 * scale * p.s
+	pts := [][2]float32{
+		{cx, cy - rh*1.35}, {cx + rw*0.72, cy - rh*0.9}, {cx + rw, cy},
+		{cx + rw*0.7, cy + rh*0.75}, {cx, cy + rh*1.05}, {cx - rw*0.7, cy + rh*0.75},
+		{cx - rw, cy}, {cx - rw*0.72, cy - rh*0.9},
+	}
+	poly(d, pts, shade(col, 0.92))
+	poly(d, [][2]float32{pts[0], pts[1], pts[2], pts[3], pts[4], {cx, cy + rh*0.2}}, shade(col, 0.7))
+	poly(d, [][2]float32{pts[0], pts[7], pts[6], pts[5], pts[4], {cx, cy + rh*0.2}}, col)
+}
+
+func drawLamp(d *core.Drawing, p iso, lamp lampSpot) {
+	base := float32(0.22)
+	drawBox(d, p, lamp.x, base, lamp.z, 0.05, 0.8, 0.05,
+		core.RGB(0x484F58), core.RGB(0x484F58), core.RGB(0x30363D))
+	hx, hy := p.point(lamp.x, base+0.83, lamp.z)
+	drawGlow(d, hx, hy, 16*p.s/23, core.RGB(0xFFD58A), 0.45)
+	drawBox(d, p, lamp.x, base+0.78, lamp.z, 0.14, 0.07, 0.14,
+		core.RGB(0xFFD58A), core.RGB(0xE3B341), core.RGB(0xD29922))
+}
+
+/* ---------- headquarters ---------- */
+
+func drawHQ(d *core.Drawing, p iso, game Game) {
+	base := float32(0.22)
+	blue := gBlue
+	drawBox(d, p, 0, base, 0, 4.4, 0.35, 4.4,
+		core.RGB(0x2E343C), core.RGB(0x21262D), core.RGB(0x1B2028))
+	drawBox(d, p, 0, base+0.33, 0, 4.5, 0.07, 4.5,
+		core.RGB(0x8CC4FF), blue, core.RGB(0x2D6CDF))
+	drawBox(d, p, 0, base+0.4, 0, 3.0, 2.2, 3.0,
+		core.RGB(0x474F59), core.RGB(0x3A414A), core.RGB(0x2E343C))
+	drawBox(d, p, 0, base+2.55, 0, 3.12, 0.1, 3.12,
+		core.RGB(0x565E68), core.RGB(0x484F58), core.RGB(0x3A414A))
+	drawBox(d, p, 0, base+2.65, 0, 1.6, 1.3, 1.6,
+		core.RGB(0x474F59), core.RGB(0x3A414A), core.RGB(0x2E343C))
+	drawBox(d, p, 0, base+3.93, 0, 1.72, 0.08, 1.72,
+		core.RGB(0x6CB0FF), blue, core.RGB(0x2D6CDF))
+
+	win := core.RGB(0x79B8FF)
+	for floor := 0; floor < 3; floor++ {
+		y := base + 0.85 + float32(floor)*0.75
+		for _, wx := range []float32{-0.88, 0, 0.88} {
+			if floor == 0 && wx == 0 {
+				continue
+			}
+			faceQuad(d, p, wx-0.3, y-0.29, wx+0.3, y+0.29, 1.51, true, alphaColor(win, 0.35))
+			faceQuad(d, p, wx-0.23, y-0.22, wx+0.23, y+0.22, 1.52, true, win)
+		}
+		for _, wz := range []float32{-0.88, 0, 0.88} {
+			faceQuad(d, p, wz-0.3, y-0.29, wz+0.3, y+0.29, 1.51, false, alphaColor(win, 0.3))
+			faceQuad(d, p, wz-0.23, y-0.22, wz+0.23, y+0.22, 1.52, false, shade(win, 0.92))
+		}
+	}
+	for _, wx := range []float32{-0.42, 0.42} {
+		faceQuad(d, p, wx-0.19, base+3.0, wx+0.19, base+3.6, 0.81, true, alphaColor(win, 0.35))
+		faceQuad(d, p, wx-0.16, base+3.03, wx+0.16, base+3.57, 0.815, true, win)
+	}
+	faceQuad(d, p, -0.35, base+0.4, 0.35, base+1.3, 1.53, true, blue)
+	faceQuad(d, p, -0.28, base+0.45, 0.28, base+1.22, 1.55, true, core.RGB(0x0D1117))
+	drawBox(d, p, 0, base+1.3, 1.6, 1.1, 0.06, 0.42, blue, shade(blue, 0.8), shade(blue, 0.65))
+
+	drawGlow(d, p.ox, p.oy-isoC*0.4*p.s, 3.4*p.s, blue, 0.16)
+	cx, cy := p.point(0, base+5.1, 0)
+	r := 1.15 * p.s
+	drawGlow(d, cx, cy, r*5.6, blue, 0.5)
+	drawGlow(d, cx, cy, r*2.2, core.RGB(0x9BCBFF), 0.3)
+	beamTop := cy - 3.2*r
+	poly(d, [][2]float32{{cx - r*0.25, beamTop}, {cx + r*0.25, beamTop}, {cx + r*0.6, cy}, {cx - r*0.6, cy}},
+		core.RGBA(0x4493F8, 0.10))
+	topY := cy - isoC*r
+	botY := cy + isoC*r
+	ex := isoA * r
+	ey := isoB * r
+	poly(d, [][2]float32{{cx, topY}, {cx + ex, cy}, {cx, cy + ey}, {cx - ex, cy}}, core.RGB(0xA8D4FF))
+	poly(d, [][2]float32{{cx, topY}, {cx - ex, cy}, {cx, cy - ey}, {cx + ex, cy}}, core.RGB(0x79B8FF))
+	poly(d, [][2]float32{{cx, botY}, {cx + ex, cy}, {cx, cy + ey}, {cx - ex, cy}}, core.RGB(0x1F6FEB))
+	poly(d, [][2]float32{{cx, cy - ey*0.55}, {cx + ex*0.45, cy}, {cx, cy + ey*0.3}, {cx - ex*0.45, cy}}, core.RGB(0xD6EAFF))
+	d.SetStrokeColor(core.RGBA(0x9BCBFF, 0.95))
+	d.SetLineWidth(2.2)
+	d.BeginPath()
+	d.Ellipse(cx, cy, 1.5*isoA*p.s, 1.5*isoB*p.s)
+	d.Stroke()
+	d.SetStrokeColor(core.RGBA(0x4493F8, 0.5))
+	d.SetLineWidth(1.5)
+	d.BeginPath()
+	d.Ellipse(cx, cy+3, 1.15*isoA*p.s, 1.15*isoB*p.s)
+	d.Stroke()
+}
+
+/* ---------- construction sites ---------- */
+
+func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bool, t float32) {
+	base := float32(0.22)
+	accent := b.accent
+	if selected {
+		cx, cy := p.point(b.bx, base+0.05, b.bz)
+		d.SetStrokeColor(accent)
+		d.SetLineWidth(2)
+		d.BeginPath()
+		d.Ellipse(cx, cy, 2.0*isoA*p.s, 2.0*isoB*p.s)
+		d.Stroke()
+	}
+
+	// Accent light spilling out of the site.
+	bx0, by0 := p.point(b.bx, base, b.bz)
+	drawGlow(d, bx0, by0, 2.6*p.s, accent, 0.10)
+
+	// Soft shadow cast away from the sun.
+	shadow := [][2]float32{
+		proj(p, b.bx-1.9, 0.24, b.bz-1.9), proj(p, b.bx+1.3, 0.24, b.bz-1.9),
+		proj(p, b.bx+1.3, 0.24, b.bz+1.3), proj(p, b.bx-1.9, 0.24, b.bz+1.3),
+	}
+	poly(d, shadow, core.RGBA(0x010409, 0.28))
+
+	drawFenceBack(d, p, b)
+	drawBox(d, p, b.bx, base, b.bz, 2.7, 0.25, 2.7,
+		core.RGB(0x262C34), core.RGB(0x21262D), core.RGB(0x1B2028))
+	drawBox(d, p, b.bx, base+0.25, b.bz, 2.76, 0.08, 2.76,
+		shade(accent, 0.95), accent, shade(accent, 0.62))
+
+	status := b.repo.Status
+	win := statusWindowColor(status)
+	for floor := 0; floor < b.floors; floor++ {
+		y0 := base + 0.3 + float32(floor)*0.85
+		body := core.RGB(0x333A44)
+		if floor%2 == 1 {
+			body = core.RGB(0x3A414A)
+		}
+		drawBox(d, p, b.bx, y0, b.bz, 1.9, 0.79, 1.9,
+			shade(body, 1.2), shade(body, 1.02), shade(body, 0.82))
+		drawBox(d, p, b.bx, y0+0.79, b.bz, 2.0, 0.06, 2.0,
+			core.RGB(0x6E7681), core.RGB(0x565E68), core.RGB(0x3A414A))
+		winY := y0 + 0.42
+		for _, wx := range []float32{-0.55, 0, 0.55} {
+			if floor == 0 && wx == 0 {
+				continue
+			}
+			faceQuad(d, p, b.bx+wx-0.21, winY-0.24, b.bx+wx+0.21, winY+0.24, b.bz+0.955, true, alphaColor(win, 0.42))
+			faceQuad(d, p, b.bx+wx-0.16, winY-0.19, b.bx+wx+0.16, winY+0.19, b.bz+0.96, true, win)
+		}
+		for _, wz := range []float32{-0.55, 0, 0.55} {
+			faceQuad(d, p, b.bz+wz-0.21, winY-0.24, b.bz+wz+0.21, winY+0.24, b.bx+0.955, false, alphaColor(win, 0.36))
+			faceQuad(d, p, b.bz+wz-0.16, winY-0.19, b.bz+wz+0.16, winY+0.19, b.bx+0.96, false, shade(win, 0.9))
+		}
+		if floor == 0 {
+			doorZ := b.bz + 0.955
+			if b.flip {
+				doorZ = b.bz - 0.955
+			}
+			faceQuad(d, p, b.bx-0.25, y0+0.02, b.bx+0.25, y0+0.64, doorZ, true, accent)
+			faceQuad(d, p, b.bx-0.19, y0+0.07, b.bx+0.19, y0+0.58, doorZ, true, core.RGB(0x0D1117))
+		}
+	}
+
+	h := b.height
+	drawBox(d, p, b.bx, base+h, b.bz, 2.02, 0.2, 2.02,
+		shade(accent, 1.0), accent, shade(accent, 0.62))
+	drawBox(d, p, b.bx, base+h+0.16, b.bz, 1.7, 0.06, 1.7,
+		core.RGB(0x2A3038), core.RGB(0x21262D), core.RGB(0x1B2028))
+	drawBox(d, p, b.bx-0.45, base+h+0.22, b.bz-0.4, 0.46, 0.28, 0.36,
+		core.RGB(0x9AA1A9), core.RGB(0x8B949E), core.RGB(0x6E7681))
+	drawBox(d, p, b.bx-0.45, base+h+0.5, b.bz-0.4, 0.2, 0.03, 0.2,
+		core.RGB(0x565E68), core.RGB(0x484F58), core.RGB(0x30363D))
+	drawBox(d, p, b.bx+0.55, base+h+0.22, b.bz-0.55, 0.04, 0.9, 0.04,
+		core.RGB(0xC9D1D9), core.RGB(0xB1BAC4), core.RGB(0x8B949E))
+	ax, ay := p.point(b.bx+0.55, base+h+1.15, b.bz-0.55)
+	d.SetFillColor(gRed)
+	d.BeginPath()
+	d.Arc(ax, ay, 2.2, 0, 6.2832, false)
+	d.Fill()
+
+	// Flag pole and pennant, coloured by the latest result.
+	px := b.bx - 0.6
+	pz := b.bz + 0.6
+	if b.flip {
+		px, pz = b.bx+0.6, b.bz-0.6
+	}
+	drawBox(d, p, px, base+h+0.16, pz, 0.05, 1.2, 0.05,
+		core.RGB(0xC9D1D9), core.RGB(0xC9D1D9), core.RGB(0x8B949E))
+	fx, fy := p.point(px, base+h+1.2, pz)
+	poly(d, [][2]float32{{fx, fy}, {fx + 13, fy + 2.5}, {fx + 1, fy + 8}}, statusColor(status))
+
+	if b.queued || b.running {
+		drawCones(d, p, b, base)
+	}
+	if b.running {
+		drawScaffold(d, p, b, base, t)
+		drawGhost(d, p, b, base, game)
+		drawCrane(d, p, b, base, t)
+	}
+	if b.failed {
+		drawFire(d, p, b, base, t)
+	}
+	drawFenceFront(d, p, b)
+}
+
+func statusWindowColor(status string) core.Color {
+	switch status {
+	case "failure":
+		return core.RGB(0xFF7B72)
+	case "running", "queued":
+		return core.RGB(0xF0C674)
+	case "success":
+		return core.RGB(0x56D364)
+	default:
+		return core.RGB(0x8B949E)
+	}
+}
+
+func drawFenceBack(d *core.Drawing, p iso, b cityBuilding) {
+	f := float32(1.47)
+	base := float32(0.22)
+	rail := core.RGB(0xDB6D28)
+	post := core.RGB(0xB1BAC4)
+	fenceRun(d, p, b, -f, -f, f, -f, base, rail, post)
+	fenceRun(d, p, b, -f, -f, -f, f, base, rail, post)
+}
+
+func drawFenceFront(d *core.Drawing, p iso, b cityBuilding) {
+	f := float32(1.47)
+	base := float32(0.22)
+	rail := core.RGB(0xDB6D28)
+	post := core.RGB(0xB1BAC4)
+	// The gate faces the main road.
+	fenceRun(d, p, b, f, -f, f, f, base, rail, post)
+	if b.flip {
+		fenceRun(d, p, b, -f, -f, -0.98, -f, base, rail, post)
+		fenceRun(d, p, b, 0.98, -f, f, -f, base, rail, post)
+		return
+	}
+	fenceRun(d, p, b, -f, f, -0.98, f, base, rail, post)
+	fenceRun(d, p, b, 0.98, f, f, f, base, rail, post)
+}
+
+func fenceRun(d *core.Drawing, p iso, b cityBuilding, x0, z0, x1, z1, base float32, rail, post core.Color) {
+	d.SetStrokeColor(rail)
+	d.SetLineWidth(2.2)
+	for _, y := range []float32{0.16, 0.34} {
+		ax, ay := p.point(b.bx+x0, base+y, b.bz+z0)
+		bx, by := p.point(b.bx+x1, base+y, b.bz+z1)
+		d.BeginPath()
+		d.MoveTo(ax, ay)
+		d.LineTo(bx, by)
+		d.Stroke()
+	}
+	d.SetStrokeColor(post)
+	d.SetLineWidth(1.7)
+	n := int(max32(abs32(x1-x0), abs32(z1-z0))/0.74) + 1
+	if n < 2 {
+		n = 2
+	}
+	for i := 0; i < n; i++ {
+		t := float32(i) / float32(n-1)
+		x := b.bx + x0 + (x1-x0)*t
+		z := b.bz + z0 + (z1-z0)*t
+		ax, ay := p.point(x, base+0.05, z)
+		tx, ty := p.point(x, base+0.44, z)
+		d.BeginPath()
+		d.MoveTo(ax, ay)
+		d.LineTo(tx, ty)
+		d.Stroke()
+	}
+}
+
+func drawCones(d *core.Drawing, p iso, b cityBuilding, base float32) {
+	for _, side := range []float32{-0.72, 0.72} {
+		x := b.bx + side
+		z := b.bz + 1.75
+		if b.flip {
+			z = b.bz - 1.75
+		}
+		x0, y0 := p.point(x, base+0.3, z)
+		x1, y1 := p.point(x, base+0.6, z)
+		poly(d, [][2]float32{{x1, y1}, {x0 + 4, y0}, {x0 - 4, y0}}, core.RGB(0xF0883E))
+		d.SetFillColor(core.RGB(0xF0F6FC))
+		d.FillRect(x0-3, y0-4, 6, 2)
+	}
+}
+
+func drawScaffold(d *core.Drawing, p iso, b cityBuilding, base, t float32) {
+	half := float32(1.18)
+	top := base + b.height + 0.4
+	d.SetStrokeColor(core.RGBA(0xD29922, 0.8))
+	d.SetLineWidth(1)
+	corners := [][2]float32{{-half, -half}, {half, -half}, {half, half}, {-half, half}}
+	for _, c := range corners {
+		ax, ay := p.point(b.bx+c[0], base+0.3, b.bz+c[1])
+		bx, by := p.point(b.bx+c[0], top, b.bz+c[1])
+		d.BeginPath()
+		d.MoveTo(ax, ay)
+		d.LineTo(bx, by)
+		d.Stroke()
+	}
+	for y := base + 0.3; y <= top+0.01; y += 0.85 {
+		for i := 0; i < 4; i++ {
+			a, c := corners[i], corners[(i+1)%4]
+			ax, ay := p.point(b.bx+a[0], y, b.bz+a[1])
+			bx, by := p.point(b.bx+c[0], y, b.bz+c[1])
+			d.BeginPath()
+			d.MoveTo(ax, ay)
+			d.LineTo(bx, by)
+			d.Stroke()
+		}
+	}
+}
+
+func drawGhost(d *core.Drawing, p iso, b cityBuilding, base float32, game Game) {
+	progress := repoProgress(b.repo)
+	if progress <= 0 {
+		progress = 0.35
+	}
+	y := base + b.height + 0.16
+	hgt := float32(0.8 * progress)
+	alpha := float32(0.22)
+	drawBoxAlpha(d, p, b.bx, y, b.bz, 1.9, hgt, 1.9,
+		core.RGBA(0xE3B341, alpha), core.RGBA(0xE3B341, alpha*0.7), core.RGBA(0xE3B341, alpha*0.55))
+	d.SetStrokeColor(core.RGBA(0xE3B341, 0.75))
+	d.SetLineWidth(1)
+	boxEdges(d, p, b.bx, y, b.bz, 1.9, hgt, 1.9)
+}
+
+func drawCrane(d *core.Drawing, p iso, b cityBuilding, base, t float32) {
+	amber := core.RGB(0xD29922)
+	dark := shade(amber, 0.7)
+	lx, lz := float32(-1.55), float32(-1.55)
+	if b.flip {
+		lx, lz = 1.55, 1.55
+	}
+	mx := b.bx + lx
+	mz := b.bz + lz
+	top := base + b.height + 2.3
+	drawBox(d, p, mx, base, mz, 0.18, b.height+2.3, 0.18, shade(amber, 1.1), amber, dark)
+	drawBox(d, p, mx, top-0.1, mz, 0.3, 0.26, 0.3, core.RGB(0x3A414A), core.RGB(0x30363D), core.RGB(0x262B33))
+	ang := float32(math.Sin(float64(t*0.5+float32(b.index)))) * 1.4
+	dirX, dirZ := float32(math.Cos(float64(ang))), float32(math.Sin(float64(ang)))
+	if b.flip {
+		dirX, dirZ = -dirX, -dirZ
+	}
+	tipX := mx + dirX*3.2
+	tipZ := mz + dirZ*3.2
+	backX := mx - dirX*1.1
+	backZ := mz - dirZ*1.1
+	d.SetStrokeColor(amber)
+	d.SetLineWidth(4)
+	drawLine3(d, p, mx, top, mz, tipX, top, tipZ)
+	d.SetLineWidth(2)
+	drawLine3(d, p, mx, top, mz, backX, top, backZ)
+	drawBox(d, p, backX, top-0.4, backZ, 0.36, 0.34, 0.3,
+		core.RGB(0x6E7681), core.RGB(0x6E7681), core.RGB(0x484F58))
+	cable := 1.4 + float32(math.Sin(float64(t*1.6+float32(b.index))))*0.7
+	d.SetStrokeColor(core.RGB(0x8B949E))
+	d.SetLineWidth(1)
+	drawLine3(d, p, tipX, top-0.1, tipZ, tipX, top-0.1-cable, tipZ)
+	drawBox(d, p, tipX, top-0.1-cable-0.36, tipZ, 0.42, 0.36, 0.42,
+		core.RGB(0xB07B12), core.RGB(0x9E6A03), core.RGB(0x7A5202))
+}
+
+func drawFire(d *core.Drawing, p iso, b cityBuilding, base, t float32) {
+	cx, cy := p.point(b.bx, base+b.height+0.35, b.bz)
+	r := p.s * 1.35
+	drawGlow(d, cx, cy-r*0.6, r*3.2, core.RGB(0xF85149), 0.3)
+	drawGlow(d, cx, cy-r*0.3, r*1.6, core.RGB(0xE3B341), 0.25)
+	for i := 0; i < 12; i++ {
+		phase := t*6 + float32(i)*1.37
+		h := r * (0.5 + 0.6*float32(math.Abs(math.Sin(float64(phase)))))
+		ox := (hash01(i*31+b.index) - 0.5) * r * 1.2
+		oy := (hash01(i*17+b.index+9) - 0.5) * r * 0.3
+		col := core.RGB(0xF85149)
+		alpha := float32(0.78)
+		switch i % 3 {
+		case 1:
+			col = core.RGB(0xF0883E)
+			alpha = 0.85
+		case 2:
+			col = core.RGB(0xE3B341)
+			alpha = 0.9
+		}
+		w := r * 0.22
+		poly(d, [][2]float32{
+			{cx + ox, cy + oy - h}, {cx + ox + w, cy + oy - h*0.2}, {cx + ox, cy + oy + r*0.08}, {cx + ox - w, cy + oy - h*0.2},
+		}, core.RGBA(uint32(col)>>8, alpha))
+	}
+	// Bright core.
+	poly(d, [][2]float32{
+		{cx, cy - r*0.7}, {cx + r*0.16, cy}, {cx, cy + r*0.1}, {cx - r*0.16, cy},
+	}, core.RGBA(0xFFD58A, 0.9))
+	for i := 0; i < 6; i++ {
+		phase := float32(math.Mod(float64(t*0.3+float32(i)*0.19), 1))
+		sx := cx + (hash01(i*53+b.index)-0.5)*r*1.6
+		sy := cy - r*0.8 - phase*r*4
+		alpha := float32(0.28) * (1 - phase)
+		d.SetFillColor(core.RGBA(0x6E7681, alpha))
+		d.BeginPath()
+		d.Arc(sx, sy, r*(0.35+phase*0.7), 0, 6.2832, false)
+		d.Fill()
+	}
+}
+
+func repoProgress(repo GameRepo) float64 {
+	best := 0.0
+	for _, flow := range repo.Workflows {
+		if flow.State == "running" && flow.Progress > best {
+			best = flow.Progress
+		}
+	}
+	return best
+}
+
+/* ---------- workers ---------- */
+
+func drawWorker(d *core.Drawing, p iso, w workerSpot, t float32) {
+	x, y := p.point(w.x, 0.22, w.z)
+	swing := float32(math.Abs(math.Sin(float64(t*9 + float32(w.index)))))
+	drawGlow(d, x, y+2, 12, core.RGB(0x4493F8), 0.12)
+	// Legs.
+	d.SetStrokeColor(core.RGB(0x30363D))
+	d.SetLineWidth(2.5)
+	d.BeginPath()
+	d.MoveTo(x-2, y-6)
+	d.LineTo(x-3, y)
+	d.MoveTo(x+2, y-6)
+	d.LineTo(x+3, y)
+	d.Stroke()
+	// Body and vest.
+	d.SetFillColor(core.RGB(0x1F6FEB))
+	d.FillRect(x-4, y-13, 8, 8)
+	d.SetFillColor(core.RGB(0xE3B341))
+	d.FillRect(x-4, y-11, 8, 2)
+	// Head and helmet.
+	d.SetFillColor(core.RGB(0xF0D6B8))
+	d.FillRect(x-2.5, y-18, 5, 5)
+	d.SetFillColor(core.RGB(0xD29922))
+	d.FillRect(x-3.5, y-19.5, 7, 2.5)
+	// Arm with the hammer.
+	ax := x + 4
+	ay := y - 12
+	hx := ax + 5
+	hy := ay - 4 + swing*7
+	d.SetStrokeColor(core.RGB(0x1F6FEB))
+	d.SetLineWidth(2)
+	d.BeginPath()
+	d.MoveTo(ax, ay)
+	d.LineTo(hx, hy)
+	d.Stroke()
+	d.SetFillColor(core.RGB(0x8B949E))
+	d.FillRect(hx-2, hy-2, 5, 3)
+}
+
+/* ---------- BOSS ---------- */
+
+func drawBoss(d *core.Drawing, p iso, b cityBuilding, boss *GameBoss, t float32) {
+	base := float32(0.22)
+	ang := 0.55 + float32(math.Sin(float64(t*0.42)))*1.1
+	cx, cy := p.point(b.bx+float32(math.Cos(float64(ang)))*2.4, base+0.6,
+		b.bz+float32(math.Sin(float64(ang)))*2.4)
+	topX, topY := p.point(b.bx, 8.2, b.bz)
+	botX, botY := p.point(b.bx, base+0.5, b.bz)
+	halfTop := 0.8 * isoA * p.s
+	halfBot := 1.6 * isoA * p.s
+	beam := core.RGBA(0xF85149, 0.22)
+	poly(d, [][2]float32{
+		{topX - halfTop, topY}, {topX + halfTop, topY}, {botX + halfBot, botY}, {botX - halfBot, botY},
+	}, beam)
+
+	r := p.s * 1.35
+	drawGlow(d, cx, cy, r*2.4, core.RGB(0xF85149), 0.28)
+	// Legs.
+	d.SetStrokeColor(core.RGB(0x5C0E10))
+	d.SetLineWidth(2.4)
+	for i := -1; i <= 1; i++ {
+		off := float32(i) * r * 0.32
+		d.BeginPath()
+		d.MoveTo(cx-r*0.42, cy-off*0.3)
+		d.LineTo(cx-r*0.95, cy+off+r*0.12)
+		d.LineTo(cx-r*0.8, cy+off+r*0.5)
+		d.MoveTo(cx+r*0.42, cy-off*0.3)
+		d.LineTo(cx+r*0.95, cy+off+r*0.12)
+		d.LineTo(cx+r*0.8, cy+off+r*0.5)
+		d.Stroke()
+	}
+	// Shell.
+	d.SetFillColor(core.RGB(0xB62324))
+	d.BeginPath()
+	d.Ellipse(cx, cy-r*0.12, r*0.8, r*0.52)
+	d.Fill()
+	d.SetFillColor(core.RGB(0xDA3633))
+	d.BeginPath()
+	d.Ellipse(cx-r*0.06, cy-r*0.28, r*0.62, r*0.36)
+	d.Fill()
+	d.SetFillColor(core.RGB(0x5C0E10))
+	d.FillRect(cx-r*0.02, cy-r*0.62, r*0.05, r*0.5)
+	// Spots.
+	for _, spot := range [][2]float32{{0.32, -0.18}, {-0.34, -0.14}, {0.1, 0.12}, {-0.12, -0.42}} {
+		d.SetFillColor(core.RGB(0x2D0A0B))
+		d.BeginPath()
+		d.Arc(cx+spot[0]*r, cy+spot[1]*r, r*0.1, 0, 6.2832, false)
+		d.Fill()
+	}
+	// Head, eyes, antennae.
+	headX, headY := cx+r*0.55, cy-r*0.05
+	d.SetFillColor(core.RGB(0x8E1519))
+	d.BeginPath()
+	d.Arc(headX, headY, r*0.34, 0, 6.2832, false)
+	d.Fill()
+	for _, side := range []float32{-1, 1} {
+		d.SetFillColor(core.RGB(0xFFE0DC))
+		d.BeginPath()
+		d.Arc(headX+r*0.1, headY+side*r*0.14, r*0.11, 0, 6.2832, false)
+		d.Fill()
+		d.SetFillColor(core.RGB(0x0D1117))
+		d.BeginPath()
+		d.Arc(headX+r*0.14, headY+side*r*0.14, r*0.05, 0, 6.2832, false)
+		d.Fill()
+		d.SetStrokeColor(core.RGB(0x5C0E10))
+		d.SetLineWidth(2)
+		d.BeginPath()
+		d.MoveTo(headX-r*0.05, headY+side*r*0.16)
+		d.LineTo(headX+r*0.15, headY+side*r*0.6)
+		d.Stroke()
+		d.SetFillColor(core.RGB(0xFF7B72))
+		d.BeginPath()
+		d.Arc(headX+r*0.15, headY+side*r*0.6, r*0.05, 0, 6.2832, false)
+		d.Fill()
+	}
+}
+
+/* ---------- floating tags ---------- */
+
+type tagKind int
+
+const (
+	tagRepo tagKind = iota
+	tagHQ
+	tagBoss
+)
+
+type cityTag struct {
+	x     core.Point
+	kind  tagKind
+	name  string
+	level int
+	repo  GameRepo
+	hp    int
+}
+
+func drawTag(d *core.Drawing, p iso, tag cityTag) {
+	ax, ay := float32(tag.x.X), float32(tag.x.Y)
+	d.SetTextBaseline(core.BaselineMiddle)
+	d.SetTextAlign(core.TextAlignLeft)
+
+	badge := "HQ"
+	badgeColor := gBlue
+	border := gBlue
+	status := "success"
+	if tag.kind == tagRepo {
+		badge = fmt.Sprintf("LV%d", maxInt(1, tag.level))
+		badgeColor = gYellow
+		border = statusColor(tag.repo.Status)
+		status = tag.repo.Status
+	} else if tag.kind == tagBoss {
+		badge = "BOSS"
+		badgeColor = gRed
+		border = gRed
+	}
+	nameFont := core.Font{Size: 14, Weight: core.FontWeightBold}
+	name := tag.name
+	if d.MeasureText(name, nameFont) > 128 {
+		nameFont.Size = 12
+	}
+	name = ellipsize(d, name, nameFont, 128)
+	nameW := d.MeasureText(name, nameFont)
+	badgeW := d.MeasureText(badge, core.Font{Size: 9.5, Weight: core.FontWeightBold}) + 11
+	pillW := 5 + badgeW + 5 + 5 + 5 + 4 + nameW + 9
+	if pillW > 198 {
+		pillW = 198
+	}
+	if pillW < badgeW+38 {
+		pillW = badgeW + 38
+	}
+	pillH := float32(22)
+	x0 := ax - pillW/2
+	y0 := ay - 41
+
+	if tag.kind == tagRepo && status == "failure" {
+		drawGlow(d, ax, y0+pillH/2, pillW*0.8, gRed, 0.18)
+	}
+	roundRectFill(d, x0, y0, pillW, pillH, pillH/2, core.RGBA(0x0D1117, 0.92))
+	d.SetStrokeColor(border)
+	d.SetLineWidth(1.4)
+	roundRectStroke(d, x0, y0, pillW, pillH, pillH/2)
+	roundRectFill(d, x0+5, y0+4, badgeW, pillH-8, 5, badgeColor)
+	d.SetFillColor(core.RGB(0x0D1117))
+	d.SetTextAlign(core.TextAlignCenter)
+	d.FillText(badge, x0+5+badgeW/2, y0+pillH/2, core.Font{Size: 9.5, Weight: core.FontWeightBold})
+	dotX := x0 + 5 + badgeW + 7
+	d.SetFillColor(statusColor(status))
+	d.BeginPath()
+	d.Arc(dotX, y0+pillH/2, 2.3, 0, 6.2832, false)
+	d.Fill()
+	d.SetFillColor(gInk)
+	d.SetTextAlign(core.TextAlignLeft)
+	d.FillText(name, dotX+5, y0+pillH/2, nameFont)
+
+	if tag.kind == tagHQ {
+		return
+	}
+	barY := ay - 13
+	barH := float32(11)
+	barW := float32(128)
+	bx0 := ax - barW/2
+	roundRectFill(d, bx0, barY, barW, barH, barH/2, core.RGBA(0x0D1117, 0.88))
+	if tag.kind == tagBoss {
+		fill := float32(tag.hp) / 100
+		roundRectFill(d, bx0+5, barY+3, (barW-10)*fill, barH-6, 3, gRed)
+		d.SetFillColor(gRedPale)
+		d.SetTextAlign(core.TextAlignRight)
+		d.FillText(fmt.Sprintf("HP %d", tag.hp), bx0+barW-6, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightBold})
+		return
+	}
+	if tag.repo.Status == "running" {
+		progress := repoProgress(tag.repo)
+		if progress <= 0 {
+			progress = 0.01
+		}
+		roundRectFill(d, bx0+5, barY+3, (barW-10)*float32(progress), barH-6, 3, gYellow)
+		d.SetFillColor(gYellow)
+		d.SetTextAlign(core.TextAlignRight)
+		d.FillText(fmt.Sprintf("%.0f%%", progress*100), bx0+barW-6, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightBold})
+		return
+	}
+	history := tag.repo.History
+	if len(history) > 14 {
+		history = history[len(history)-14:]
+	}
+	segW := float32(4.6)
+	gap := float32(1.6)
+	start := bx0 + 6
+	ok := 0
+	for i := 0; i < 14; i++ {
+		col := core.RGB(0x30363D)
+		if i < len(history) {
+			switch history[i] {
+			case "success":
+				col = gGreen
+				ok++
+			case "failure":
+				col = gRed
+			case "other":
+				col = gDim
+			}
+		}
+		roundRectFill(d, start+float32(i)*(segW+gap), barY+3, segW, barH-6, 2, col)
+	}
+	d.SetFillColor(gMuted)
+	d.SetTextAlign(core.TextAlignRight)
+	d.FillText(fmt.Sprintf("%d/%d", ok, len(history)), bx0+barW-5, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightSemibold})
+}
+
+func drawVignette(d *core.Drawing, w, h float32) {
+	g := core.CanvasRadial(w*0.5, h*0.52, min32(w, h)*0.32, w*0.5, h*0.52, max32(w, h)*0.62,
+		core.GradientStop{Offset: 0, Color: core.RGBA(0x0D1117, 0)},
+		core.GradientStop{Offset: 0.62, Color: core.RGBA(0x0D1117, 0)},
+		core.GradientStop{Offset: 1, Color: core.RGBA(0x0D1117, 0.72)})
+	d.SetFillGradient(g)
+	d.FillRect(0, 0, w, h)
+}
+
+/* ---------- primitives ---------- */
+
+func tagPoint(p iso, x, y, z float32) core.Point {
+	sx, sy := p.point(x, y, z)
+	return core.Point{X: core.Points(sx), Y: core.Points(sy)}
+}
+
+func proj(p iso, x, y, z float32) [2]float32 {
+	sx, sy := p.point(x, y, z)
+	return [2]float32{sx, sy}
+}
+
+func drawBox(d *core.Drawing, p iso, x, y, z, sx, sy, sz float32, top, right, front core.Color) {
+	hx, hz := sx/2, sz/2
+	poly(d, [][2]float32{
+		proj(p, x-hx, y+sy, z-hz), proj(p, x+hx, y+sy, z-hz),
+		proj(p, x+hx, y+sy, z+hz), proj(p, x-hx, y+sy, z+hz),
+	}, top)
+	poly(d, [][2]float32{
+		proj(p, x+hx, y, z-hz), proj(p, x+hx, y+sy, z-hz),
+		proj(p, x+hx, y+sy, z+hz), proj(p, x+hx, y, z+hz),
+	}, right)
+	poly(d, [][2]float32{
+		proj(p, x-hx, y, z+hz), proj(p, x-hx, y+sy, z+hz),
+		proj(p, x+hx, y+sy, z+hz), proj(p, x+hx, y, z+hz),
+	}, front)
+}
+
+func drawBoxAlpha(d *core.Drawing, p iso, x, y, z, sx, sy, sz float32, top, right, front core.Color) {
+	drawBox(d, p, x, y, z, sx, sy, sz, top, right, front)
+}
+
+func boxEdges(d *core.Drawing, p iso, x, y, z, sx, sy, sz float32) {
+	hx, hz := sx/2, sz/2
+	edges := [][4][3]float32{
+		{{x - hx, y, z - hz}, {x + hx, y, z - hz}, {x + hx, y + sy, z - hz}, {x - hx, y + sy, z - hz}},
+		{{x - hx, y, z + hz}, {x + hx, y, z + hz}, {x + hx, y + sy, z + hz}, {x - hx, y + sy, z + hz}},
+		{{x + hx, y, z - hz}, {x + hx, y, z + hz}, {x + hx, y + sy, z + hz}, {x + hx, y + sy, z - hz}},
+	}
+	for _, face := range edges {
+		d.BeginPath()
+		ax, ay := p.point(face[0][0], face[0][1], face[0][2])
+		d.MoveTo(ax, ay)
+		for _, pt := range face[1:] {
+			bx, by := p.point(pt[0], pt[1], pt[2])
+			d.LineTo(bx, by)
+		}
+		d.ClosePath()
+		d.Stroke()
+	}
+}
+
+func drawLine3(d *core.Drawing, p iso, x0, y0, z0, x1, y1, z1 float32) {
+	ax, ay := p.point(x0, y0, z0)
+	bx, by := p.point(x1, y1, z1)
+	d.BeginPath()
+	d.MoveTo(ax, ay)
+	d.LineTo(bx, by)
+	d.Stroke()
+}
+
+// faceQuad paints a rectangle on a building face. When zFace is true the
+// rectangle lies at z = plane, otherwise at x = plane.
+func faceQuad(d *core.Drawing, p iso, a0, y0, a1, y1, plane float32, zFace bool, color core.Color) {
+	var pts [][2]float32
+	if zFace {
+		pts = [][2]float32{
+			proj(p, a0, y0, plane), proj(p, a1, y0, plane),
+			proj(p, a1, y1, plane), proj(p, a0, y1, plane),
+		}
+	} else {
+		pts = [][2]float32{
+			proj(p, plane, y0, a0), proj(p, plane, y0, a1),
+			proj(p, plane, y1, a1), proj(p, plane, y1, a0),
+		}
+	}
+	poly(d, pts, color)
+}
+
+func poly(d *core.Drawing, pts [][2]float32, color core.Color) {
+	if len(pts) < 3 {
+		return
+	}
+	d.SetFillColor(color)
+	d.BeginPath()
+	d.MoveTo(pts[0][0], pts[0][1])
+	for _, pt := range pts[1:] {
+		d.LineTo(pt[0], pt[1])
+	}
+	d.ClosePath()
+	d.Fill()
+}
+
+func strokePoly(d *core.Drawing, pts [][2]float32) {
+	if len(pts) < 2 {
+		return
+	}
+	d.BeginPath()
+	d.MoveTo(pts[0][0], pts[0][1])
+	for _, pt := range pts[1:] {
+		d.LineTo(pt[0], pt[1])
+	}
+	d.ClosePath()
+	d.Stroke()
+}
+
+func drawGlow(d *core.Drawing, x, y, r float32, c core.Color, alpha float32) {
+	if r <= 0 {
+		return
+	}
+	g := core.CanvasRadial(x, y, 0, x, y, r,
+		core.GradientStop{Offset: 0, Color: alphaColor(c, alpha)},
+		core.GradientStop{Offset: 0.55, Color: alphaColor(c, alpha*0.35)},
+		core.GradientStop{Offset: 1, Color: alphaColor(c, 0)})
+	d.SetFillGradient(g)
+	d.FillRect(x-r, y-r, 2*r, 2*r)
+}
+
+func roundRectFill(d *core.Drawing, x, y, w, h, r float32, c core.Color) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	d.SetFillColor(c)
+	d.BeginPath()
+	d.RoundRect(x, y, w, h, r)
+	d.Fill()
+}
+
+func roundRectStroke(d *core.Drawing, x, y, w, h, r float32) {
+	d.BeginPath()
+	d.RoundRect(x, y, w, h, r)
+	d.Stroke()
+}
+
+func alphaColor(c core.Color, alpha float32) core.Color {
+	return core.RGBA(uint32(c)>>8, alpha)
+}
+
+func hash01(i int) float32 {
+	x := uint32(i)*2654435761 + 0x9E3779B9
+	x ^= x >> 13
+	x *= 1274126177
+	x ^= x >> 16
+	return float32(x%1000) / 1000
+}
+
+func ellipsize(d *core.Drawing, s string, font core.Font, maxWidth float32) string {
+	if d.MeasureText(s, font) <= maxWidth {
+		return s
+	}
+	runes := []rune(s)
+	for len(runes) > 1 {
+		runes = runes[:len(runes)-1]
+		candidate := string(runes) + "…"
+		if d.MeasureText(candidate, font) <= maxWidth {
+			return candidate
+		}
+	}
+	return string(runes)
+}
+
+func max32(a, b float32) float32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func min32(a, b float32) float32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// shade scales an sRGB color's channels toward black.
+func shade(c core.Color, factor float32) core.Color {
+	r := float32((c >> 24) & 0xFF)
+	g := float32((c >> 16) & 0xFF)
+	b := float32((c >> 8) & 0xFF)
+	return core.RGB(uint32(min32(r*factor, 255))<<16 | uint32(min32(g*factor, 255))<<8 | uint32(min32(b*factor, 255)))
+}
+
+// sceneRepos picks at most eight sites so the city stays readable. The boss
+// site and any focused site always keep a plot.
 func sceneRepos(game Game, selected string) []GameRepo {
 	repos := append([]GameRepo(nil), game.Repos...)
 	if len(repos) <= 8 {
@@ -123,7 +1372,7 @@ func sceneRepos(game Game, selected string) []GameRepo {
 	}
 	if game.Boss != nil {
 		for _, repo := range game.Repos {
-			if repo.Name == game.Boss.Repo {
+			if matchesBoss(game.Boss, repo) {
 				include(repo.ID)
 				break
 			}
@@ -135,303 +1384,29 @@ func sceneRepos(game Game, selected string) []GameRepo {
 	return repos
 }
 
-func drawHeatGround(d *core.Drawing, w, h float32, game Game) {
-	cx, baseY := w*0.5, h*0.77
-	tileW, tileH := float32(10), float32(5)
-	if w < 900 {
-		tileW, tileH = 8, 4
-	}
-	// Platform slab.
-	slabW := float32(26) * tileW
-	d.SetFillColor(core.RGB(0x11161D))
-	d.BeginPath()
-	d.MoveTo(cx, baseY-slabW*0.18)
-	d.LineTo(cx+slabW, baseY+slabW*0.18)
-	d.LineTo(cx, baseY+slabW*0.54)
-	d.LineTo(cx-slabW, baseY+slabW*0.18)
-	d.ClosePath()
-	d.Fill()
-	d.SetStrokeColor(core.RGB(0x30363D))
-	d.SetLineWidth(1)
-	d.Stroke()
-
-	heat := game.Heat
-	max := 1
-	for _, day := range heat {
-		for _, value := range day {
-			if value > max {
-				max = value
+func buildingHit(p iso, b cityBuilding) cityHit {
+	minX, minY := float32(1e9), float32(1e9)
+	maxX, maxY := float32(-1e9), float32(-1e9)
+	half := float32(1.65)
+	top := b.height + 2.2
+	for _, dx := range []float32{-half, half} {
+		for _, dz := range []float32{-half, half} {
+			for _, y := range []float32{0, top} {
+				x, sy := p.point(b.bx+dx, y, b.bz+dz)
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if sy < minY {
+					minY = sy
+				}
+				if sy > maxY {
+					maxY = sy
+				}
 			}
 		}
 	}
-	for day := 0; day < len(heat); day++ {
-		for hour := 0; hour < len(heat[day]); hour++ {
-			value := heat[day][hour]
-			x := cx + float32(hour-12)*tileW + float32(day-3)*tileW*0.45
-			y := baseY + float32(hour-12)*tileH*0.9 - float32(day-3)*tileH*0.6 + 12
-			col := heatColor(value, max)
-			d.SetFillColor(col)
-			d.BeginPath()
-			d.MoveTo(x, y-tileH)
-			d.LineTo(x+tileW*0.62, y)
-			d.LineTo(x, y+tileH)
-			d.LineTo(x-tileW*0.62, y)
-			d.ClosePath()
-			d.Fill()
-		}
-	}
-}
-
-func heatColor(value, max int) core.Color {
-	if value <= 0 {
-		return core.RGB(0x161B22)
-	}
-	ratio := float64(value) / float64(max)
-	switch {
-	case ratio < 0.15:
-		return core.RGB(0x0E4429)
-	case ratio < 0.35:
-		return core.RGB(0x006D32)
-	case ratio < 0.65:
-		return core.RGB(0x26A641)
-	default:
-		return core.RGB(0x39D353)
-	}
-}
-
-func drawBuilding(d *core.Drawing, b building, selected bool, anim int) {
-	accent := hexColor(b.repo.Accent)
-	left := shade(accent, 0.42)
-	right := shade(accent, 0.62)
-	top := shade(accent, 0.95)
-	x, y, ww, dep, hh := b.cx, b.cy, b.w, b.dep, b.h
-
-	// Ground shadow.
-	d.SetFillColor(core.RGBA(0x010409, 0.45))
-	d.BeginPath()
-	d.MoveTo(x, y-dep*0.4)
-	d.LineTo(x+ww*0.72, y+dep*0.1)
-	d.LineTo(x, y+dep*0.6)
-	d.LineTo(x-ww*0.72, y+dep*0.1)
-	d.ClosePath()
-	d.Fill()
-
-	drawTower(d, x, y, ww, dep, hh, left, right, top, b.repo.Name, fmtLevel(b.repo.Level), b.index)
-
-	// Roof status light.
-	status := statusOf(b.repo)
-	light := statusColor(status)
-	d.SetFillColor(light)
-	d.BeginPath()
-	d.Arc(x, y-hh-dep*0.18, 5, 0, float32(2*math.Pi), false)
-	d.Fill()
-
-	if selected {
-		d.SetStrokeColor(accent)
-		d.SetLineWidth(2.5)
-		d.BeginPath()
-		d.MoveTo(x, y+dep*0.55)
-		d.LineTo(x+ww*0.78, y+dep*0.02)
-		d.LineTo(x, y-hh-dep*0.55)
-		d.LineTo(x-ww*0.78, y+dep*0.02)
-		d.ClosePath()
-		d.Stroke()
-	}
-
-	// Smoke and fire.
-	switch status {
-	case "failure":
-		for i := 0; i < 3; i++ {
-			fx := x + float32(i-1)*10
-			fy := y - hh - dep*0.35 - float32((anim+i*3)%4)*3
-			d.SetFillColor(core.RGBA(0xF85149, 0.85))
-			d.BeginPath()
-			d.MoveTo(fx, fy-10)
-			d.LineTo(fx+6, fy)
-			d.LineTo(fx-6, fy)
-			d.ClosePath()
-			d.Fill()
-			d.SetFillColor(core.RGBA(0xE3B341, 0.9))
-			d.BeginPath()
-			d.MoveTo(fx, fy-5)
-			d.LineTo(fx+3, fy)
-			d.LineTo(fx-3, fy)
-			d.ClosePath()
-			d.Fill()
-		}
-	case "running":
-		// A worker walks a beam over the roof.
-		span := float32(18)
-		phase := float32((anim*2)%8) / 7
-		if phase > 0.5 {
-			phase = 1 - phase
-		}
-		wx := x - span/2 + phase*span
-		wy := y - hh - dep*0.42
-		d.SetStrokeColor(core.RGBA(0xE3B341, 0.55))
-		d.SetLineWidth(1.5)
-		d.BeginPath()
-		d.MoveTo(x-span, wy)
-		d.LineTo(x+span, wy)
-		d.Stroke()
-		d.SetFillColor(gYellow)
-		d.BeginPath()
-		d.Arc(wx, wy-4, 3, 0, float32(2*math.Pi), false)
-		d.Fill()
-		d.SetFillColor(gYellow)
-		d.FillRect(wx-2, wy-2, 4, 7)
-	}
-
-	drawTag(d, x, y-hh-dep*0.75, b.repo, selected)
-}
-
-func drawTower(d *core.Drawing, x, y, ww, dep, hh float32, left, right, top core.Color, name, level string, index int) {
-	lx, ly := x-ww*0.5, y
-	rx, ry := x+ww*0.5, y
-	ty := y - hh
-
-	// Left face.
-	d.SetFillColor(left)
-	d.BeginPath()
-	d.MoveTo(lx, ly)
-	d.LineTo(x, y+dep*0.5)
-	d.LineTo(x, y+dep*0.5-hh)
-	d.LineTo(lx, y-hh)
-	d.ClosePath()
-	d.Fill()
-	// Right face.
-	d.SetFillColor(right)
-	d.BeginPath()
-	d.MoveTo(rx, ry)
-	d.LineTo(x, y+dep*0.5)
-	d.LineTo(x, y+dep*0.5-hh)
-	d.LineTo(rx, y-hh)
-	d.ClosePath()
-	d.Fill()
-	// Top face.
-	d.SetFillColor(top)
-	d.BeginPath()
-	d.MoveTo(x, ty-dep*0.5)
-	d.LineTo(rx, ty)
-	d.LineTo(x, ty+dep*0.5)
-	d.LineTo(lx, ty)
-	d.ClosePath()
-	d.Fill()
-
-	// Face outlines.
-	d.SetStrokeColor(core.RGBA(0xF0F6FC, 0.18))
-	d.SetLineWidth(1)
-	d.BeginPath()
-	d.MoveTo(lx, ly)
-	d.LineTo(x, y+dep*0.5)
-	d.LineTo(rx, ry)
-	d.Stroke()
-	d.BeginPath()
-	d.MoveTo(lx, ly-hh)
-	d.LineTo(x, y+dep*0.5-hh)
-	d.LineTo(rx, ry-hh)
-	d.Stroke()
-
-	// Windows on the right face.
-	windows := int(hh / 18)
-	if windows > 5 {
-		windows = 5
-	}
-	for row := 0; row < windows; row++ {
-		for col := 0; col < 3; col++ {
-			wx := x + 8 + float32(col)*11
-			wy := y - hh + 12 + float32(row)*16
-			d.SetFillColor(core.RGBA(0xF0F6FC, 0.22))
-			d.FillRect(wx, wy, 6, 8)
-		}
-	}
-
-	// The headquarters carries the organization's initials on its face.
-	if level == "总部" && name != "" {
-		d.SetFillColor(core.RGBA(0xF0F6FC, 0.88))
-		d.SetTextAlign(core.TextAlignCenter)
-		d.SetTextBaseline(core.BaselineMiddle)
-		d.FillText(name, x, y-hh*0.55, core.Font{Family: "Rubik", Size: 20, Weight: core.FontWeightBold})
-	}
-	// Rooftop label.
-	if name != "" {
-		font := core.Font{Family: "Rubik", Size: 10, Weight: core.FontWeightBold}
-		d.SetTextAlign(core.TextAlignCenter)
-		d.SetTextBaseline(core.BaselineMiddle)
-		tw := d.MeasureText(name, font)
-		pad := float32(7)
-		labelW := tw + pad*2 + 22
-		lx0 := x - labelW/2
-		ly0 := ty - dep*0.5 - 18
-		d.SetFillColor(core.RGBA(0x0D1117, 0.88))
-		d.RoundRect(lx0, ly0, labelW, 18, 9)
-		d.Fill()
-		d.SetStrokeColor(core.RGBA(0xF0F6FC, 0.22))
-		d.SetLineWidth(1)
-		d.RoundRect(lx0, ly0, labelW, 18, 9)
-		d.Stroke()
-		d.SetFillColor(gInk)
-		d.FillText(name, x-6, ly0+9, font)
-		d.SetFillColor(gYellow)
-		d.SetTextAlign(core.TextAlignRight)
-		d.FillText(level, lx0+labelW-5, ly0+9, core.Font{Family: "Rubik", Size: 8, Weight: core.FontWeightBold})
-		d.SetTextAlign(core.TextAlignCenter)
-	}
-}
-
-func drawTag(d *core.Drawing, x, y float32, repo GameRepo, selected bool) {
-	accent := hexColor(repo.Accent)
-	d.SetTextAlign(core.TextAlignCenter)
-	d.SetTextBaseline(core.BaselineMiddle)
-
-	segments := 14
-	barW := float32(92)
-	x0 := x - barW/2
-	for i := 0; i < segments; i++ {
-		c := core.RGB(0x30363D)
-		if i < len(repo.History) {
-			switch repo.History[i] {
-			case "success":
-				c = gGreen
-			case "failure":
-				c = gRed
-			case "other":
-				c = gDim
-			}
-		}
-		d.SetFillColor(c)
-		d.FillRect(x0+float32(i)*(barW/float32(segments))+0.5, y+12, barW/float32(segments)-1, 4)
-	}
-	if selected {
-		d.SetStrokeColor(accent)
-		d.SetLineWidth(1)
-		d.BeginPath()
-		d.RoundRect(x0-4, y+8, barW+8, 12, 4)
-		d.Stroke()
-	}
-}
-
-func fmtLevel(level int) string {
-	switch level {
-	case 1:
-		return "LV1"
-	case 2:
-		return "LV2"
-	case 3:
-		return "LV3"
-	case 4:
-		return "LV4"
-	case 5:
-		return "LV5"
-	default:
-		return "LV6"
-	}
-}
-
-// shade scales an sRGB color's channels toward black.
-func shade(c core.Color, factor float32) core.Color {
-	r := float32((c >> 24) & 0xFF)
-	g := float32((c >> 16) & 0xFF)
-	b := float32((c >> 8) & 0xFF)
-	return core.RGB(uint32(r*factor)<<16 | uint32(g*factor)<<8 | uint32(b*factor))
+	return cityHit{id: b.repo.ID, x0: minX, y0: minY, x1: maxX, y1: maxY}
 }

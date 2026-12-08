@@ -601,18 +601,32 @@ func (s *Store) CountMetrics(ctx context.Context) (int, error) {
 // ListMetricRows returns metric rows for selected CI workflows since the given
 // time, optionally for one project.
 func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
-	query := `SELECT m.project_id, m.workflow_id, m.workflow, m.branch, m.conclusion,
+	return s.queryMetricRows(ctx, projectID, &since)
+}
+
+// ListAllMetricRows returns metric rows for selected CI workflows in run order.
+func (s *Store) ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error) {
+	return s.queryMetricRows(ctx, nil, nil)
+}
+
+func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *time.Time) ([]model.MetricRow, error) {
+	query := `SELECT m.project_id, m.run_id, m.workflow_id, m.workflow, m.branch, m.conclusion,
 	                 m.status, m.duration_s, m.run_created_at, m.run_started_at,
 	                 m.run_completed_at
 	          FROM ci_metrics m
 	          JOIN project_workflows w ON w.project_id = m.project_id
 	               AND w.workflow_id = m.workflow_id AND w.selected
-	          WHERE m.run_created_at >= $1`
-	args := []any{since}
-	if projectID != nil {
-		query += ` AND m.project_id = $2`
-		args = append(args, *projectID)
+	          WHERE TRUE`
+	var args []any
+	if since != nil {
+		args = append(args, *since)
+		query += fmt.Sprintf(` AND m.run_created_at >= $%d`, len(args))
 	}
+	if projectID != nil {
+		args = append(args, *projectID)
+		query += fmt.Sprintf(` AND m.project_id = $%d`, len(args))
+	}
+	query += ` ORDER BY m.run_created_at, m.run_id`
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -622,7 +636,7 @@ func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time
 	var result []model.MetricRow
 	for rows.Next() {
 		var row model.MetricRow
-		if err := rows.Scan(&row.ProjectID, &row.WorkflowID, &row.Workflow,
+		if err := rows.Scan(&row.ProjectID, &row.RunID, &row.WorkflowID, &row.Workflow,
 			&row.Branch, &row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
 			&row.StartedAt, &row.CompletedAt); err != nil {
 			return nil, err
@@ -688,19 +702,37 @@ func (s *Store) ListRuns(ctx context.Context, projectID int64, limit, offset int
 	return runs, rows.Err()
 }
 
-// ListRecentRuns returns the latest runs across all projects.
+// runRowsSQL selects run rows with the run number and actor from the stored
+// payload, which keeps the schema unchanged.
+const runRowsSQL = `SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
+	        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
+	        m.run_started_at, m.run_completed_at, m.duration_s, m.html_url,
+	        m.pr_number, m.display_title, m.head_sha,
+	        COALESCE((l.raw_run->>'run_number')::bigint, 0),
+	        COALESCE(l.raw_run->'actor'->>'login', '')
+	 FROM ci_metrics m
+	 JOIN projects p ON p.id = m.project_id
+	 JOIN project_workflows w ON w.project_id = m.project_id
+	      AND w.workflow_id = m.workflow_id AND w.selected
+	 LEFT JOIN ci_logs l ON l.project_id = m.project_id AND l.run_id = m.run_id`
+
+// ListRecentRuns returns the latest completed runs across all projects.
 func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m.workflow,
-		        m.event, m.branch, m.status, m.conclusion, m.run_created_at,
-		        m.duration_s, m.html_url, m.pr_number, m.display_title, m.head_sha
-		 FROM ci_metrics m
-		 JOIN projects p ON p.id = m.project_id
-		 JOIN project_workflows w ON w.project_id = m.project_id
-		      AND w.workflow_id = m.workflow_id AND w.selected
-		 WHERE m.status = 'completed'
-		 ORDER BY m.run_created_at DESC
-		 LIMIT $1`, limit)
+	return s.queryRunRows(ctx, runRowsSQL+`
+	 WHERE m.status = 'completed'
+	 ORDER BY m.run_created_at DESC
+	 LIMIT $1`, limit)
+}
+
+// ListActiveRuns returns runs that have not completed, created since the given time.
+func (s *Store) ListActiveRuns(ctx context.Context, since time.Time) ([]model.RunRow, error) {
+	return s.queryRunRows(ctx, runRowsSQL+`
+	 WHERE m.status <> 'completed' AND m.run_created_at >= $1
+	 ORDER BY m.run_created_at DESC`, since)
+}
+
+func (s *Store) queryRunRows(ctx context.Context, query string, args ...any) ([]model.RunRow, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -711,8 +743,9 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 		var run model.RunRow
 		if err := rows.Scan(&run.RunID, &run.ProjectID, &run.WorkflowID, &run.Project,
 			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
-			&run.CreatedAt, &run.DurationSec, &run.HTMLURL, &run.PRNumber,
-			&run.DisplayTitle, &run.HeadSHA); err != nil {
+			&run.CreatedAt, &run.StartedAt, &run.CompletedAt, &run.DurationSec,
+			&run.HTMLURL, &run.PRNumber, &run.DisplayTitle, &run.HeadSHA,
+			&run.RunNumber, &run.Actor); err != nil {
 			return nil, err
 		}
 		runs = append(runs, run)

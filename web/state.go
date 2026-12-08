@@ -74,21 +74,34 @@ type WhatIf struct {
 	Levers           []Lever `json:"levers"`
 }
 
-type GameRun struct {
+type GameWorkflow struct {
+	Name        string  `json:"name"`
+	State       string  `json:"state"`
+	DurationSec int64   `json:"duration_sec"`
+	Progress    float64 `json:"progress"`
+}
+
+type GameEvent struct {
+	ID          string    `json:"id"`
+	Repo        string    `json:"repo"`
 	Workflow    string    `json:"workflow"`
 	Branch      string    `json:"branch"`
 	Title       string    `json:"title"`
-	Conclusion  string    `json:"conclusion"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
+	RunNumber   int64     `json:"run_number"`
+	Actor       string    `json:"actor"`
+	Kind        string    `json:"kind"`
+	At          time.Time `json:"at"`
 	DurationSec int64     `json:"duration_sec"`
+	Progress    float64   `json:"progress"`
+	XP          int       `json:"xp"`
 	URL         string    `json:"url"`
-}
-
-type GameWorkflow struct {
-	Name        string `json:"name"`
-	State       string `json:"state"`
-	DurationSec int64  `json:"duration_sec"`
+	Fix         bool      `json:"fix"`
+	Record      bool      `json:"record"`
+	BossKill    bool      `json:"boss_kill"`
+	BossName    string    `json:"boss_name"`
+	LevelUp     int       `json:"level_up"`
+	Combo       int       `json:"combo"`
+	BrokenCombo int       `json:"broken_combo"`
 }
 
 type GameRepo struct {
@@ -102,23 +115,12 @@ type GameRepo struct {
 	Rate           float64        `json:"rate"`
 	AverageSeconds float64        `json:"average_seconds"`
 	Running        int            `json:"running"`
+	Status         string         `json:"status"`
 	Boss           bool           `json:"boss"`
 	Accent         string         `json:"accent"`
 	History        []string       `json:"history"`
 	Workflows      []GameWorkflow `json:"workflows"`
-	Recent         []GameRun      `json:"recent"`
-}
-
-type GameEvent struct {
-	Repo        string    `json:"repo"`
-	Workflow    string    `json:"workflow"`
-	Branch      string    `json:"branch"`
-	Title       string    `json:"title"`
-	Conclusion  string    `json:"conclusion"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	DurationSec int64     `json:"duration_sec"`
-	URL         string    `json:"url"`
+	Recent         []GameEvent    `json:"recent"`
 }
 
 type GameBoss struct {
@@ -127,6 +129,7 @@ type GameBoss struct {
 	Name     string    `json:"name"`
 	Since    time.Time `json:"since"`
 	HP       int       `json:"hp"`
+	FixRun   int64     `json:"fix_run"`
 }
 
 type GameQuest struct {

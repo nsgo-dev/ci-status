@@ -727,3 +727,150 @@ or changes to the existing analytics aggregates.
   the middle log column. Constrain and clip both log rows; `make check`
   exits 0 and the 1440×920 screenshot shows the ellipsis before the time
   column.
+
+## CI-014 — Match the construction game to the supplied design
+
+- Status: In Review
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-08
+
+### Goal
+
+Make the single-screen construction game match the supplied design export at
+1440×920: the same geometry, copy, colours, interactions, motion and isometric
+city, with every figure computed from live GitHub Actions data.
+
+### Scope
+
+In: layout and copy of the top bar, repository list, run log, bottom cards,
+legend, focus card, collapsed panels and the hidden HUD; JST clock; the
+design's numeric rules; toasts raised by snapshot changes; panel state in
+localStorage; API fields for run numbers, actors, in-progress runs, XP, coins
+and boss state; an isometric city drawn from the design's scene model and
+camera; motion and effects from the design's CSS and scene script.
+
+Out: copying the design's three.js or React code and font files; WebGL; an
+NSGo upgrade (v0.5.0 stays); new Go dependencies; database migrations;
+workflow changes; sync or ingestion changes; the design's simulated data
+generator and its editor-only simSpeed prop.
+
+Delivery: M1 (layout, copy, data and behaviour) and M2 (the static
+isometric city) ship together, because the first review showed the city was
+still a placeholder. M3 (motion and effects) follows in its own pull
+request.
+
+### Decisions
+
+- D1: all three milestones.
+- D2: responsive rules follow the design's media queries (900 px and below
+  stacked and scrolling; 901–1180 px adjusted). This supersedes the 800×720
+  no-scroll requirement in CI-013 item 5.
+- D3: the clock label reads `JST · 实时数据`; the design shows `JST · 模拟数据`.
+- D4: system font fallback; no bundled fonts.
+- D5: uncommitted work in the `design-fidelity` worktree stays untouched.
+- D6: numeric rules follow the design: organisation level
+  `floor(sqrt(XP/60)) + 1` with four rank names; per-success XP and coins;
+  health and duration windows.
+
+### Acceptance criteria
+
+Geometry (1440×920, Chrome DevTools measurement, tolerance ±2 px)
+
+1. Organisation card at (20,16), 318×97; clock card at (1152,16), 268×107;
+   title block spans x 350–1140.
+2. Middle row starts at y 135 with height 605; left panel (20,135) 302×471;
+   right panel (1068,135) 352×488; centre column (336,135) 718×605.
+3. Repository rows are 48 px high from y 185; the first run row is 52 px and
+   the others 55 px.
+4. Bottom row at y 752, height 150; cards 592, 257, 257 and 257 px wide at
+   x about 20, 624, 893 and 1163.
+5. No vertical scrolling at 1440×920. A selected repository opens a focus
+   card 540 px wide, centred at the bottom of the centre column, with a 3 px
+   top border in the repository colour.
+
+Copy
+
+6. Every visible string of the design template appears verbatim in the
+   matching state. Number formats match, for example `2m 12s` and `95.0%`.
+   The only exception is D3.
+
+Colour
+
+7. Panel background `rgba(13,17,23,.92)`, border `#30363D`, radius 14,
+   shadow, status colours `#3FB950`, `#D29922` and `#F85149`, the eight
+   accent colours and the text colours match the design's computed styles.
+
+Behaviour
+
+8. A click on a row or a building opens the focus card; a second click or the
+   close control closes it. The left, right and bottom panels and the HUD
+   collapse and expand. Panel state survives a reload through the
+   localStorage key `ci-site-panels`.
+9. Toasts show at most four queued items, each for 3.4 seconds. Snapshot
+   changes raise them; the first load does not.
+10. Keyboard focus ring `#D29922`; row and button hover as in the design CSS.
+
+Numbers (Go unit tests)
+
+11. Repository level `min(6, 1 + floor(ok / 12))`. Organisation level and
+    rank follow D6. XP progress is `(XP − lo) / (hi − lo)` with
+    `lo = (L − 1)² × 60` and `hi = L² × 60`.
+12. The health bar shows the last 14 completed results. A repository is
+    failing when any workflow's latest completed result failed.
+13. Each success adds XP `12 + min(streak including this run, 10)`, plus 40
+    for fixing a failed workflow and 60 for ending a boss.
+14. Each success adds coins `3 + floor(min(combo, 30) / 3)`; each completed
+    quest adds its reward.
+15. Boss HP is 100 unless a fix run is in progress; then it falls with that
+    run's progress.
+
+City (M2)
+
+16. One orthographic camera: azimuth 45°, elevation 0.6 rad, fitted to the
+    centre column. The island's projected corners match values computed from
+    the design's parameters within 3 px.
+17. Static checklist against the design screenshot: tiles, HQ, floors,
+    windows, flags, lamps, trees, roads, fences, cranes, fire, smoke, boss,
+    labels and health bars.
+
+Motion (M3)
+
+18. Animations use the design's CSS durations: pulse 1.2 s, spin 1 s, pop
+    0.5 s, rise 0.35 s, hot 1.6 s. Reduced motion stops the loops.
+19. At 1440×920 with the HUD visible, the city canvas averages at least 30
+    fps over 5 seconds. Animation pauses while the page is hidden.
+
+Engineering
+
+20. `make check` exits 0. `gofmt -l .` and `go vet ./...` print nothing in
+    both modules. `go.mod` and `go.sum` are unchanged; no migration or
+    workflow file changes.
+21. Live data: `docker compose up -d`, `make migrate`, `make sync-demo` with
+    `GITHUB_TOKEN` from `gh auth token`. API figures match database queries.
+22. No tokens, connection strings or local absolute paths in the diff,
+    commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-08 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  Root `go build ./...`, `go test -count=1 ./...`, `go vet ./...`,
+  `gofmt -l .` and `make web-build` exit 0. In `web`, `go build ./...`,
+  `go test -count=1 ./...` and `go vet ./...` exit 0. Docker is running.
+  The repository has no CI workflow, so Testing evidence is local command
+  output.
+
+### Rounds
+
+- Round 1 (2026-12-08): full acceptance. `make check`, `gofmt -l` and
+  `go vet` in both modules; 1440×920 geometry dump within ±1 px; 1024×900
+  and 800×900 screenshots; row, canvas, close, collapse, hide and show
+  actions; toast queue; localStorage persistence; live API against the
+  local database. Passed.
+
+### Milestones
+
+- M1 layout, copy, data and behaviour: implemented; in review.
+- M2 isometric city: implemented; in review.
+- M3 motion and effects: pending.

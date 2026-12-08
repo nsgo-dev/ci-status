@@ -97,6 +97,22 @@ func (f *fakeStore) ListRuns(_ context.Context, projectID int64, limit, offset i
 	return all, nil
 }
 
+func (f *fakeStore) ListAllMetricRows(context.Context) ([]model.MetricRow, error) {
+	return f.rows, nil
+}
+
+func (f *fakeStore) ListActiveRuns(_ context.Context, since time.Time) ([]model.RunRow, error) {
+	var active []model.RunRow
+	for _, runs := range f.runs {
+		for _, run := range runs {
+			if run.Status != "completed" && !run.CreatedAt.Before(since) {
+				active = append(active, run)
+			}
+		}
+	}
+	return active, nil
+}
+
 func (f *fakeStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow, error) {
 	var all []model.RunRow
 	for _, runs := range f.runs {
@@ -599,21 +615,27 @@ func TestObservatoryGameAggregates(t *testing.T) {
 	now := time.Now()
 	project := model.Project{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", DefaultBranch: "main"}
 	rows := []model.MetricRow{
-		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "failure", Status: "completed",
+		{RunID: 1, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "failure", Status: "completed",
 			DurationSec: 600, CreatedAt: now.Add(-3 * time.Hour)},
-		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
+		{RunID: 2, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
 			DurationSec: 480, CreatedAt: now.Add(-2 * time.Hour)},
-		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
+		{RunID: 3, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
 			DurationSec: 420, CreatedAt: now.Add(-90 * time.Minute)},
-		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Status: "in_progress", CreatedAt: now.Add(-time.Minute)},
-		{ProjectID: 1, WorkflowID: 11, Workflow: "Check", Branch: "main", Conclusion: "success", Status: "completed",
+		{RunID: 4, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Status: "in_progress", CreatedAt: now.Add(-time.Minute)},
+		{RunID: 5, ProjectID: 1, WorkflowID: 11, Workflow: "Check", Branch: "main", Conclusion: "success", Status: "completed",
 			DurationSec: 300, CreatedAt: now.Add(-30 * time.Minute)},
 	}
-	runs := []model.RunRow{{
-		RunID: 5, ProjectID: 1, WorkflowID: 10, Project: "nsgo-dev/nsgo", Workflow: "Test",
-		Branch: "main", Status: "completed", Conclusion: "success", CreatedAt: now.Add(-90 * time.Minute),
-		DurationSec: 420, DisplayTitle: "fix: cache", HTMLURL: "https://github.com/nsgo-dev/nsgo/actions/runs/5",
-	}}
+	runs := []model.RunRow{
+		{RunID: 3, ProjectID: 1, WorkflowID: 10, Project: "nsgo-dev/nsgo", Workflow: "Test",
+			Branch: "main", Status: "completed", Conclusion: "success", CreatedAt: now.Add(-90 * time.Minute),
+			DurationSec: 420, DisplayTitle: "fix: cache", HTMLURL: "https://github.com/nsgo-dev/nsgo/actions/runs/3"},
+		{RunID: 5, ProjectID: 1, WorkflowID: 11, Project: "nsgo-dev/nsgo", Workflow: "Check",
+			Branch: "main", Status: "completed", Conclusion: "success", CreatedAt: now.Add(-30 * time.Minute),
+			DurationSec: 300, DisplayTitle: "chore: lint", HTMLURL: "https://github.com/nsgo-dev/nsgo/actions/runs/5"},
+		{RunID: 4, ProjectID: 1, WorkflowID: 10, Project: "nsgo-dev/nsgo", Workflow: "Test",
+			Branch: "feat/x", Status: "in_progress", CreatedAt: now.Add(-time.Minute), RunNumber: 88,
+			Actor: "haduki", DisplayTitle: "feat: x", HTMLURL: "https://github.com/nsgo-dev/nsgo/actions/runs/4"},
+	}
 	store := &fakeStore{projects: []model.Project{project}, rows: rows, runs: map[int64][]model.RunRow{1: runs}}
 	server := newServer(store, "")
 	defer server.Close()
@@ -622,18 +644,29 @@ func TestObservatoryGameAggregates(t *testing.T) {
 		Game struct {
 			Org   string `json:"org"`
 			Level int    `json:"level"`
+			Kills int    `json:"kills"`
+			Boss  *struct {
+				Repo string `json:"repo"`
+			} `json:"boss"`
 			Repos []struct {
 				Name    string   `json:"name"`
 				Level   int      `json:"level"`
 				Streak  int      `json:"streak"`
 				Running int      `json:"running"`
+				Status  string   `json:"status"`
+				Rate    float64  `json:"rate"`
 				History []string `json:"history"`
 			} `json:"repos"`
 			Events []struct {
-				Conclusion string `json:"conclusion"`
+				Kind      string  `json:"kind"`
+				RunNumber int64   `json:"run_number"`
+				Actor     string  `json:"actor"`
+				Progress  float64 `json:"progress"`
+				XP        int     `json:"xp"`
 			} `json:"events"`
-			Running int `json:"running"`
-			Quests  []struct {
+			Running   int `json:"running"`
+			BestCombo int `json:"best_combo"`
+			Quests    []struct {
 				Key string `json:"key"`
 			} `json:"quests"`
 			Heat [][]int `json:"heat"`
@@ -647,17 +680,32 @@ func TestObservatoryGameAggregates(t *testing.T) {
 		t.Fatalf("game = %+v", game)
 	}
 	repo := game.Repos[0]
-	if repo.Name != "nsgo" || repo.Level < 1 || repo.Streak != 3 || repo.Running != 1 {
+	if repo.Name != "nsgo" || repo.Level != 1 || repo.Streak != 3 || repo.Running != 1 || repo.Status != "running" {
 		t.Errorf("repo = %+v", repo)
 	}
-	if len(repo.History) < 3 || repo.History[len(repo.History)-1] != "success" {
+	if want := []string{"failure", "success", "success", "success"}; len(repo.History) != len(want) {
 		t.Errorf("history = %+v", repo.History)
 	}
-	if game.Running != 1 {
-		t.Errorf("running = %d", game.Running)
+	if repo.Rate != 0.75 {
+		t.Errorf("rate = %v", repo.Rate)
 	}
-	if len(game.Events) == 0 || game.Events[0].Conclusion != "success" {
-		t.Errorf("events = %+v", game.Events)
+	if game.Running != 1 || game.BestCombo != 3 || game.Kills != 1 || game.Boss != nil {
+		t.Errorf("running=%d best_combo=%d kills=%d boss=%+v", game.Running, game.BestCombo, game.Kills, game.Boss)
+	}
+	if len(game.Events) < 2 || game.Events[0].Kind != "start" || game.Events[0].RunNumber != 88 || game.Events[0].Actor != "haduki" {
+		t.Fatalf("events = %+v", game.Events)
+	}
+	if game.Events[0].Progress <= 0 || game.Events[0].Progress >= 1 {
+		t.Errorf("progress = %v", game.Events[0].Progress)
+	}
+	foundCheck := false
+	for _, event := range game.Events {
+		if event.Kind == "success" && event.XP == 15 {
+			foundCheck = true
+		}
+	}
+	if !foundCheck {
+		t.Errorf("no success event with 15 XP: %+v", game.Events)
 	}
 	if len(game.Quests) != 4 {
 		t.Errorf("quests = %+v", game.Quests)
