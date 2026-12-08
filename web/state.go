@@ -8,216 +8,125 @@ import (
 	"time"
 )
 
-// WindowStats mirrors the API's aggregate block.
-type WindowStats struct {
-	Total          int      `json:"total"`
-	Success        int      `json:"success"`
-	Failure        int      `json:"failure"`
-	Other          int      `json:"other"`
+type Readouts struct {
+	RunsPerDay         float64 `json:"runs_per_day"`
+	HoursPerDay        float64 `json:"hours_per_day"`
+	AverageConcurrency float64 `json:"average_concurrency"`
+	PeakConcurrency    int     `json:"peak_concurrency"`
+}
+
+type Entry struct {
+	ID             string   `json:"id"`
+	Kind           string   `json:"kind"`
+	Name           string   `json:"name"`
+	Project        string   `json:"project"`
+	Sub            string   `json:"sub"`
+	RunsPerDay     float64  `json:"runs_per_day"`
+	HoursPerDay    float64  `json:"hours_per_day"`
+	AverageMinutes *float64 `json:"average_minutes"`
 	SuccessRate    *float64 `json:"success_rate"`
-	AverageSeconds *int64   `json:"average_s"`
-	P50Seconds     *int64   `json:"p50_s"`
-	P95Seconds     *int64   `json:"p95_s"`
-	MaxSeconds     *int64   `json:"max_s"`
-	MaxWorkflow    string   `json:"max_workflow"`
+	ShareHours     float64  `json:"share_hours"`
+	ShareRuns      *float64 `json:"share_runs"`
 }
 
-// DayBucket mirrors one UTC day of counts.
-type DayBucket struct {
-	Date        string   `json:"date"`
-	Total       int      `json:"total"`
-	Success     int      `json:"success"`
-	Failure     int      `json:"failure"`
-	Other       int      `json:"other"`
-	SuccessRate *float64 `json:"success_rate"`
+type LaneRun struct {
+	Start      float64 `json:"start"`
+	Duration   float64 `json:"duration"`
+	Conclusion string  `json:"conclusion"`
 }
 
-// SyncInfo mirrors one pull attempt.
-type SyncInfo struct {
-	At         time.Time `json:"at"`
-	Status     string    `json:"status"`
-	Pages      int       `json:"pages"`
-	Requests   int       `json:"requests"`
-	DurationMS int64     `json:"duration_ms"`
-	Error      string    `json:"error"`
-	AgeSeconds int64     `json:"age_seconds"`
-}
-
-// RunInfo mirrors one workflow run.
-type RunInfo struct {
-	RunID       int64     `json:"run_id"`
+type Lane struct {
+	Name        string    `json:"name"`
 	Project     string    `json:"project"`
-	Workflow    string    `json:"workflow"`
-	Title       string    `json:"title"`
-	SHA         string    `json:"sha"`
-	PRNumber    *int      `json:"pr_number"`
-	Event       string    `json:"event"`
-	Branch      string    `json:"branch"`
-	Status      string    `json:"status"`
-	Conclusion  string    `json:"conclusion"`
-	CreatedAt   time.Time `json:"created_at"`
-	DurationSec int64     `json:"duration_s"`
-	HTMLURL     string    `json:"html_url"`
+	RunsPerDay  float64   `json:"runs_per_day"`
+	HoursPerDay float64   `json:"hours_per_day"`
+	Fail        bool      `json:"fail"`
+	Runs        []LaneRun `json:"runs"`
 }
 
-// DurationDay mirrors one day of workflow durations.
-type DurationDay struct {
-	Date           string `json:"date"`
-	Runs           int    `json:"runs"`
-	AverageSeconds *int64 `json:"average_s"`
-	P50Seconds     *int64 `json:"p50_s"`
-	MaxSeconds     *int64 `json:"max_s"`
+type Pulse struct {
+	Points []float64 `json:"points"`
+	Max    float64   `json:"max"`
+	Lanes  []Lane    `json:"lanes"`
 }
 
-// JobComponent mirrors one job name aggregate.
-type JobComponent struct {
-	Name           string `json:"name"`
-	Samples        int    `json:"samples"`
-	AverageSeconds *int64 `json:"average_s"`
-	P50Seconds     *int64 `json:"p50_s"`
+type Finding struct {
+	Severity        string `json:"severity"`
+	Title           string `json:"title"`
+	Body            string `json:"body"`
+	Evidence        string `json:"evidence"`
+	EvidenceCaption string `json:"evidence_caption"`
+	Check           string `json:"check"`
+	Target          string `json:"target"`
 }
 
-// JobInfo mirrors one job of the latest run.
-type JobInfo struct {
-	JobID       int64      `json:"job_id"`
-	Name        string     `json:"name"`
-	Conclusion  string     `json:"conclusion"`
-	DurationSec int64      `json:"duration_s"`
-	StartedAt   *time.Time `json:"started_at"`
+type Lever struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Project        string  `json:"project"`
+	RunsPerDay     float64 `json:"runs_per_day"`
+	AverageMinutes float64 `json:"average_minutes"`
+	HoursPerDay    float64 `json:"hours_per_day"`
 }
 
-// WorkflowInfo mirrors one CI workflow of a project.
-type WorkflowInfo struct {
-	WorkflowID    int64          `json:"workflow_id"`
-	Name          string         `json:"name"`
-	Path          string         `json:"path"`
-	Stats         WindowStats    `json:"stats"`
-	LastRun       *RunInfo       `json:"last_run"`
-	DurationTrend []DurationDay  `json:"duration_trend"`
-	Components    []JobComponent `json:"components"`
-	LatestJobs    []JobInfo      `json:"latest_jobs"`
+type WhatIf struct {
+	TotalHoursPerDay float64 `json:"total_hours_per_day"`
+	Levers           []Lever `json:"levers"`
 }
 
-// ProjectInfo mirrors one project card.
-type ProjectInfo struct {
-	ID        int64          `json:"id"`
-	Org       string         `json:"org"`
-	FullName  string         `json:"full_name"`
-	Enabled   bool           `json:"enabled"`
-	Archived  bool           `json:"archived"`
-	Stats     WindowStats    `json:"stats"`
-	Daily     []DayBucket    `json:"daily"`
-	Workflows []WorkflowInfo `json:"workflows"`
-	LastRun   *RunInfo       `json:"last_run"`
-	LastSync  *SyncInfo      `json:"last_sync"`
+type Observatory struct {
+	WindowDays  int                `json:"window_days"`
+	From        time.Time          `json:"from"`
+	To          time.Time          `json:"to"`
+	Org         string             `json:"org"`
+	ReposTotal  int                `json:"repos_total"`
+	ReposActive int                `json:"repos_active"`
+	Readouts    Readouts           `json:"readouts"`
+	Pulse       Pulse              `json:"pulse"`
+	Anatomy     map[string][]Entry `json:"anatomy"`
+	Findings    []Finding          `json:"findings"`
+	WhatIf      WhatIf             `json:"what_if"`
+	Ledger      []Entry            `json:"ledger"`
+	Notes       string             `json:"notes"`
 }
 
-// StatusResponse mirrors the banner response.
-type StatusResponse struct {
-	Overall          string      `json:"overall"`
-	GeneratedAt      time.Time   `json:"generated_at"`
-	WindowDays       int         `json:"window_days"`
-	Totals           WindowStats `json:"totals"`
-	IngestionHealthy bool        `json:"ingestion_healthy"`
-	LastSync         *SyncInfo   `json:"last_sync"`
-	StoredRuns       int         `json:"stored_runs"`
-	Projects         int         `json:"projects"`
-	Workflows        int         `json:"workflows"`
-}
-
-// SyncRow mirrors one ingestion table row.
-type SyncRow struct {
-	ID           int64      `json:"id"`
-	Project      string     `json:"project"`
-	Workflow     string     `json:"workflow"`
-	Kind         string     `json:"kind"`
-	At           time.Time  `json:"at"`
-	FinishedAt   *time.Time `json:"finished_at"`
-	Status       string     `json:"status"`
-	Pages        int        `json:"pages"`
-	Requests     int        `json:"requests"`
-	RunsSeen     int        `json:"runs_seen"`
-	RunsInserted int        `json:"runs_inserted"`
-	RunsUpdated  int        `json:"runs_updated"`
-	DurationMS   int64      `json:"duration_ms"`
-	Error        string     `json:"error"`
-}
-
-// Snapshot is one consistent read of the status API.
 type Snapshot struct {
-	Status    StatusResponse
-	Projects  []ProjectInfo
-	Runs      []RunInfo
-	Syncs     []SyncRow
-	FetchedAt time.Time
+	Observatory Observatory
+	FetchedAt   time.Time
 }
 
-// Source loads a snapshot for a time window in days.
+// Source loads one observatory snapshot.
 type Source interface {
-	Load(ctx context.Context, days int) (Snapshot, error)
+	Load(ctx context.Context) (Snapshot, error)
 }
 
-// HTTPClient reads the status API over HTTP.
+// HTTPClient reads the observatory API.
 type HTTPClient struct {
 	BaseURL string
 	client  *http.Client
 }
 
-// NewHTTPClient returns a client rooted at baseURL.
 func NewHTTPClient(baseURL string) *HTTPClient {
-	return &HTTPClient{BaseURL: baseURL, client: &http.Client{Timeout: 15 * time.Second}}
+	return &HTTPClient{BaseURL: baseURL, client: &http.Client{Timeout: 20 * time.Second}}
 }
 
-// Load fetches the four API documents in sequence.
-func (c *HTTPClient) Load(ctx context.Context, days int) (Snapshot, error) {
-	if days <= 0 {
-		days = 1
-	}
-	var snap Snapshot
-	if err := c.get(ctx, fmt.Sprintf("/api/status?days=%d", days), &snap.Status); err != nil {
-		return Snapshot{}, err
-	}
-	var projects struct {
-		Projects []ProjectInfo `json:"projects"`
-	}
-	if err := c.get(ctx, fmt.Sprintf("/api/projects?days=%d", days), &projects); err != nil {
-		return Snapshot{}, err
-	}
-	var runs struct {
-		Runs []RunInfo `json:"runs"`
-	}
-	if err := c.get(ctx, "/api/runs?limit=50", &runs); err != nil {
-		return Snapshot{}, err
-	}
-	var syncs struct {
-		Syncs []SyncRow `json:"syncs"`
-	}
-	if err := c.get(ctx, "/api/syncs?limit=10", &syncs); err != nil {
-		return Snapshot{}, err
-	}
-	snap.Projects = projects.Projects
-	snap.Runs = runs.Runs
-	snap.Syncs = syncs.Syncs
-	snap.FetchedAt = time.Now()
-	return snap, nil
-}
-
-func (c *HTTPClient) get(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+func (c *HTTPClient) Load(ctx context.Context) (Snapshot, error) {
+	var observatory Observatory
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/observatory?days=7", nil)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s returned %d", path, resp.StatusCode)
+		return Snapshot{}, fmt.Errorf("/api/observatory returned %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode %s: %w", path, err)
+	if err := json.NewDecoder(resp.Body).Decode(&observatory); err != nil {
+		return Snapshot{}, fmt.Errorf("decode observatory: %w", err)
 	}
-	return nil
+	return Snapshot{Observatory: observatory, FetchedAt: time.Now()}, nil
 }

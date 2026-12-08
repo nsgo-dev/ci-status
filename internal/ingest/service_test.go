@@ -511,6 +511,10 @@ func (m *memStore) AllLatestJobs(context.Context) (map[int64]map[int64][]model.J
 	return result, nil
 }
 
+func (m *memStore) JobPlatformRows(context.Context, time.Time) ([]model.JobPlatformRow, error) {
+	return nil, nil
+}
+
 func (m *memStore) CountMetrics(context.Context) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

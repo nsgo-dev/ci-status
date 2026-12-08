@@ -1,9 +1,8 @@
 # ci-status
 
-A status page for the CI runs of public GitHub projects. A poller pulls
-workflow runs from the GitHub Actions API into PostgreSQL, and an NSGo web
-app shows success rates, run volume, durations, recent runs, and ingestion
-health.
+A CI observatory for public GitHub projects. A poller pulls workflow runs
+and sampled jobs from the GitHub Actions API into PostgreSQL, and an NSGo web
+app shows concurrency, duration anatomy, audit findings, and a raw ledger.
 
 ## Layout
 
@@ -59,11 +58,11 @@ the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT`
 per sync. A run's jobs are stored once and marked in
 `ci_metrics.jobs_fetched_at`.
 
-Statistics, the banner, daily bars, and recent runs use selected workflows
-only. Workflow-scoped paging also keeps the newest 1,000 runs of a CI workflow
-instead of sharing the repository-wide limit with triage and deployment
-workflows. The selection is stored in `project_workflows.selected`; update it
-there to add or remove a workflow.
+The observatory uses selected workflows only. Workflow-scoped paging also
+keeps the newest 1,000 runs of a CI workflow instead of sharing the
+repository-wide limit with triage and deployment workflows. The selection is
+stored in `project_workflows.selected`; update it there to add or remove a
+workflow.
 
 The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does
 not backfill further back than that; the watermark keeps new runs flowing.
@@ -83,31 +82,40 @@ CLI defaults to a 5 minute budget for backfills.
 | `GET /api/projects/{id}/runs?limit=20&offset=0` | recent runs for one project |
 | `GET /api/runs?limit=20` | latest runs across projects |
 | `GET /api/syncs?limit=20` | pull telemetry |
+| `GET /api/observatory?days=7` | readouts, 24h pulse and lanes, anatomy, findings, what-if levers, ledger |
 
-Banner thresholds use the selected window's success rate over
-`success + failure`: `>= 99%` operational, `>= 95%` degraded, otherwise
-outage. `cancelled`, `skipped`, `neutral`, and `stale` runs count as other
-and do not enter the rate or duration statistics. `days` accepts 1, 7, or 30.
-Recent runs list completed runs from selected workflows only. Each workflow
-carries a 30-day duration trend, the longest job components with their
-median and average durations, and the jobs of its latest completed run. Ingestion is
-flagged unhealthy when the latest sync is older than 15 minutes or failed.
+The observatory window is seven days. Readouts: runs per day, runner-hours
+per day, and the 24-hour average and peak concurrency. Concurrency is computed
+from the start and end of stored runs; the pulse curve buckets the last 24
+hours into ten-minute averages. Lanes sample runs from the four busiest
+workflows. Anatomy and the ledger aggregate completed runs by repository and
+workflow. Findings are generated from the top consumer, never-success
+workflows, duration regressions, cancellation share, and peak-to-average
+concurrency. Platform entries come from job names and runner names; jobs with
+no platform token default to Linux. Job sampling and run concurrency are
+labeled as sampled where they are partial.
 
 ## Frontend
 
 `web` is an NSGo app module. Its `go.mod` requires NSGo v0.5.0 and pins
 `github.com/nsgo-dev/nsgo/cmd/nsgo` as a tool, so `go tool nsgo` builds the
 project's exact version without a global install. The app fetches the API
-from its own origin, refreshes every 30 seconds, and has 24h, 7d, and 30d
-windows.
+from its own origin and refreshes every 30 seconds.
 
-The page is a dark dashboard: success rate, failed builds, and average
-duration cards; the latest completed CI executions; ingestion progress,
-stored records, and sync cadence; tracked projects, CI workflow count, and
-the overall status; then one card per project with its CI workflows, daily
-bars, and a daily table. Each workflow expands to a duration panel: a 30-day
-median duration trend, the job components by median duration, and the jobs
-of the latest completed run.
+The page is a four-view observatory with a left rail and a persistent
+inspector:
+
+- Pulse: 24-hour concurrency curve, time slider and playback, and workflow
+  lanes of sampled runs.
+- Anatomy: repository or workflow bubbles on log-log run-frequency and
+  duration axes, with top-consumer bars.
+- Audit: generated findings and three what-if sliders that compute daily
+  savings.
+- Ledger: every repository, workflow, and platform aggregate with filters,
+  search, sort, and share bars.
+
+Selecting a bubble, finding, or ledger row updates the inspector. Keys 1–4
+switch views and Space plays or pauses the pulse.
 
 The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
 links it as `web/dist/site`, which the Go server serves. Hashed assets are

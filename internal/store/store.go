@@ -602,7 +602,8 @@ func (s *Store) CountMetrics(ctx context.Context) (int, error) {
 // time, optionally for one project.
 func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
 	query := `SELECT m.project_id, m.workflow_id, m.workflow, m.conclusion,
-	                 m.status, m.duration_s, m.run_created_at
+	                 m.status, m.duration_s, m.run_created_at, m.run_started_at,
+	                 m.run_completed_at
 	          FROM ci_metrics m
 	          JOIN project_workflows w ON w.project_id = m.project_id
 	               AND w.workflow_id = m.workflow_id AND w.selected
@@ -622,7 +623,32 @@ func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time
 	for rows.Next() {
 		var row model.MetricRow
 		if err := rows.Scan(&row.ProjectID, &row.WorkflowID, &row.Workflow,
-			&row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt); err != nil {
+			&row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
+			&row.StartedAt, &row.CompletedAt); err != nil {
+			return nil, err
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+// JobPlatformRows returns job durations in the window for platform estimates.
+func (s *Store) JobPlatformRows(ctx context.Context, since time.Time) ([]model.JobPlatformRow, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT j.name, j.runner_name, j.duration_s, j.started_at
+		 FROM ci_jobs j
+		 JOIN project_workflows w ON w.project_id = j.project_id
+		      AND w.workflow_id = j.workflow_id AND w.selected
+		 WHERE j.started_at >= $1 AND j.duration_s > 0`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []model.JobPlatformRow
+	for rows.Next() {
+		var row model.JobPlatformRow
+		if err := rows.Scan(&row.Name, &row.RunnerName, &row.DurationSec, &row.StartedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, row)

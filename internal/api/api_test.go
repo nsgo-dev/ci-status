@@ -30,7 +30,12 @@ type fakeStore struct {
 	lastByWorkflow map[int64]map[int64]model.RunRow
 	components     map[int64]map[int64][]model.JobComponent
 	latestJobs     map[int64]map[int64][]model.Job
+	platformRows   []model.JobPlatformRow
 	pingError      error
+}
+
+func (f *fakeStore) JobPlatformRows(context.Context, time.Time) ([]model.JobPlatformRow, error) {
+	return f.platformRows, nil
 }
 
 func (f *fakeStore) AllJobComponents(context.Context, time.Time) (map[int64]map[int64][]model.JobComponent, error) {
@@ -501,4 +506,91 @@ func TestHealthzReportsDatabaseFailure(t *testing.T) {
 
 func ptrInt(value int64) *int64 {
 	return &value
+}
+
+func TestObservatoryAggregates(t *testing.T) {
+	now := time.Now()
+	started := now.Add(-2 * time.Hour)
+	completed := now.Add(-time.Hour)
+	rows := []model.MetricRow{}
+	for i := 0; i < 10; i++ {
+		rows = append(rows, model.MetricRow{
+			ProjectID: 1, WorkflowID: 42, Workflow: "Test", Conclusion: "success", Status: "completed",
+			DurationSec: 600, CreatedAt: now.Add(-time.Duration(i) * time.Hour), StartedAt: &started, CompletedAt: &completed,
+		})
+	}
+	rows = append(rows, model.MetricRow{
+		ProjectID: 1, WorkflowID: 42, Workflow: "Test", Conclusion: "failure", Status: "completed",
+		DurationSec: 1200, CreatedAt: now.Add(-3 * time.Hour), StartedAt: &started, CompletedAt: &completed,
+	})
+	store := &fakeStore{
+		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo"}},
+		rows:     rows,
+		platformRows: []model.JobPlatformRow{
+			{Name: "test (ubuntu)", RunnerName: "GitHub Actions", DurationSec: 3600, StartedAt: now},
+			{Name: "Windows tests", RunnerName: "GitHub Actions", DurationSec: 1800, StartedAt: now},
+		},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		WindowDays int `json:"window_days"`
+		Readouts   struct {
+			RunsPerDay  float64 `json:"runs_per_day"`
+			HoursPerDay float64 `json:"hours_per_day"`
+			Average     float64 `json:"average_concurrency"`
+			Peak        int     `json:"peak_concurrency"`
+		} `json:"readouts"`
+		Pulse struct {
+			Points []float64 `json:"points"`
+			Lanes  []struct {
+				Name string `json:"name"`
+			} `json:"lanes"`
+		} `json:"pulse"`
+		Anatomy struct {
+			Repos []struct {
+				Name string `json:"name"`
+			} `json:"repos"`
+			Flows []struct {
+				Name string `json:"name"`
+			} `json:"flows"`
+		} `json:"anatomy"`
+		Findings []struct {
+			Severity string `json:"severity"`
+		} `json:"findings"`
+		WhatIf struct {
+			Levers []struct {
+				Name string `json:"name"`
+			} `json:"levers"`
+		} `json:"what_if"`
+		Ledger []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+		} `json:"ledger"`
+	}
+	if code := getJSON(t, server, "/api/observatory?days=7", &response); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if response.WindowDays != 7 || response.Readouts.RunsPerDay < 1 {
+		t.Errorf("readouts = %+v", response)
+	}
+	if len(response.Pulse.Points) != 144 {
+		t.Errorf("pulse points = %d", len(response.Pulse.Points))
+	}
+	if len(response.Pulse.Lanes) == 0 || response.Pulse.Lanes[0].Name != "Test" {
+		t.Errorf("lanes = %+v", response.Pulse.Lanes)
+	}
+	if len(response.Anatomy.Repos) != 1 || len(response.Anatomy.Flows) != 1 {
+		t.Errorf("anatomy = %+v", response.Anatomy)
+	}
+	if len(response.Findings) == 0 {
+		t.Error("expected findings")
+	}
+	if len(response.WhatIf.Levers) != 1 || response.WhatIf.Levers[0].Name != "Test" {
+		t.Errorf("levers = %+v", response.WhatIf.Levers)
+	}
+	if len(response.Ledger) < 3 {
+		t.Errorf("ledger = %+v", response.Ledger)
+	}
 }

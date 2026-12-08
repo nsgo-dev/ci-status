@@ -49,6 +49,7 @@ type Store interface {
 	AllJobComponents(ctx context.Context, since time.Time) (map[int64]map[int64][]model.JobComponent, error)
 	AllLatestJobs(ctx context.Context) (map[int64]map[int64][]model.Job, error)
 	CountMetrics(ctx context.Context) (int, error)
+	JobPlatformRows(ctx context.Context, since time.Time) ([]model.JobPlatformRow, error)
 }
 
 // Server serves the JSON API and static assets.
@@ -73,6 +74,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/runs", s.handleProjectRuns)
 	mux.HandleFunc("GET /api/runs", s.handleRuns)
 	mux.HandleFunc("GET /api/syncs", s.handleSyncs)
+	mux.HandleFunc("GET /api/observatory", s.handleObservatory)
 	mux.HandleFunc("GET /{path...}", s.handleWeb)
 	return mux
 }

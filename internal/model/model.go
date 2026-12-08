@@ -61,6 +61,16 @@ type MetricRow struct {
 	Status      string
 	DurationSec int64
 	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+}
+
+// JobPlatformRow is a job duration used to estimate platform shares.
+type JobPlatformRow struct {
+	Name        string
+	RunnerName  string
+	DurationSec int64
+	StartedAt   time.Time
 }
 
 // RunRow is the read model for the recent runs table.

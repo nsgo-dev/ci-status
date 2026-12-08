@@ -16,7 +16,7 @@ type fakeSource struct {
 	err      error
 }
 
-func (f fakeSource) Load(context.Context, int) (Snapshot, error) {
+func (f fakeSource) Load(context.Context) (Snapshot, error) {
 	if f.err != nil {
 		return Snapshot{}, f.err
 	}
@@ -24,129 +24,100 @@ func (f fakeSource) Load(context.Context, int) (Snapshot, error) {
 }
 
 func fixture() Snapshot {
-	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	stats := WindowStats{Total: 100, Success: 99, Failure: 1, Other: 0,
-		SuccessRate: floatPtr(0.99), AverageSeconds: intPtr(65), P50Seconds: intPtr(60),
-		P95Seconds: intPtr(240), MaxSeconds: intPtr(420), MaxWorkflow: "Test"}
-	daily := make([]DayBucket, 30)
-	for i := range daily {
-		date := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
-		rate := 0.9
-		if i == 29 {
-			daily[i] = DayBucket{Date: date}
-			continue
-		}
-		daily[i] = DayBucket{Date: date, Total: 10, Success: 9, Failure: 1, SuccessRate: &rate}
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	points := make([]float64, 144)
+	for i := range points {
+		points[i] = 10 + float64(i%20)
 	}
-	older := RunInfo{RunID: 8, Project: "nsgo-dev/nsgo", Workflow: "Test", Title: "Fix: earlier change",
-		Status: "completed", Conclusion: "success", CreatedAt: now.Add(-20 * time.Minute),
-		DurationSec: 30, HTMLURL: "https://example.invalid/8"}
-	run := RunInfo{RunID: 9, Project: "nsgo-dev/nsgo", Workflow: "Test", Title: "Fix: memory leak",
-		SHA: "abc1234", PRNumber: ptrInt(42), Event: "pull_request", Branch: "codex/fix-leak",
-		Status: "completed", Conclusion: "success", CreatedAt: now.Add(-5 * time.Minute),
-		DurationSec: 65, HTMLURL: "https://example.invalid/9"}
-	trend := make([]DurationDay, 30)
-	for i := range trend {
-		date := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
-		average := int64(60 + i)
-		trend[i] = DurationDay{Date: date, Runs: 1, AverageSeconds: &average, P50Seconds: &average, MaxSeconds: &average}
+	points[60] = 40
+	repos := []Entry{{
+		ID: "repo:nsgo-dev/nsgo", Kind: "repo", Name: "nsgo", Project: "nsgo-dev/nsgo",
+		RunsPerDay: 10, HoursPerDay: 20, AverageMinutes: floatPtr(5), SuccessRate: floatPtr(0.8),
+		ShareHours: 40, ShareRuns: floatPtr(10),
+	}}
+	flows := []Entry{
+		{ID: "flow:nsgo-dev/nsgo/Test", Kind: "flow", Name: "Test", Project: "nsgo",
+			RunsPerDay: 8, HoursPerDay: 18, AverageMinutes: floatPtr(9), SuccessRate: floatPtr(0.75),
+			ShareHours: 36, ShareRuns: floatPtr(8)},
+		{ID: "flow:nsgo-dev/nsgo/Check", Kind: "flow", Name: "Check", Project: "nsgo",
+			RunsPerDay: 4, HoursPerDay: 9, AverageMinutes: floatPtr(7), SuccessRate: floatPtr(0.9),
+			ShareHours: 18, ShareRuns: floatPtr(4)},
 	}
-	workflow := WorkflowInfo{WorkflowID: 42, Name: "Test", Path: ".github/workflows/test.yml",
-		Stats: stats, LastRun: &run, DurationTrend: trend,
-		Components: []JobComponent{{Name: "test", Samples: 10, AverageSeconds: intPtr(120), P50Seconds: intPtr(120)}},
-		LatestJobs: []JobInfo{{JobID: 7, Name: "test", Conclusion: "success", DurationSec: 120}}}
-	sync := SyncRow{ID: 5, Project: "nsgo-dev/nsgo", Workflow: "Test", Kind: "workflow",
-		At: now.Add(-time.Minute), Status: "budget_exceeded", Pages: 3, Requests: 4,
-		RunsSeen: 300, RunsInserted: 250, RunsUpdated: 50, DurationMS: 812}
-	syncInfo := SyncInfo{At: now.Add(-time.Minute), Status: "done", Pages: 2, Requests: 3, DurationMS: 450}
-	project := ProjectInfo{ID: 1, Org: "nsgo-dev", FullName: "nsgo-dev/nsgo", Enabled: true,
-		Stats: stats, Daily: daily, Workflows: []WorkflowInfo{workflow},
-		LastRun: &run, LastSync: &syncInfo}
-	return Snapshot{
-		Status: StatusResponse{Overall: "operational", WindowDays: 1, Totals: stats,
-			IngestionHealthy: true, LastSync: &syncInfo, StoredRuns: 3003, Projects: 19, Workflows: 5},
-		Projects:  []ProjectInfo{project},
-		Runs:      []RunInfo{run, older},
-		Syncs:     []SyncRow{sync},
-		FetchedAt: now,
-	}
+	platforms := []Entry{{ID: "plat:Linux", Kind: "plat", Name: "Linux", Sub: "job 时长",
+		HoursPerDay: 30, ShareHours: 60}}
+	ledger := append(append(append([]Entry{}, repos...), flows...), platforms...)
+	return Snapshot{FetchedAt: now, Observatory: Observatory{
+		WindowDays: 7, From: now.AddDate(0, 0, -7), To: now, Org: "nsgo-dev",
+		ReposTotal: 10, ReposActive: 4,
+		Readouts: Readouts{RunsPerDay: 100, HoursPerDay: 50, AverageConcurrency: 12.5, PeakConcurrency: 40},
+		Pulse: Pulse{Points: points, Max: 40, Lanes: []Lane{{
+			Name: "Test", Project: "nsgo", RunsPerDay: 12, HoursPerDay: 8,
+			Runs: []LaneRun{{Start: 0.1, Duration: 0.01, Conclusion: "success"},
+				{Start: 0.5, Duration: 0.02, Conclusion: "failure"}},
+		}}},
+		Anatomy: map[string][]Entry{"repos": repos, "flows": flows},
+		Findings: []Finding{
+			{Severity: "crit", Title: "Test 在窗口内从未成功", Body: "nsgo：3 次失败、1 次取消、0 次成功。",
+				Evidence: "0 / 3", EvidenceCaption: "成功 / 失败", Check: "→ 查失败原因",
+				Target: "flow:nsgo-dev/nsgo/Test"},
+			{Severity: "high", Title: "Test 一项占全组织约 36% 的时长", Body: "每天约 8 次、18 小时。",
+				Evidence: "18 h", EvidenceCaption: "/ 天", Check: "→ 查触发条件",
+				Target: "flow:nsgo-dev/nsgo/Test"},
+		},
+		WhatIf: WhatIf{TotalHoursPerDay: 50, Levers: []Lever{
+			{ID: "flow:nsgo-dev/nsgo/Test", Name: "Test", Project: "nsgo", RunsPerDay: 8, AverageMinutes: 9, HoursPerDay: 18},
+			{ID: "flow:nsgo-dev/nsgo/Check", Name: "Check", Project: "nsgo", RunsPerDay: 4, AverageMinutes: 7, HoursPerDay: 9},
+		}},
+		Ledger: ledger, Notes: "窗口内 run 时长来自已同步运行。",
+	}}
 }
 
-func TestDashboardRendersSnapshot(t *testing.T) {
+func TestObservatoryRendersAndSwitchesViews(t *testing.T) {
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return Root(cx, fakeSource{snapshot: fixture()})
-	}, nsgotest.Size(1280, 1000))
+	}, nsgotest.Size(1440, 900))
 
-	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:overall") })
-	if got := app.Find("id:overall").Text; got != "All Systems Operational" {
-		t.Errorf("overall = %q", got)
-	}
-	if got := app.Find("id:success-rate").Text; got != "99.0%" {
-		t.Errorf("success rate = %q", got)
-	}
-	if got := app.Find("id:failed-builds").Text; got != "1" {
-		t.Errorf("failed builds = %q", got)
-	}
-	if got := app.Find("id:avg-duration").Text; got != "1m 5s" {
-		t.Errorf("avg duration = %q", got)
-	}
-	if got := app.Find("id:updated").Text; !strings.Contains(got, "Updated") {
-		t.Errorf("updated = %q", got)
-	}
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:readouts") })
 	for _, selector := range []string{
-		"id:project-tile-1",
-		"id:execution-9",
-		"id:stored-runs",
-		"id:ingestion-percent",
-		"id:recent-trend",
-		"id:delta-9",
-		"id:clock",
-		"text:Fix: memory leak",
+		"id:nav-pulse", "id:nav-anatomy", "id:nav-audit", "id:nav-ledger",
+		"id:runs-per-day", "id:hours-per-day", "id:avg-concurrency", "id:peak-concurrency",
+		"id:pulse-lanes", "id:pulse-clock", "id:pulse-slider", "id:inspector-name",
 	} {
 		if !app.Exists(selector) {
 			t.Errorf("missing %s", selector)
 		}
 	}
-	if got := app.Find("id:delta-9").Text; !strings.Contains(got, "35s slower") {
-		t.Errorf("delta = %q", got)
+	if got := app.Find("id:inspector-name").Text; got != "Test" {
+		t.Errorf("inspector name = %q", got)
 	}
 
-	app.Press("id:project-tile-1")
-	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:project-drawer") })
-	for _, selector := range []string{
-		"id:project-name-1",
-		"id:project-state-1",
-		"id:workflow-1-42",
-		"text:Daily data",
-		"text:Duration & trend",
-	} {
-		if !app.Exists(selector) {
-			t.Errorf("missing in drawer: %s", selector)
-		}
+	app.Press("id:nav-anatomy")
+	app.Press("id:anatomy-flows")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:bubble-flow:nsgo-dev/nsgo/Test") })
+	app.Press("id:bubble-flow:nsgo-dev/nsgo/Test")
+	app.Press("id:nav-audit")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:whatif-save") })
+	if got := app.Find("id:whatif-save").Text; got == "" {
+		t.Error("what-if savings empty")
 	}
-	app.Press(`label:Duration & trend`)
-	for _, selector := range []string{
-		"text:DURATION // 30D",
-		"id:dot-matrix",
-		"text:COMPONENTS // MEDIAN JOB",
-		"text:LATEST RUN // JOBS",
-		"text:test",
-	} {
-		if !app.Exists(selector) {
-			t.Errorf("missing after expanding: %s", selector)
-		}
+	if !app.Exists("text:Test 在窗口内从未成功") {
+		t.Error("finding missing")
+	}
+
+	app.Press("id:nav-ledger")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("text:Linux") })
+	if !app.Exists("id:ledger-search") {
+		t.Error("ledger search missing")
 	}
 }
 
-func TestDashboardShowsAPIError(t *testing.T) {
+func TestObservatoryShowsAPIError(t *testing.T) {
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return Root(cx, fakeSource{err: errors.New("api down")})
-	}, nsgotest.Size(1280, 1000))
+	}, nsgotest.Size(1440, 900))
 
-	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:error") })
-	if got := app.Find("id:error").Text; !strings.Contains(got, "api down") {
-		t.Errorf("error = %q", got)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("text:无法读取观测数据：api down") })
+	if !strings.Contains(app.Dump(), "无法读取观测数据") {
+		t.Error("error message missing")
 	}
 }
-
-func ptrInt(value int) *int { return &value }

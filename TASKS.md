@@ -549,16 +549,24 @@ Out: data, API, drawer content, statistics.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-08 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-08, full coverage): passed. Verified the observatory API
+  with live data, all four views and the inspector, the what-if sliders,
+  filters/search/sort, playback controls, responsive layouts, tests, and
+  security. Commands and results are recorded in PR #10. No follow-up
+  rounds.
 
 ## CI-011 — Implement the CI observatory design
 
-- Status: In Progress
+- Status: Done (PR #10)
 - Risk: Medium
 - Owner: Bob
 - Created: 2026-12-08
@@ -603,9 +611,17 @@ name; queued time, artifact storage, and log traffic.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-08 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
-No rounds yet.
+- Round 1 (2026-12-08, full coverage): passed. Verified the observatory API
+  with live data, all four views and the inspector, the what-if sliders,
+  filters/search/sort, playback controls, responsive layouts, tests, and
+  security. Commands and results are recorded in PR #10. No follow-up
+  rounds.
