@@ -1199,7 +1199,7 @@ func gameTheme() *core.Theme {
 		Border: gBorder, Text: gInk, TextMuted: gMuted,
 		Accent: gBlue, AccentHover: gBlue, AccentPressed: gBlue, AccentText: gBg,
 		Danger: gRed, Warning: gAmber, Success: gGreen,
-		Selection: core.RGBA(0x4493F8, 0.25), Focus: gBlue, Scrollbar: gBorder,
+		Selection: core.RGBA(0x4493F8, 0.25), Focus: gAmber, Scrollbar: gBorder,
 		Colors: map[string]core.Color{
 			"line": gLine, "track": gTrack, "knob": gInk, "accentFill": gBlue,
 			"inset": gSurface, "raised": gPanel, "field": gSurface, "fieldBorder": gBorder,
