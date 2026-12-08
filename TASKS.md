@@ -670,3 +670,55 @@ Out: data, layout, and custom component behavior.
 - Round 1 (2026-12-08, full coverage): passed. Verified the themed slider
   and ledger search field, tests, NSGo build, and screenshots. Commands and
   results are recorded in nsgo-dev/ci-status#1. No follow-up rounds.
+
+## CI-013 — Rebuild the page as the CI construction game
+
+- Status: In Review
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-08
+
+### Goal
+
+Replace the four-view observatory with the supplied single-screen
+construction-game design, driven by live GitHub Actions data and NSGo only.
+
+### Scope
+
+In: game aggregate in `GET /api/observatory` (repository level, streak, last
+14 conclusions, workflows, running/queued counts, BUG boss, daily quests,
+today stats, combo, 7×24 heat grid); NSGo layout with top bar, repository
+list, canvas city, live run log, focus card, daily quests, collapsible panels,
+and hidden-HUD mode; GitHub dark palette with the design's eight accent
+colours; tests, README, and task record.
+
+Out: schema migrations, ingestion changes, new API endpoints, deployments,
+or changes to the existing analytics aggregates.
+
+### Acceptance criteria
+
+1. `go build ./...`, `go test -count=1 ./...`, `cd web && go test ./...`, and
+   `go tool nsgo build -target web` exit 0.
+2. The page shows live org level/XP/combo, per-repository level, streak, and
+   14-segment health bars; clicking a row or building opens the detail card.
+3. A default-branch failure produces a BUG boss; no failure produces the
+   peace banner. Running repositories show a worker; failures show fire.
+4. The 7-day heat grid, task log, daily quests, and today statistics render
+   from the API block, not simulated data.
+5. Layout holds at 1440×920, 1100×780, and 800×720 without page scrolling.
+6. No credentials, local paths, or business data in the diff.
+
+### Environment
+
+- Eva status: Environment Ready
+- Eva evidence: existing admission for this repository on 2026-12-08
+  (Go 1.27.4, NSGo v0.5.0); root and web builds pass.
+
+### Rounds
+
+- Round 1 (2026-12-08, full coverage): passed self-test. `go build ./...`,
+  `go test -count=1 ./...`, `cd web && go test -count=1 ./...`, `make check`,
+  and `go tool nsgo build -target web` exit 0. Live API on a local server
+  returns the game block; screenshots at 1440×920, 1100×780, and 800×720
+  show no page scrolling; CDP click on the canvas opens the repository
+  detail card. No follow-up rounds yet.

@@ -2,7 +2,9 @@
 
 A CI observatory for public GitHub projects. A poller pulls workflow runs
 and sampled jobs from the GitHub Actions API into PostgreSQL, and an NSGo web
-app shows concurrency, duration anatomy, audit findings, and a raw ledger.
+app turns them into a single-screen construction game: one building per
+repository, live workers for running jobs, fires for failures, and a BUG boss
+when a default branch stays red.
 
 ## Layout
 
@@ -82,7 +84,7 @@ CLI defaults to a 5 minute budget for backfills.
 | `GET /api/projects/{id}/runs?limit=20&offset=0` | recent runs for one project |
 | `GET /api/runs?limit=20` | latest runs across projects |
 | `GET /api/syncs?limit=20` | pull telemetry |
-| `GET /api/observatory?days=7` | readouts, 24h pulse and lanes, anatomy, findings, what-if levers, ledger |
+| `GET /api/observatory?days=7` | readouts, 24h pulse and lanes, anatomy, findings, what-if levers, ledger, and the game aggregate |
 
 The observatory window is seven days. Readouts: runs per day, runner-hours
 per day, and the 24-hour average and peak concurrency. Concurrency is computed
@@ -95,6 +97,12 @@ concurrency. Platform entries come from job names and runner names; jobs with
 no platform token default to Linux. Job sampling and run concurrency are
 labeled as sampled where they are partial.
 
+`game` adds the page view of the same window: per-repository level, streak,
+last 14 conclusions, current workflows, running and queued counts, a
+repository BUG boss from the latest default-branch failure, today's runs,
+success rate and median duration, quest progress, the best combo, and a 7×24
+heat grid. The page computes no statistics of its own; it renders this block.
+
 ## Frontend
 
 `web` is an NSGo app module. Its `go.mod` requires NSGo v0.5.0 and pins
@@ -102,20 +110,22 @@ labeled as sampled where they are partial.
 project's exact version without a global install. The app fetches the API
 from its own origin and refreshes every 30 seconds.
 
-The page is a four-view observatory with a left rail and a persistent
-inspector:
+The page is one full-screen construction site in the GitHub dark palette.
+The top bar carries the organization level and XP, the current combo, the
+clock, and either the BUG boss or a peace banner. The left panel lists every
+active repository with its level, streak, BUG badge, and a 14-segment health
+bar. The canvas behind the HUD draws an isometric building per repository,
+with height from level, lit windows, workers on running sites, fire on failed
+sites, and a heat grid for the last seven days on the ground. The right panel
+streams the latest successful and failed runs. The bottom bar shows four daily
+quests derived from the same runs plus today's volume, running jobs, and the
+best combo.
 
-- Pulse: 24-hour concurrency curve, time slider and playback, and workflow
-  lanes of sampled runs.
-- Anatomy: repository or workflow bubbles on log-log run-frequency and
-  duration axes, with top-consumer bars.
-- Audit: generated findings and three what-if sliders that compute daily
-  savings.
-- Ledger: every repository, workflow, and platform aggregate with filters,
-  search, sort, and share bars.
-
-Selecting a bubble, finding, or ledger row updates the inspector. Keys 1–4
-switch views and Space plays or pauses the pulse.
+Click a repository row or a building to open its detail card: recent success
+rate, average duration, streak, running workers, pipeline states, and recent
+runs. The left, right, and bottom panels collapse independently, and the eye
+button hides the whole HUD to leave only the city. The game aggregate refreshes
+with the API every 30 seconds.
 
 The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
 links it as `web/dist/site`, which the Go server serves. Hashed assets are

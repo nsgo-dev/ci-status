@@ -74,6 +74,93 @@ type WhatIf struct {
 	Levers           []Lever `json:"levers"`
 }
 
+type GameRun struct {
+	Workflow    string    `json:"workflow"`
+	Branch      string    `json:"branch"`
+	Title       string    `json:"title"`
+	Conclusion  string    `json:"conclusion"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	DurationSec int64     `json:"duration_sec"`
+	URL         string    `json:"url"`
+}
+
+type GameWorkflow struct {
+	Name        string `json:"name"`
+	State       string `json:"state"`
+	DurationSec int64  `json:"duration_sec"`
+}
+
+type GameRepo struct {
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	FullName       string         `json:"full_name"`
+	Level          int            `json:"level"`
+	XP             int            `json:"xp"`
+	Streak         int            `json:"streak"`
+	OKTotal        int            `json:"ok_total"`
+	Rate           float64        `json:"rate"`
+	AverageSeconds float64        `json:"average_seconds"`
+	Running        int            `json:"running"`
+	Boss           bool           `json:"boss"`
+	Accent         string         `json:"accent"`
+	History        []string       `json:"history"`
+	Workflows      []GameWorkflow `json:"workflows"`
+	Recent         []GameRun      `json:"recent"`
+}
+
+type GameEvent struct {
+	Repo        string    `json:"repo"`
+	Workflow    string    `json:"workflow"`
+	Branch      string    `json:"branch"`
+	Title       string    `json:"title"`
+	Conclusion  string    `json:"conclusion"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	DurationSec int64     `json:"duration_sec"`
+	URL         string    `json:"url"`
+}
+
+type GameBoss struct {
+	Repo     string    `json:"repo"`
+	Workflow string    `json:"workflow"`
+	Name     string    `json:"name"`
+	Since    time.Time `json:"since"`
+	HP       int       `json:"hp"`
+}
+
+type GameQuest struct {
+	Key     string `json:"key"`
+	Title   string `json:"title"`
+	Current int    `json:"current"`
+	Goal    int    `json:"goal"`
+	Reward  int    `json:"reward"`
+	Done    bool   `json:"done"`
+}
+
+type Game struct {
+	Org           string      `json:"org"`
+	Initials      string      `json:"initials"`
+	Level         int         `json:"level"`
+	XP            int         `json:"xp"`
+	Coins         int         `json:"coins"`
+	Combo         int         `json:"combo"`
+	BestCombo     int         `json:"best_combo"`
+	Repos         []GameRepo  `json:"repos"`
+	Events        []GameEvent `json:"events"`
+	Boss          *GameBoss   `json:"boss"`
+	Quests        []GameQuest `json:"quests"`
+	RunsToday     int         `json:"runs_today"`
+	SuccessRate   float64     `json:"success_rate"`
+	MedianSeconds int64       `json:"median_seconds"`
+	Running       int         `json:"running"`
+	Queued        int         `json:"queued"`
+	BestBuild     int64       `json:"best_build"`
+	Kills         int         `json:"kills"`
+	Heat          [][]int     `json:"heat"`
+	PeaceSince    *time.Time  `json:"peace_since"`
+}
+
 type Observatory struct {
 	WindowDays  int                `json:"window_days"`
 	From        time.Time          `json:"from"`
@@ -87,6 +174,7 @@ type Observatory struct {
 	Findings    []Finding          `json:"findings"`
 	WhatIf      WhatIf             `json:"what_if"`
 	Ledger      []Entry            `json:"ledger"`
+	Game        Game               `json:"game"`
 	Notes       string             `json:"notes"`
 }
 
