@@ -625,3 +625,42 @@ name; queued time, artifact storage, and log traffic.
   filters/search/sort, playback controls, responsive layouts, tests, and
   security. Commands and results are recorded in PR #10. No follow-up
   rounds.
+
+## CI-012 — Align NSGo controls with the observatory palette
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-08
+
+### Goal
+
+The pulse slider shows NSGo's default accent blue and a white knob, while
+the rest of the page uses the phosphor dark palette. Give the app a theme
+that matches the observatory so built-in controls read as one system.
+
+### Scope
+
+In: a custom NSGo theme derived from the default; palette roles for
+background, surfaces, text, borders, accent, track, knob, field, and status
+colors; forced dark appearance; slider and input styling checks.
+
+Out: data, layout, and custom component behavior.
+
+### Acceptance criteria
+
+1. The pulse slider track, fill, and knob use the observatory line,
+   phosphor, and ink colors; no default blue remains.
+2. The ledger search field matches the dark field palette.
+3. Other built-in controls show no default-theme colors.
+4. Root and web tests pass; NSGo build passes; screenshots at 1600 and 375.
+5. No credentials or local paths.
+
+### Environment
+
+- Eva status: Pending re-check after the change
+- Eva evidence: pending
+
+### Rounds
+
+No rounds yet.
