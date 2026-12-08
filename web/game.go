@@ -35,6 +35,11 @@ var (
 	gMono    = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 )
 
+const (
+	sceneFPS   = 33
+	sceneFrame = time.Second / sceneFPS
+)
+
 type gameUI struct {
 	cx       *core.Scope
 	state    *core.Signal[viewState]
@@ -70,6 +75,7 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		anim:       core.NewSignal(cx, 0),
 		clock:      core.NewSignal(cx, 0),
 		toastRev:   core.NewSignal(cx, 0),
+		scene:      &cityScene{},
 		seenEvents: map[string]bool{},
 		doneQuests: map[string]bool{},
 	}
@@ -100,18 +106,26 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 	frames := 0
 	tick = func() {
 		frames++
-		if frames%4 == 0 {
+		if cx.Env().Lifecycle() == core.LifecycleBackground {
+			cx.AfterFunc(sceneFrame, tick)
+			return
+		}
+		if !ui.Reduce() {
+			ui.anim.Set(ui.anim.Get() + 1)
+		}
+		if frames%sceneFPS == 0 {
 			ui.clock.Set(ui.clock.Get() + 1)
 		}
-		ui.anim.Set(ui.anim.Get() + 1)
-		queue, changed := advanceToasts(ui.toasts, time.Now())
-		ui.toasts = queue
-		if changed {
-			ui.toastRev.Set(ui.toastRev.Get() + 1)
+		if frames%4 == 0 {
+			queue, changed := advanceToasts(ui.toasts, time.Now())
+			ui.toasts = queue
+			if changed {
+				ui.toastRev.Set(ui.toastRev.Get() + 1)
+			}
 		}
-		cx.AfterFunc(250*time.Millisecond, tick)
+		cx.AfterFunc(sceneFrame, tick)
 	}
-	cx.AfterFunc(time.Second, tick)
+	cx.AfterFunc(sceneFrame, tick)
 
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		window := cx.Env().Window()
@@ -146,6 +160,9 @@ func (u *gameUI) absorb(snapshot Snapshot) {
 		u.seeded = true
 		return
 	}
+	if u.scene != nil && !u.Reduce() {
+		u.scene.addCelebrations(fresh, game, u.anim.Get())
+	}
 	var items []toastItem
 	for _, event := range fresh {
 		items = append(items, eventToasts(event)...)
@@ -167,7 +184,30 @@ func (u *gameUI) pulse() core.KeyframeAnimation {
 	if u.Reduce() {
 		return core.KeyframeAnimation{}
 	}
-	return core.KeyframeAnimation{Keyframes: core.KeyframesPulse}
+	return core.KeyframeAnimation{Keyframes: core.KeyframesPulse, Duration: 1200 * time.Millisecond}
+}
+
+// pop and hot approximate the design's pop and glow keyframes with the
+// built-in bounce and pulse, at the design's durations.
+func (u *gameUI) pop() core.KeyframeAnimation {
+	if u.Reduce() {
+		return core.KeyframeAnimation{}
+	}
+	return core.KeyframeAnimation{Keyframes: core.KeyframesBounce, Duration: 500 * time.Millisecond, Iterations: 1}
+}
+
+func (u *gameUI) hotIf(on bool) core.KeyframeAnimation {
+	if !on {
+		return core.KeyframeAnimation{}
+	}
+	return u.hot()
+}
+
+func (u *gameUI) hot() core.KeyframeAnimation {
+	if u.Reduce() {
+		return core.KeyframeAnimation{}
+	}
+	return core.KeyframeAnimation{Keyframes: core.KeyframesPulse, Duration: 1600 * time.Millisecond}
 }
 
 func (u *gameUI) spin() core.KeyframeAnimation {
@@ -228,7 +268,7 @@ func mobileHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
 			gameTitleBlock(ui, gameData(ui), width),
 			core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifySpaceBetween,
 				Gap: 12, Width: core.Pct(100)}, Children: []core.Node{
-				orgCard(gameData(ui)), clockCard(cx, ui, gameData(ui), true)}},
+				orgCard(ui, gameData(ui)), clockCard(cx, ui, gameData(ui), true)}},
 			repoPanel(ui, width),
 			coreCenter(cx, ui, width, core.Pt(420)),
 			eventPanel(ui, width),
@@ -275,10 +315,10 @@ func gameTop(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
 	game := gameData(ui)
 	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignStart, JustifyContent: core.JustifySpaceBetween,
 		Gap: 12, Width: core.Pct(100), PointerEvents: core.PointerEventsNone},
-		Children: []core.Node{orgCard(game), gameTitleBlock(ui, game, width), clockCard(cx, ui, game, true)}}
+		Children: []core.Node{orgCard(ui, game), gameTitleBlock(ui, game, width), clockCard(cx, ui, game, true)}}
 }
 
-func orgCard(game Game) core.Node {
+func orgCard(ui *gameUI, game Game) core.Node {
 	initials := game.Initials
 	if initials == "" {
 		initials = "GH"
@@ -316,10 +356,14 @@ func orgCard(game Game) core.Node {
 				coin(14),
 				core.Text{Content: fmt.Sprint(game.Coins), Style: core.Style{Color: gYellow, FontSize: 13, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
 			}},
-			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Padding: core.Symmetric(2, 9),
-				CornerRadius: 999, Background: comboBackground(game.Combo)}, Children: []core.Node{
-				flameIcon(12, comboColor(game.Combo)),
-				core.Text{Content: fmt.Sprintf("连击 ×%d", game.Combo), Style: core.Style{Color: comboColor(game.Combo), FontSize: 13, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
+			core.View{Style: core.Style{Position: core.Relative}, Children: []core.Node{
+				core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(-2), Right: core.Pt(-2), Bottom: core.Pt(-2), Left: core.Pt(-2),
+					CornerRadius: 999, Background: core.RGBA(0xE3B341, 0.18), Animation: ui.hotIf(game.Combo >= 10)}},
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Padding: core.Symmetric(2, 9),
+					CornerRadius: 999, Background: comboBackground(game.Combo)}, Children: []core.Node{
+					flameIcon(12, comboColor(game.Combo)),
+					core.Text{Content: fmt.Sprintf("连击 ×%d", game.Combo), Style: core.Style{Color: comboColor(game.Combo), FontSize: 13, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
+				}},
 			}},
 		}},
 	}
@@ -631,7 +675,7 @@ func toastView(ui *gameUI) core.Node {
 	}
 	return core.View{TestID: "toast", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14,
 		Padding: core.Edges{Top: 10, Right: 22, Bottom: 10, Left: 10}, Background: core.RGBA(0x0D1117, 0.95), BorderWidth: 1,
-		BorderColor: item.color, CornerRadius: 999, PointerEvents: core.PointerEventsOn,
+		BorderColor: item.color, CornerRadius: 999, PointerEvents: core.PointerEventsOn, Animation: ui.pop(),
 		Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)}, {Blur: 24, Color: glow}}},
 		Children: []core.Node{
 			core.View{Style: core.Style{Width: core.Pt(46), Height: core.Pt(46), CornerRadius: 23, Background: glow, BorderWidth: 2,
