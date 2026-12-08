@@ -43,6 +43,8 @@ func main() {
 
 // Root builds the observatory shell and keeps its interaction state.
 func Root(cx *core.Scope, source Source) core.Node {
+	cx.SetTheme(observatoryTheme())
+	cx.SetSubtreeAppearance(core.AppearanceDark)
 	state := core.NewSignal(cx, viewState{})
 	view := core.NewSignal(cx, "pulse")
 	selected := core.NewSignal(cx, "")
@@ -204,6 +206,27 @@ func bottomRail(view *core.Signal[string]) core.Node {
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Width: core.Pct(100), Background: panel,
 		Borders: core.Edges{Top: 1}, BorderColor: line2}, Children: children}
+}
+
+func observatoryTheme() *core.Theme {
+	theme := core.DefaultTheme().Clone()
+	palette := core.Palette{
+		Background: bg, Surface: panel, SurfaceHover: panel2, SurfacePressed: panel2,
+		Border: line2, Text: ink, TextMuted: muted,
+		Accent: phos, AccentHover: phos, AccentPressed: phos, AccentText: bg,
+		Danger: red, Warning: amber, Success: phos,
+		Selection: core.RGBA(0xb6f34a, 0.25), Focus: phos, Scrollbar: line2,
+		Colors: map[string]core.Color{
+			"line": line, "track": line2, "knob": ink, "accentFill": phos,
+			"inset": panel2, "raised": panel, "field": panel2, "fieldBorder": line2,
+			"faint": faint, "code": panel2, "info": blue, "warn": amber,
+			"danger": red, "up": phos, "down": red,
+		},
+	}
+	theme.Light = palette
+	theme.Dark = palette
+	theme.Mono = mono
+	return theme
 }
 
 func rail(view *core.Signal[string]) core.Node {

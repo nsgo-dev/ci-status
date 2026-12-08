@@ -658,8 +658,12 @@ Out: data, layout, and custom component behavior.
 
 ### Environment
 
-- Eva status: Pending re-check after the change
-- Eva evidence: pending
+- Eva status: Environment Ready
+- Eva evidence: 2026-12-08 on darwin/arm64 with Go 1.27.4 and NSGo v0.5.0.
+  - root `go build ./...` and `go test -count=1 ./...` exit 0
+  - `cd web && go test -count=1 ./...` exit 0
+  - `go tool nsgo build -target web` and `make web-build` exit 0
+  - no database, network, token, or Node needed
 
 ### Rounds
 
