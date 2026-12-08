@@ -91,6 +91,7 @@ type observatory struct {
 	Findings    []observatoryFinding          `json:"findings"`
 	WhatIf      observatoryWhatIf             `json:"what_if"`
 	Ledger      []observatoryEntry            `json:"ledger"`
+	Game        observatoryGame               `json:"game"`
 	Notes       string                        `json:"notes"`
 }
 
@@ -127,12 +128,17 @@ func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "observatory projects", err)
 		return
 	}
-	response := buildObservatory(now, days, projects, rows, jobs)
+	recent, err := s.st.ListRecentRuns(r.Context(), 1200)
+	if err != nil {
+		s.serverError(w, "observatory recent runs", err)
+		return
+	}
+	response := buildObservatory(now, days, projects, rows, jobs, recent)
 	writeJSON(w, http.StatusOK, response)
 }
 
 func buildObservatory(now time.Time, days int, projects []model.Project, rows []model.MetricRow,
-	jobs []model.JobPlatformRow) observatory {
+	jobs []model.JobPlatformRow, recent []model.RunRow) observatory {
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
 
 	repoAggs := map[int64]*aggregation{}
@@ -233,6 +239,7 @@ func buildObservatory(now time.Time, days int, projects []model.Project, rows []
 		Findings: findings,
 		WhatIf:   whatIf,
 		Ledger:   ledger,
+		Game:     buildGame(now, days, projects, rows, recent),
 		Notes: "窗口内 run 时长来自已同步的 GitHub Actions 运行；" +
 			"job 平台占比由 job 名称与 runner 名称推断，未标注平台的 job 归入 Linux；" +
 			"TA 与排序基于已完成 run。排队时间、artifact 存储与日志流量未计入。",

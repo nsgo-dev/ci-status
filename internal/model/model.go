@@ -57,6 +57,7 @@ type MetricRow struct {
 	ProjectID   int64
 	WorkflowID  int64
 	Workflow    string
+	Branch      string
 	Conclusion  string
 	Status      string
 	DurationSec int64

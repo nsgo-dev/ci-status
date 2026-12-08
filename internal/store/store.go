@@ -601,7 +601,7 @@ func (s *Store) CountMetrics(ctx context.Context) (int, error) {
 // ListMetricRows returns metric rows for selected CI workflows since the given
 // time, optionally for one project.
 func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error) {
-	query := `SELECT m.project_id, m.workflow_id, m.workflow, m.conclusion,
+	query := `SELECT m.project_id, m.workflow_id, m.workflow, m.branch, m.conclusion,
 	                 m.status, m.duration_s, m.run_created_at, m.run_started_at,
 	                 m.run_completed_at
 	          FROM ci_metrics m
@@ -623,7 +623,7 @@ func (s *Store) ListMetricRows(ctx context.Context, projectID *int64, since time
 	for rows.Next() {
 		var row model.MetricRow
 		if err := rows.Scan(&row.ProjectID, &row.WorkflowID, &row.Workflow,
-			&row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
+			&row.Branch, &row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
 			&row.StartedAt, &row.CompletedAt); err != nil {
 			return nil, err
 		}

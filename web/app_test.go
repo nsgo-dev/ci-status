@@ -23,6 +23,8 @@ func (f fakeSource) Load(context.Context) (Snapshot, error) {
 	return f.snapshot, nil
 }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func fixture() Snapshot {
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	points := make([]float64, 144)
@@ -69,55 +71,85 @@ func fixture() Snapshot {
 			{ID: "flow:nsgo-dev/nsgo/Check", Name: "Check", Project: "nsgo", RunsPerDay: 4, AverageMinutes: 7, HoursPerDay: 9},
 		}},
 		Ledger: ledger, Notes: "窗口内 run 时长来自已同步运行。",
+		Game: Game{
+			Org: "nsgo-dev", Initials: "NS", Level: 3, XP: 420, Coins: 128, Combo: 4,
+			BestCombo: 9, RunsToday: 36,
+			SuccessRate: 0.82, MedianSeconds: 420, Running: 3, Queued: 2, BestBuild: 75, Kills: 4,
+			Repos: []GameRepo{
+				{ID: "nsgo-dev/nsgo", Name: "nsgo", FullName: "nsgo-dev/nsgo", Level: 4, XP: 420,
+					Streak: 3, OKTotal: 35, Rate: 0.8, AverageSeconds: 610, Running: 2, Accent: "#4493F8",
+					History: []string{"success", "failure", "success", "success", "success", "failure", "success"},
+					Workflows: []GameWorkflow{{Name: "Test", State: "running", DurationSec: 540},
+						{Name: "Check", State: "success", DurationSec: 300}},
+					Recent: []GameRun{{Workflow: "Check", Branch: "main", Title: "fix: cache",
+						Conclusion: "success", Status: "completed", CreatedAt: now.Add(-10 * time.Minute), DurationSec: 300}}},
+				{ID: "nsgo-dev/spruce-app", Name: "spruce-app", FullName: "nsgo-dev/spruce-app", Level: 2, XP: 120,
+					Streak: 0, OKTotal: 10, Rate: 0.5, AverageSeconds: 420, Running: 0, Boss: true, Accent: "#AB7DF8",
+					History:   []string{"success", "failure", "failure", "success", "failure", "success", "failure"},
+					Workflows: []GameWorkflow{{Name: "CI", State: "failure", DurationSec: 420}},
+					Recent: []GameRun{{Workflow: "CI", Branch: "main", Title: "feat: site",
+						Conclusion: "failure", Status: "completed", CreatedAt: now.Add(-5 * time.Minute), DurationSec: 420}}},
+			},
+			Events: []GameEvent{{Repo: "nsgo", Workflow: "Check", Branch: "main", Title: "fix: cache",
+				Conclusion: "success", Status: "completed", CreatedAt: now.Add(-10 * time.Minute), DurationSec: 300}},
+			Boss: &GameBoss{Repo: "spruce-app", Workflow: "CI", Name: "构建虫", Since: now.Add(-2 * time.Hour), HP: 60},
+			Quests: []GameQuest{
+				{Key: "ok", Title: "成功跑完 40 次 workflow", Current: 36, Goal: 40, Reward: 50},
+				{Key: "fix", Title: "修好 3 个失败的 workflow", Current: 3, Goal: 3, Reward: 80, Done: true},
+				{Key: "ship", Title: "发版 / 发布站点成功 4 次", Current: 0, Goal: 4, Reward: 60},
+				{Key: "kill", Title: "击杀 1 只 BUG Boss", Current: 1, Goal: 1, Reward: 120, Done: true},
+			},
+			Heat:       [][]int{{0, 1, 2}, {3, 4, 5}},
+			PeaceSince: nil,
+		},
 	}}
-}
-
-func TestObservatoryRendersAndSwitchesViews(t *testing.T) {
-	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return Root(cx, fakeSource{snapshot: fixture()})
-	}, nsgotest.Size(1440, 900))
-
-	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:readouts") })
-	for _, selector := range []string{
-		"id:nav-pulse", "id:nav-anatomy", "id:nav-audit", "id:nav-ledger",
-		"id:runs-per-day", "id:hours-per-day", "id:avg-concurrency", "id:peak-concurrency",
-		"id:pulse-lanes", "id:pulse-clock", "id:pulse-slider", "id:inspector-name",
-	} {
-		if !app.Exists(selector) {
-			t.Errorf("missing %s", selector)
-		}
-	}
-	if got := app.Find("id:inspector-name").Text; got != "Test" {
-		t.Errorf("inspector name = %q", got)
-	}
-
-	app.Press("id:nav-anatomy")
-	app.Press("id:anatomy-flows")
-	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:bubble-flow:nsgo-dev/nsgo/Test") })
-	app.Press("id:bubble-flow:nsgo-dev/nsgo/Test")
-	app.Press("id:nav-audit")
-	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:whatif-save") })
-	if got := app.Find("id:whatif-save").Text; got == "" {
-		t.Error("what-if savings empty")
-	}
-	if !app.Exists("text:Test 在窗口内从未成功") {
-		t.Error("finding missing")
-	}
-
-	app.Press("id:nav-ledger")
-	app.WaitUntil(2*time.Second, func() bool { return app.Exists("text:Linux") })
-	if !app.Exists("id:ledger-search") {
-		t.Error("ledger search missing")
-	}
 }
 
 func TestObservatoryShowsAPIError(t *testing.T) {
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return Root(cx, fakeSource{err: errors.New("api down")})
+		return GameRoot(cx, fakeSource{err: errors.New("api down")})
 	}, nsgotest.Size(1440, 900))
 
 	app.WaitUntil(5*time.Second, func() bool { return app.Exists("text:无法读取观测数据：api down") })
 	if !strings.Contains(app.Dump(), "无法读取观测数据") {
 		t.Error("error message missing")
 	}
+}
+
+func TestGameRendersLiveReposAndFocus(t *testing.T) {
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return GameRoot(cx, fakeSource{snapshot: fixture()})
+	}, nsgotest.Size(1440, 900))
+
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:repo-nsgo") })
+	for _, selector := range []string{
+		"id:repo-nsgo", "id:repo-spruce-app", "id:city-scene",
+		"text:CI 建造大作战", "text:每日任务", "text:任务日志", "text:构建虫",
+	} {
+		if !app.Exists(selector) {
+			t.Errorf("missing %s", selector)
+		}
+	}
+	app.Press("id:repo-nsgo")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:focus-card") })
+	if !strings.Contains(app.Dump(), "在 GitHub 查看 nsgo 的 Actions") {
+		t.Error("focus card missing actions link")
+	}
+}
+
+func TestGameCollapsesPanelsAndHud(t *testing.T) {
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return GameRoot(cx, fakeSource{snapshot: fixture()})
+	}, nsgotest.Size(1440, 900))
+
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:repo-nsgo") })
+	app.Press("id:collapse-left")
+	app.WaitUntil(2*time.Second, func() bool { return !app.Exists("id:repo-nsgo") })
+	app.Press("id:expand-left")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:repo-nsgo") })
+
+	app.Press("id:hide-hud")
+	app.WaitUntil(2*time.Second, func() bool { return !app.Exists("id:repo-nsgo") && app.Exists("id:show-hud") })
+	app.Press("id:show-hud")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:repo-nsgo") })
 }

@@ -594,3 +594,75 @@ func TestObservatoryAggregates(t *testing.T) {
 		t.Errorf("ledger = %+v", response.Ledger)
 	}
 }
+
+func TestObservatoryGameAggregates(t *testing.T) {
+	now := time.Now()
+	project := model.Project{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", DefaultBranch: "main"}
+	rows := []model.MetricRow{
+		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "failure", Status: "completed",
+			DurationSec: 600, CreatedAt: now.Add(-3 * time.Hour)},
+		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
+			DurationSec: 480, CreatedAt: now.Add(-2 * time.Hour)},
+		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "success", Status: "completed",
+			DurationSec: 420, CreatedAt: now.Add(-90 * time.Minute)},
+		{ProjectID: 1, WorkflowID: 10, Workflow: "Test", Status: "in_progress", CreatedAt: now.Add(-time.Minute)},
+		{ProjectID: 1, WorkflowID: 11, Workflow: "Check", Branch: "main", Conclusion: "success", Status: "completed",
+			DurationSec: 300, CreatedAt: now.Add(-30 * time.Minute)},
+	}
+	runs := []model.RunRow{{
+		RunID: 5, ProjectID: 1, WorkflowID: 10, Project: "nsgo-dev/nsgo", Workflow: "Test",
+		Branch: "main", Status: "completed", Conclusion: "success", CreatedAt: now.Add(-90 * time.Minute),
+		DurationSec: 420, DisplayTitle: "fix: cache", HTMLURL: "https://github.com/nsgo-dev/nsgo/actions/runs/5",
+	}}
+	store := &fakeStore{projects: []model.Project{project}, rows: rows, runs: map[int64][]model.RunRow{1: runs}}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Game struct {
+			Org   string `json:"org"`
+			Level int    `json:"level"`
+			Repos []struct {
+				Name    string   `json:"name"`
+				Level   int      `json:"level"`
+				Streak  int      `json:"streak"`
+				Running int      `json:"running"`
+				History []string `json:"history"`
+			} `json:"repos"`
+			Events []struct {
+				Conclusion string `json:"conclusion"`
+			} `json:"events"`
+			Running int `json:"running"`
+			Quests  []struct {
+				Key string `json:"key"`
+			} `json:"quests"`
+			Heat [][]int `json:"heat"`
+		} `json:"game"`
+	}
+	if code := getJSON(t, server, "/api/observatory?days=7", &response); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	game := response.Game
+	if game.Org != "nsgo-dev" || len(game.Repos) != 1 {
+		t.Fatalf("game = %+v", game)
+	}
+	repo := game.Repos[0]
+	if repo.Name != "nsgo" || repo.Level < 1 || repo.Streak != 3 || repo.Running != 1 {
+		t.Errorf("repo = %+v", repo)
+	}
+	if len(repo.History) < 3 || repo.History[len(repo.History)-1] != "success" {
+		t.Errorf("history = %+v", repo.History)
+	}
+	if game.Running != 1 {
+		t.Errorf("running = %d", game.Running)
+	}
+	if len(game.Events) == 0 || game.Events[0].Conclusion != "success" {
+		t.Errorf("events = %+v", game.Events)
+	}
+	if len(game.Quests) != 4 {
+		t.Errorf("quests = %+v", game.Quests)
+	}
+	if len(game.Heat) != 7 || len(game.Heat[0]) != 24 {
+		t.Errorf("heat = %dx%d", len(game.Heat), len(game.Heat[0]))
+	}
+}
