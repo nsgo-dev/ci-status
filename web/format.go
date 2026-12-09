@@ -50,10 +50,11 @@ func fmtAgo(at, now time.Time) string {
 	if d < 45 {
 		return "刚刚"
 	}
-	if d < 3600 {
-		return fmt.Sprintf("%d 分钟前", int(math.Round(d/60)))
+	if minutes := int(math.Round(d / 60)); minutes < 60 {
+		return fmt.Sprintf("%d 分钟前", minutes)
 	}
-	return fmt.Sprintf("%d 小时前", int(math.Round(d/3600)))
+	// Whole hours elapsed, so the text reads 1 小时前 until the second hour has passed.
+	return fmt.Sprintf("%d 小时前", max(1, int(d/3600)))
 }
 
 // levelBounds returns the XP at which a level starts and the XP of the next.
@@ -159,6 +160,16 @@ func repoRank(repo GameRepo) int {
 func findRepo(repos []GameRepo, id string) *GameRepo {
 	for i := range repos {
 		if repos[i].ID == id {
+			return &repos[i]
+		}
+	}
+	return nil
+}
+
+// findRepoNamed finds a repository by the name an event or the boss carries, which is its short name, or by its ID or full name.
+func findRepoNamed(repos []GameRepo, name string) *GameRepo {
+	for i := range repos {
+		if repos[i].Name == name || repos[i].ID == name || repos[i].FullName == name {
 			return &repos[i]
 		}
 	}

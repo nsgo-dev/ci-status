@@ -127,6 +127,7 @@ type GameRepo struct {
 type GameBoss struct {
 	Repo     string    `json:"repo"`
 	Workflow string    `json:"workflow"`
+	Branch   string    `json:"branch"`
 	Name     string    `json:"name"`
 	Since    time.Time `json:"since"`
 	HP       int       `json:"hp"`

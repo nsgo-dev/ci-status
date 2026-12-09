@@ -51,8 +51,13 @@ func eventToasts(e GameEvent) []toastItem {
 			sub: e.Repo + " / " + e.Workflow + " 失败", color: gRed, glow: core.RGBA(0xF85149, 0.18)})
 	}
 	if e.BossKill {
+		// The kill is a default-branch success, so the event's branch is the one that turned green.
+		where := e.Repo
+		if e.Branch != "" {
+			where += " 的 " + e.Branch
+		}
 		out = append(out, toastItem{kicker: "BOSS 击杀", title: "击败了" + e.BossName,
-			sub: e.Repo + " 的 main 恢复绿色 · +60 XP", color: gPurple, glow: core.RGBA(0xAB7DF8, 0.18)})
+			sub: where + " 恢复绿色 · +60 XP", color: gPurple, glow: core.RGBA(0xAB7DF8, 0.18)})
 	}
 	return out
 }
@@ -65,11 +70,18 @@ func eventKey(e GameEvent) string {
 	return e.ID + "/" + e.Kind
 }
 
-// freshEvents returns the events not seen before, oldest first, and the keys
-// of every current event to remember for the next snapshot.
+// seenEventLimit bounds how many event keys a long-lived page remembers.
+const seenEventLimit = 4096
+
+// freshEvents returns the events not seen before, oldest first, and the keys to remember for the next snapshot: every key seen so far, because the server's short event list can drop an event and bring it back later, and a returning event is not news.
 func freshEvents(events []GameEvent, seen map[string]bool) ([]GameEvent, map[string]bool) {
 	var fresh []GameEvent
-	next := map[string]bool{}
+	next := make(map[string]bool, len(seen)+len(events))
+	if len(seen) < seenEventLimit {
+		for key := range seen {
+			next[key] = true
+		}
+	}
 	for i := len(events) - 1; i >= 0; i-- {
 		key := eventKey(events[i])
 		if !seen[key] {
@@ -82,19 +94,18 @@ func freshEvents(events []GameEvent, seen map[string]bool) ([]GameEvent, map[str
 	return fresh, next
 }
 
-// newlyDone returns the quests that completed since the last snapshot and
-// the set of completed quest keys to remember.
+// newlyDone returns the quests that completed since the last snapshot and the set of quest keys done now. Quests reset at JST midnight, so a quest no longer done is forgotten and toasts again when it completes on a later day.
 func newlyDone(quests []GameQuest, done map[string]bool) ([]GameQuest, map[string]bool) {
 	var fresh []GameQuest
 	next := map[string]bool{}
-	for key := range done {
-		next[key] = true
-	}
 	for _, quest := range quests {
-		if quest.Done && !done[quest.Key] {
-			fresh = append(fresh, quest)
-			next[quest.Key] = true
+		if !quest.Done {
+			continue
 		}
+		if !done[quest.Key] {
+			fresh = append(fresh, quest)
+		}
+		next[quest.Key] = true
 	}
 	return fresh, next
 }

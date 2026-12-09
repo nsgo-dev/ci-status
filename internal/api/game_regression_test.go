@@ -271,3 +271,14 @@ func TestGameCoinsKeepEarlierQuestRewards(t *testing.T) {
 		t.Errorf("today's quest = %+v", game.Quests[0])
 	}
 }
+
+// B44: the boss carries the default branch it sits on, which is not always main.
+func TestGameBossCarriesItsBranch(t *testing.T) {
+	projects := gameRegressionProjects("a")
+	projects[0].DefaultBranch = "master"
+	rows := []model.MetricRow{gameRow(1, 1, 10, "CI", "master", "failure", gameTestNow.Add(-time.Hour))}
+	game := buildGame(gameTestNow, 7, "o", projects, rows, nil, nil)
+	if game.Boss == nil || game.Boss.Branch != "master" {
+		t.Fatalf("boss = %+v, want it on master", game.Boss)
+	}
+}

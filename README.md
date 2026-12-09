@@ -87,7 +87,7 @@ labeled as sampled where they are partial.
 
 `game` adds the page view of the same window: per-repository level, streak,
 last 14 conclusions, current workflows, running and queued counts, a
-repository BUG boss from the latest default-branch failure that no default-branch success has fixed yet (a workflow that has not failed again for seven days stops counting), today's runs,
+repository BUG boss, with the branch it sits on, from the latest default-branch failure that no default-branch success has fixed yet (a workflow that has not failed again for seven days stops counting), today's runs,
 success rate and median duration, quest progress, the best combo, and a 7×24
 heat grid. The page computes no statistics of its own; it renders this block.
 

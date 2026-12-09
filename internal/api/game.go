@@ -133,6 +133,7 @@ type gameEvent struct {
 type gameBoss struct {
 	Repo     string    `json:"repo"`
 	Workflow string    `json:"workflow"`
+	Branch   string    `json:"branch"`
 	Name     string    `json:"name"`
 	Since    time.Time `json:"since"`
 	HP       int       `json:"hp"`
@@ -567,6 +568,7 @@ func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFl
 			flow.boss = &gameBoss{
 				Repo:     shortRepo(repo.project.FullName),
 				Workflow: row.Workflow,
+				Branch:   row.Branch,
 				Name:     bugName(row.Workflow),
 				Since:    at,
 			}
