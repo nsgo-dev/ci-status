@@ -965,11 +965,7 @@ func focusCard(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 }
 
 func focusStats(repo GameRepo, width core.Points) core.Node {
-	rate := percentText(repo.Rate)
-	rateTint := gGreen
-	if repo.Rate < 0.8 {
-		rateTint = gRed
-	}
+	rate, rateTint := repoRate(repo)
 	stats := []core.Node{
 		statBox("近 14 次成功率", rate, rateTint),
 		statBox("平均耗时", fmtDur(int64(repo.AverageSeconds)), gInk),
@@ -983,6 +979,14 @@ func focusStats(repo GameRepo, width core.Points) core.Node {
 		}}
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: stats}
+}
+
+// repoRate shows a dash until the recent window has a decided run.
+func repoRate(repo GameRepo) (string, core.Color) {
+	if repo.Decided == 0 {
+		return "—", gMuted
+	}
+	return percentText(repo.Rate), rateColor(repo.Rate)
 }
 
 func statBox(label, value string, color core.Color) core.Node {

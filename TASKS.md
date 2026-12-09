@@ -1384,4 +1384,50 @@ release automation.
 
 ### Milestones
 
-- Check workflow: implemented; in review.
+- Check workflow: merged; verified green on `master`.
+
+## CI-026 — Count only decided runs in the repo success rate
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Make the per-repository success rate agree with the metrics ledger and stop
+showing a false 0% when recent runs were cancelled.
+
+### Scope
+
+In: `gameRate`, the `decided` field on `GameRepo`, the focus card rate and
+tint, tests, and this record. Out: the 14-run window, the org-level rate,
+the metrics API, storage, and the sync.
+
+### Acceptance criteria
+
+1. `gameRate` divides by success plus failure and ignores cancelled,
+   skipped, neutral and stale runs.
+2. A repository with no decided run in its recent history shows `—` and a
+   neutral tint, not `0%` red.
+3. A repository with mixed decided runs shows the correct share, for
+   example aether-game shows 100% for two successes and twelve cancelled
+   runs.
+4. The org-level success rate, the metrics ledger, the 14-run history bars
+   and the HUD geometry are unchanged.
+5. `make check`, `gofmt -l` and `go vet` pass in both modules; the built
+   site shows the corrected cards against a fixture with cancelled runs.
+6. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Decided-run rate and dash state: implemented; in review.
