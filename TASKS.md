@@ -1070,3 +1070,51 @@ Out: data, API, and the other panels.
 ### Milestones
 
 - Foldable boss banner: implemented; in review.
+
+## CI-019 — Match the boss bug to the design
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Replace the screen-space boss with the design's model and motion: a red
+shell with a seam and five spots, a dark head with eyes and antennae, six
+walking legs, a 2.4-unit orbit that faces its travel, the design's bob and
+a short grow-in.
+
+### Scope
+
+In: `drawBoss`, the boss pose and scale, the boss beam and tag anchor in
+`web/scene.go`, tests, and this record.
+
+Out: boss data, the banner, the API and the other scene objects.
+
+### Acceptance criteria
+
+1. The bug orbits its site at 2.4 units, 0.42 rad/s, faces the direction
+   of travel and bobs on the design's seven-cycle rhythm.
+2. The shell is red with a dark seam and five spots; the head carries two
+   eyes and two antennae; six two-segment legs step with the design's
+   twelve-cycle phase.
+3. The bug draws before or after its building by camera depth; the boss tag
+   sits above the bug and follows it.
+4. A new boss grows from 0.01 to 1.15 in 0.6 s.
+5. The scene, tags and HUD keep their 1440×920 geometry; `make check`,
+   `gofmt -l` and `go vet` pass; no API change.
+6. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Design boss bug: implemented; in review.
