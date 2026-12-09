@@ -974,3 +974,53 @@ Out: API, data, and the other panels.
 ### Milestones
 
 - Clock action row: implemented; in review.
+
+## CI-017 — Turn the city freely
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Let the main city turn with a horizontal drag instead of a fixed camera
+angle. The box faces, windows, doors, fences, labels and hit areas follow
+the view.
+
+### Scope
+
+In: the pan wrapper around the city canvas, the rotation signal, the scene
+projection, face selection and depth order in `web/game.go` and
+`web/scene.go`, tests, and this record.
+
+Out: API, data, the other panels, and pinch zoom.
+
+### Acceptance criteria
+
+1. A horizontal drag turns the city continuously in either direction past
+   ±180°. The angle holds after release, and a fling coasts to rest.
+2. The visible box faces, windows, doors, fences and cones follow the
+   camera at 45°, 135°, 225° and 315°; nearer sites draw over farther ones.
+3. A press without a drag still opens the focus card; a drag does not.
+4. At 800×900 a horizontal drag over the city turns it without moving the
+   page scroll; a vertical drag stays with the page.
+5. Focus mode keeps the selected site centered and clipped to the centre
+   column at any angle.
+6. Reduced motion removes the fling; the direct drag still works.
+7. `make check`, `gofmt -l` and `go vet` pass in both modules; the 1440×920
+   geometry and the 30 fps scene are unchanged.
+8. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Free city rotation: implemented; in review.
