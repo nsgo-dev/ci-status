@@ -465,8 +465,8 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// index.html loads its assets by relative URL and the app has no path routes, so a nested path would resolve them under a directory that does not exist; send it to the root instead.
-	if strings.ContainsRune(clean, filepath.Separator) {
+	// index.html loads its assets by relative URL and the app has no path routes, so a nested path, including one segment with a trailing slash such as /foo/ or a directory such as /assets/, would resolve them under a directory that does not hold them; send it to the root instead. The raw path decides, because cleaning drops the trailing slash.
+	if strings.Contains(strings.TrimPrefix(r.URL.Path, "/"), "/") {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}

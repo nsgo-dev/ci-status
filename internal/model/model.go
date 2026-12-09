@@ -6,10 +6,12 @@ import "time"
 
 // Project is a repository included in the metrics.
 type Project struct {
-	ID                int64
-	OrgID             int64
-	OrgLogin          string
-	FullName          string
+	ID       int64
+	OrgID    int64
+	OrgLogin string
+	FullName string
+	// GitHubID is GitHub's repository id, zero while it is not known.
+	GitHubID          int64
 	Enabled           bool
 	Archived          bool
 	DefaultBranch     string

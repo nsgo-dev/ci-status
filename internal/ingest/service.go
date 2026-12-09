@@ -33,6 +33,8 @@ var (
 	errRateLimitPause = errors.New("paused by a GitHub rate limit")
 	// errNotPublic stops a sync of a repository that is private or no longer visible: its runs must not be stored or served.
 	errNotPublic = errors.New("the repository is not public")
+	// errMoved stops a sync of a project whose name GitHub now answers with another repository, or with the repository moved to another owner: it is no longer this project of the org.
+	errMoved = errors.New("the repository moved or was replaced")
 	// errInvalidProjectName is a stored project name that is not owner/repo.
 	errInvalidProjectName = errors.New("invalid project name")
 )
@@ -43,7 +45,7 @@ func publicError(err error) string {
 	switch {
 	case errors.As(err, &apiErr):
 		return apiErr.Error()
-	case errors.Is(err, errRateLimitPause), errors.Is(err, errNotPublic), errors.Is(err, errInvalidProjectName):
+	case errors.Is(err, errRateLimitPause), errors.Is(err, errNotPublic), errors.Is(err, errMoved), errors.Is(err, errInvalidProjectName):
 		return err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded.Error()
@@ -75,6 +77,8 @@ type Store interface {
 	JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error)
 	JobsFetched(ctx context.Context, projectID int64, runIDs []int64) (map[int64]bool, error)
 	UnfinishedRuns(ctx context.Context, projectID, workflowID, skipFrom, skipTo int64, limit int) ([]int64, error)
+	DeleteRun(ctx context.Context, projectID, runID int64) error
+	TouchRun(ctx context.Context, projectID, runID int64) error
 	SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
 	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
@@ -273,13 +277,44 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 			continue
 		}
 		if err == nil && info.Public() {
-			continue
+			same, err := s.followRename(ctx, &project, info)
+			if err != nil {
+				return err
+			}
+			if same {
+				continue
+			}
 		}
 		if err := s.removeProject(ctx, project); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// followRename reports whether GetRepo's answer for a stored project's name is still that project. GitHub answers the old name of a renamed or transferred repository with the repository under its new name, and Go's client follows that redirect, so a public answer alone does not show the project is still there. An answer with another repository id, or with the repository under another owner, is not the project. A repository renamed within the same owner that the project's id identifies is renamed in place; when another row already holds the new name, such as a duplicate made by a rename before ids were stored, that row is the project and this one is not.
+func (s *Service) followRename(ctx context.Context, project *model.Project, info *github.RepoInfo) (bool, error) {
+	if project.GitHubID != 0 && info.ID != 0 && info.ID != project.GitHubID {
+		return false, nil
+	}
+	if info.FullName == "" || strings.EqualFold(info.FullName, project.FullName) {
+		return true, nil
+	}
+	newOwner, _, ok := splitFullName(info.FullName)
+	oldOwner, _, _ := splitFullName(project.FullName)
+	if !ok || !strings.EqualFold(newOwner, oldOwner) || project.GitHubID == 0 {
+		return false, nil
+	}
+	renamed, err := s.st.UpsertProject(ctx, project.OrgID, info.ID, info.FullName, info.Archived)
+	if err != nil {
+		return false, err
+	}
+	if renamed.ID != project.ID {
+		return false, nil
+	}
+	s.opt.Logf("renamed %s to %s", project.FullName, renamed.FullName)
+	project.FullName = renamed.FullName
+	return true, nil
 }
 
 // removeProject deletes a project that is no longer public under its sync lock, so a sync in progress cannot store runs into it; a project locked by another sync is left to that sync's own visibility check or the next discovery.
@@ -481,16 +516,16 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 
 	if s.workflowsStale(project) {
 		if err := s.refreshWorkflows(runCtx, &project); err != nil {
-			if errors.Is(err, errNotPublic) {
+			if errors.Is(err, errNotPublic) || errors.Is(err, errMoved) {
 				// The lock is held, so no sync can store runs into the project while it is deleted.
 				if delErr := s.st.DeleteProject(ctx, project.ID); delErr != nil {
 					result.Status = "failed"
 					result.Error = publicError(delErr)
 					return result, delErr
 				}
-				s.opt.Logf("removed %s: %v", project.FullName, errNotPublic)
+				s.opt.Logf("removed %s: %v", project.FullName, err)
 				result.Status = "removed"
-				result.Error = errNotPublic.Error()
+				result.Error = err.Error()
 				return result, nil
 			}
 			s.noteErr(state, err)
@@ -567,7 +602,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	return result, syncErr
 }
 
-// probeRunning stores the repository's running runs of selected workflows. A re-run keeps its id and creation time, so it can sit below the pages a sync reads; seen running here, it is then refreshed until it completes.
+// probeRunning stores the repository's queued and running runs of selected workflows. A re-run keeps its id and creation time, so it can sit below the pages a sync reads; seen queued or running here, it is then refreshed until it completes. A re-run that starts and finishes between two syncs of the project is not seen.
 func (s *Service) probeRunning(ctx context.Context, project model.Project, workflows []model.Workflow, state *projectSync, result *model.SyncResult) {
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok || s.halted(ctx, state) {
@@ -577,27 +612,32 @@ func (s *Service) probeRunning(ctx context.Context, project model.Project, workf
 	for _, workflow := range workflows {
 		paths[workflow.WorkflowID] = workflow.Path
 	}
-	page, err := s.gh.ListRepoRuns(ctx, owner, repo, github.ListRunsOptions{Page: 1, Status: "in_progress"})
-	result.Requests++
-	if err != nil {
-		s.noteErr(state, err)
-		s.opt.Logf("running runs for %s: %v", project.FullName, err)
-		return
-	}
-	for _, run := range page.Runs {
-		path, ok := paths[run.WorkflowID]
-		if !ok {
-			continue
-		}
-		metric := buildMetric(run)
-		metric.WorkflowID = run.WorkflowID
-		metric.WorkflowPath = path
-		inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, nil, metric)
-		if err != nil {
-			s.opt.Logf("store running run %s#%d: %v", project.FullName, run.ID, err)
+	for _, status := range []string{"in_progress", "queued"} {
+		if s.halted(ctx, state) {
 			return
 		}
-		countRun(result, inserted)
+		page, err := s.gh.ListRepoRuns(ctx, owner, repo, github.ListRunsOptions{Page: 1, Status: status})
+		result.Requests++
+		if err != nil {
+			s.noteErr(state, err)
+			s.opt.Logf("%s runs for %s: %v", status, project.FullName, err)
+			return
+		}
+		for _, run := range page.Runs {
+			path, ok := paths[run.WorkflowID]
+			if !ok {
+				continue
+			}
+			metric := buildMetric(run)
+			metric.WorkflowID = run.WorkflowID
+			metric.WorkflowPath = path
+			inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, nil, metric)
+			if err != nil {
+				s.opt.Logf("store %s run %s#%d: %v", status, project.FullName, run.ID, err)
+				return
+			}
+			countRun(result, inserted)
+		}
 	}
 }
 
@@ -648,6 +688,18 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 		return err
 	}
 	result.Requests++
+	same, err := s.followRename(ctx, project, repoInfo)
+	if err != nil {
+		result.Status = "failed"
+		result.Error = publicError(err)
+		return err
+	}
+	if !same {
+		result.Status = "failed"
+		result.Error = errMoved.Error()
+		return errMoved
+	}
+	owner, repo, _ = splitFullName(project.FullName)
 	workflows, err := s.gh.ListWorkflows(ctx, owner, repo)
 	if err != nil {
 		result.Status = "failed"
@@ -970,6 +1022,19 @@ func (s *Service) refreshUnfinished(ctx context.Context, project model.Project, 
 		if err != nil {
 			s.noteErr(state, err)
 			s.opt.Logf("refresh %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			if github.IsRateLimited(err) || ctx.Err() != nil {
+				continue
+			}
+			// A run that cannot be read must not keep its place at the front of the queue, or a few of them would use up the limit of every sync and hide the unfinished runs behind them. GitHub answers 404 for a run that was deleted or whose retention ended: it will never complete, so it is dropped. Any other failure moves the run to the back of the queue.
+			if isNotFound(err) {
+				err = s.st.DeleteRun(ctx, project.ID, runID)
+			} else {
+				err = s.st.TouchRun(ctx, project.ID, runID)
+			}
+			if err != nil {
+				s.opt.Logf("set aside %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+				return
+			}
 			continue
 		}
 		metric := buildMetric(*run)

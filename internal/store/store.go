@@ -126,13 +126,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 const projectColumns = `p.id, p.org_id, o.login, p.full_name, p.enabled, p.archived,
-	p.default_branch, p.workflows_synced_at, p.last_synced_at, p.watermark_run_id, p.runs_etag`
+	p.default_branch, p.workflows_synced_at, p.last_synced_at, p.watermark_run_id, p.runs_etag,
+	COALESCE(p.github_id, 0)`
 
 func scanProject(row pgx.Row) (model.Project, error) {
 	var project model.Project
 	err := row.Scan(&project.ID, &project.OrgID, &project.OrgLogin, &project.FullName,
 		&project.Enabled, &project.Archived, &project.DefaultBranch, &project.WorkflowsSyncedAt,
-		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag)
+		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag, &project.GitHubID)
 	return project, err
 }
 
@@ -183,7 +184,8 @@ func (s *Store) UpsertProject(ctx context.Context, orgID, githubID int64, fullNa
 		gid = githubID
 	}
 	const returning = ` RETURNING id, org_id, full_name, enabled, archived, default_branch,
-		           workflows_synced_at, last_synced_at, watermark_run_id, runs_etag`
+		           workflows_synced_at, last_synced_at, watermark_run_id, runs_etag,
+		           COALESCE(github_id, 0)`
 	var row pgx.Row
 	if id != 0 {
 		row = tx.QueryRow(ctx,
@@ -199,7 +201,7 @@ func (s *Store) UpsertProject(ctx context.Context, orgID, githubID int64, fullNa
 	}
 	if err := row.Scan(&project.ID, &project.OrgID, &project.FullName, &project.Enabled,
 		&project.Archived, &project.DefaultBranch, &project.WorkflowsSyncedAt,
-		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag); err != nil {
+		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag, &project.GitHubID); err != nil {
 		return model.Project{}, err
 	}
 	return project, tx.Commit(ctx)
@@ -483,27 +485,37 @@ func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, fai
 	return tx.Commit(ctx)
 }
 
-// JobCandidates returns completed runs that need job data: the two newest runs per day, failed runs, and runs whose stored jobs belong to an earlier attempt, newest first.
+// JobCandidates returns completed runs that need job data, newest first within each group: runs whose stored jobs belong to an earlier attempt, whatever their age, and, within the window from since, the two newest runs per day, failed runs, and runs that took more than twice the workflow's median duration. A run's own duration includes the wait for a runner until its jobs are read, so an unusually long run is read to take that wait out.
 func (s *Store) JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error) {
 	// The rank covers every run of the day, fetched or not, so the slots stay with the two newest runs instead of moving down once those are fetched. A run still in progress keeps its slot but is read only once it completes, so its jobs are final.
 	rows, err := s.pool.Query(ctx,
-		`SELECT run_id FROM (
+		`WITH typical AS (
+		    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_s) AS median_s
+		    FROM ci_metrics
+		    WHERE project_id = $1 AND workflow_id = $2 AND run_created_at >= $3
+		      AND status = 'completed' AND duration_s > 0
+		 )
+		 SELECT run_id FROM (
 		    SELECT m.run_id, m.run_created_at, m.conclusion, m.status, m.jobs_fetched_at,
 		           -- jobs_total survives a new attempt resetting jobs_fetched_at, so it marks jobs read from an earlier attempt.
 		           (m.jobs_total IS NOT NULL) AS reread,
+		           (m.run_created_at >= $3) AS recent,
+		           (m.duration_s > 2 * t.median_s) AS slow,
 		           row_number() OVER (
 		               PARTITION BY date_trunc('day', m.run_created_at)
 		               ORDER BY m.run_created_at DESC, m.run_id DESC
 		           ) AS day_rank
-		    FROM ci_metrics m
+		    FROM ci_metrics m CROSS JOIN typical t
 		    WHERE m.project_id = $1 AND m.workflow_id = $2
-		      AND m.run_created_at >= $3
+		      -- A re-run of a run older than the window still replaces the jobs read from its earlier attempt.
+		      AND (m.run_created_at >= $3 OR (m.jobs_total IS NOT NULL AND m.jobs_fetched_at IS NULL))
 		 ) ranked
 		 WHERE jobs_fetched_at IS NULL AND status = 'completed'
-		   AND (day_rank <= 2 OR reread
-		        OR conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required'))
+		   AND (reread OR (recent AND (day_rank <= 2 OR slow
+		        OR conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required'))))
 		 ORDER BY (day_rank <= 2 OR reread) DESC,
 		          (conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')) DESC,
+		          slow IS TRUE DESC,
 		          run_created_at DESC, run_id DESC
 		 LIMIT $4`, projectID, workflowID, since, limit)
 	if err != nil {
@@ -565,6 +577,27 @@ func (s *Store) UnfinishedRuns(ctx context.Context, projectID, workflowID, skipF
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// DeleteRun removes one run with its log and jobs, for a run GitHub no longer has.
+func (s *Store) DeleteRun(ctx context.Context, projectID, runID int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, table := range []string{"ci_jobs", "ci_metrics", "ci_logs"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE project_id = $1 AND run_id = $2`, projectID, runID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// TouchRun marks a run as fetched now without changing it, which moves it to the back of UnfinishedRuns.
+func (s *Store) TouchRun(ctx context.Context, projectID, runID int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE ci_logs SET fetched_at = now() WHERE project_id = $1 AND run_id = $2`, projectID, runID)
+	return err
 }
 
 // AllJobComponents aggregates job durations by workflow and job name.

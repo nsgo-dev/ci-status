@@ -760,7 +760,14 @@ func headerButton(testID, label, direction string, action func()) core.Node {
 func collapsedLeft(ui *gameUI) core.Node {
 	game := gameData(ui)
 	dots := make([]core.Node, 0, len(game.Repos))
+	failing, running := 0, 0
 	for _, repo := range visibleRepos(game.Repos) {
+		switch repo.Status {
+		case "failure":
+			failing++
+		case "running":
+			running++
+		}
 		ring := core.RGBA(0x6E7681, 0.25)
 		if game.Boss != nil && game.Boss.Repo == repo.Name {
 			ring = core.RGBA(0xF85149, 0.55)
@@ -768,7 +775,12 @@ func collapsedLeft(ui *gameUI) core.Node {
 		dots = append(dots, core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5,
 			Background: repoStatusColor(repo.Status), Shadows: []core.BoxShadow{core.Ring(2, ring)}}})
 	}
-	return core.View{TestID: "expand-left", Role: core.RoleButton, Label: "展开工地列表", OnPress: func(core.PressEvent) { ui.toggleLeft() },
+	// The label replaces the dots for assistive technology, so it carries what they show.
+	label := fmt.Sprintf("工地 %d 个，失败 %d，施工中 %d", len(dots), failing, running)
+	if game.Boss != nil {
+		label += "，BOSS 在 " + game.Boss.Repo
+	}
+	return core.View{TestID: "expand-left", Role: core.RoleButton, Label: label, Hint: "展开工地列表", OnPress: func(core.PressEvent) { ui.toggleLeft() },
 		Style: panel(14).Merge(core.Style{Width: core.Pt(46), FlexShrink: core.Shrink(0), AlignSelf: core.AlignStart,
 			Direction: core.Column, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Edges{Top: 12, Right: 0, Bottom: 14, Left: 0},
 			PointerEvents: core.PointerEventsOn}),

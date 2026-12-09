@@ -94,6 +94,7 @@ type fakeGitHub struct {
 	// runs answers GetRun; running is the repository's in_progress listing.
 	runs        map[int64]github.RunPayload
 	running     []github.RunPayload
+	queued      []github.RunPayload
 	getRuns     []int64
 	repoRunReqs int
 }
@@ -102,10 +103,13 @@ func (f *fakeGitHub) ListRepoRuns(_ context.Context, _, _ string, opts github.Li
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.repoRunReqs++
-	if opts.Status != "in_progress" {
-		return nil, fmt.Errorf("unexpected status filter %q", opts.Status)
+	switch opts.Status {
+	case "in_progress":
+		return &github.RunsPage{Runs: f.running}, nil
+	case "queued":
+		return &github.RunsPage{Runs: f.queued}, nil
 	}
-	return &github.RunsPage{Runs: f.running}, nil
+	return nil, fmt.Errorf("unexpected status filter %q", opts.Status)
 }
 
 func (f *fakeGitHub) GetRun(_ context.Context, _, _ string, runID int64) (*github.RunPayload, error) {
@@ -315,11 +319,15 @@ func (m *memStore) UpsertProject(_ context.Context, orgID, githubID int64, fullN
 			}
 			project := m.projects[id]
 			if project.FullName != fullName {
-				if _, taken := m.byName[fullName]; !taken {
-					delete(m.byName, project.FullName)
-					project.FullName = fullName
-					m.byName[fullName] = id
+				if holder, taken := m.byName[fullName]; taken && holder != id {
+					// Mirror the SQL upsert: the row holding the new name takes the id.
+					delete(m.githubIDs, id)
+					project.GitHubID = 0
+					break
 				}
+				delete(m.byName, project.FullName)
+				project.FullName = fullName
+				m.byName[fullName] = id
 			}
 			project.OrgID = orgID
 			project.Archived = archived
@@ -329,6 +337,7 @@ func (m *memStore) UpsertProject(_ context.Context, orgID, githubID int64, fullN
 	if id, ok := m.byName[fullName]; ok {
 		if githubID != 0 {
 			m.githubIDs[id] = githubID
+			m.projects[id].GitHubID = githubID
 		}
 		project := m.projects[id]
 		project.OrgID = orgID
@@ -341,6 +350,7 @@ func (m *memStore) UpsertProject(_ context.Context, orgID, githubID int64, fullN
 		OrgID:    orgID,
 		OrgLogin: m.orgLogins[orgID],
 		FullName: fullName,
+		GitHubID: githubID,
 		Enabled:  true,
 		Archived: archived,
 	}
@@ -614,6 +624,29 @@ func (m *memStore) UnfinishedRuns(_ context.Context, projectID, workflowID, skip
 		}
 	}
 	return ids, nil
+}
+
+func (m *memStore) DeleteRun(_ context.Context, projectID, runID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", projectID, runID)
+	delete(m.metrics, key)
+	delete(m.jobs, key)
+	delete(m.jobsFetched, key)
+	delete(m.jobTotals, key)
+	delete(m.fetchedSeq, key)
+	return nil
+}
+
+func (m *memStore) TouchRun(_ context.Context, projectID, runID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", projectID, runID)
+	if _, ok := m.metrics[key]; ok {
+		m.nextFetch++
+		m.fetchedSeq[key] = m.nextFetch
+	}
+	return nil
 }
 
 func (m *memStore) SetWorkflowBackfill(_ context.Context, projectID, workflowID, topRunID int64, page int) error {
@@ -2166,5 +2199,146 @@ func TestSyncErrorsDoNotPublishInternalDetails(t *testing.T) {
 		if strings.Contains(string(body), "10.1.2.3") {
 			t.Errorf("%s publishes the internal address 10.1.2.3", path)
 		}
+	}
+}
+
+func TestRunsGoneFromGitHubDoNotBlockUnfinishedRuns(t *testing.T) {
+	gh := &fakeGitHub{pages: map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}}}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow)
+	ctx := context.Background()
+	// Six runs stored as running were deleted on GitHub since; they were read before run 850, so they come first in the queue.
+	for _, id := range []int64{801, 802, 803, 804, 805, 806, 850} {
+		run := makeRun(id, "", baseTime)
+		run.Status, run.Conclusion = "in_progress", nil
+		if _, err := st.UpsertRun(ctx, project.ID, run.Raw, nil, model.Metric{RunID: id, WorkflowID: 42, Status: "in_progress", CreatedAt: baseTime}); err != nil {
+			t.Fatalf("UpsertRun: %v", err)
+		}
+	}
+	gh.runs = map[int64]github.RunPayload{850: makeRun(850, "success", baseTime)}
+	for i := 0; i < 2; i++ {
+		if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 10); err != nil {
+			t.Fatalf("sync %d: %v", i, err)
+		}
+	}
+	if got := st.metrics[fmt.Sprintf("%d/850", project.ID)].metric; got.Status != "completed" || got.Conclusion != "success" {
+		t.Errorf("run 850 = %s/%s, want completed/success", got.Status, got.Conclusion)
+	}
+	if missing := st.missingRuns(project.ID, 801, 806); missing != 6 {
+		t.Errorf("runs GitHub no longer has still stored: %d of 6 removed", missing)
+	}
+}
+
+func TestDiscoverOrgRemovesMovedAndDuplicateRepos(t *testing.T) {
+	gh := &fakeGitHub{repos: []github.Repo{
+		{ID: 1, FullName: "nsgo-dev/nsgo"},
+		{ID: 5, FullName: "nsgo-dev/moved"},
+	}}
+	svc, st, _ := newService(t, gh)
+	ctx := context.Background()
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("DiscoverOrg: %v", err)
+	}
+	// A rename before ids were stored left nsgo-dev/old without an id next to nsgo-dev/new, which holds it.
+	orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+	if _, err := st.UpsertProject(ctx, orgID, 0, "nsgo-dev/old", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// moved was transferred to another org and old was renamed to new; GitHub answers both old names through its redirect with a public repository.
+	gh.repos = []github.Repo{{ID: 1, FullName: "nsgo-dev/nsgo"}, {ID: 7, FullName: "nsgo-dev/new"}}
+	gh.reposByName = map[string]github.RepoInfo{
+		"nsgo-dev/moved": {ID: 5, FullName: "elsewhere/moved", Visibility: "public"},
+		"nsgo-dev/old":   {ID: 7, FullName: "nsgo-dev/new", Visibility: "public"},
+	}
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("second DiscoverOrg: %v", err)
+	}
+	for _, name := range []string{"nsgo-dev/moved", "nsgo-dev/old"} {
+		if _, ok := st.byName[name]; ok {
+			t.Errorf("%s is still stored and synced", name)
+		}
+	}
+	for _, name := range []string{"nsgo-dev/nsgo", "nsgo-dev/new"} {
+		st.projectByName(t, name)
+	}
+}
+
+func TestSyncRemovesProjectTransferredToAnotherOrg(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{ID: 9, FullName: "elsewhere/tool", Visibility: "public"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+	}
+	svc, st, project := newService(t, gh)
+	ctx := context.Background()
+	project, err := st.UpsertProject(ctx, project.OrgID, 9, "nsgo-dev/tool", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.SyncProject(ctx, project, 3)
+	if err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+	if result.Status != "removed" {
+		t.Errorf("status = %q, want removed", result.Status)
+	}
+	if _, ok := st.byName["nsgo-dev/tool"]; ok {
+		t.Error("the transferred project is still stored")
+	}
+	if gh.workflowRequests != 0 {
+		t.Errorf("runs requests = %d, want none for a repository of another org", gh.workflowRequests)
+	}
+}
+
+func TestSyncFollowsRenameWithinTheOrg(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{ID: 9, FullName: "nsgo-dev/tool-next", Visibility: "public"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+	}
+	svc, st, project := newService(t, gh)
+	ctx := context.Background()
+	project, err := st.UpsertProject(ctx, project.OrgID, 9, "nsgo-dev/tool", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.SyncProject(ctx, project, 3)
+	if err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+	if result.Status != "done" {
+		t.Errorf("status = %q, want done", result.Status)
+	}
+	if renamed := st.projectByName(t, "nsgo-dev/tool-next"); renamed.ID != project.ID {
+		t.Errorf("renamed project id = %d, want %d", renamed.ID, project.ID)
+	}
+}
+
+func TestQueuedRerunBelowTheStopPageIsRefreshed(t *testing.T) {
+	gh := &fakeGitHub{
+		pages: map[int64][][]github.RunPayload{42: {pageRuns(1100, 100), {makeRun(850, "failure", baseTime)}}},
+	}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow)
+	ctx := context.Background()
+	if _, err := svc.SyncProject(ctx, project, 10); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+
+	// Run 850 is re-run and still waits for a runner when the project is synced, then it passes.
+	rerun := makeRun(850, "", baseTime)
+	rerun.Status, rerun.Conclusion, rerun.WorkflowID = "queued", nil, 42
+	gh.queued = []github.RunPayload{rerun}
+	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 10); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	gh.queued = nil
+	gh.runs = map[int64]github.RunPayload{850: makeRun(850, "success", baseTime)}
+	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 10); err != nil {
+		t.Fatalf("third sync: %v", err)
+	}
+	if got := st.metrics[fmt.Sprintf("%d/850", project.ID)].metric.Conclusion; got != "success" {
+		t.Errorf("re-run conclusion = %q, want success", got)
 	}
 }
