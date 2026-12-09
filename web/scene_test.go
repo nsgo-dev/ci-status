@@ -137,3 +137,48 @@ func TestCelebrationsRaiseEffectsAndStayCapped(t *testing.T) {
 		t.Fatalf("effects = %d, want at most %d", len(scene.effects), effectLimit)
 	}
 }
+
+func TestIsoFacesFollowTheCamera(t *testing.T) {
+	cases := []struct {
+		az float64
+		xf float32
+		zf float32
+	}{
+		{math.Pi / 4, 1, 1},
+		{3 * math.Pi / 4, -1, 1},
+		{5 * math.Pi / 4, -1, -1},
+		{7 * math.Pi / 4, 1, -1},
+	}
+	for _, c := range cases {
+		p := makeIso(1, 0, 0, float32(c.az))
+		if p.xFace != c.xf || p.zFace != c.zf {
+			t.Fatalf("az %v: faces = (%g,%g), want (%g,%g)", c.az, p.xFace, p.zFace, c.xf, c.zf)
+		}
+	}
+}
+
+func TestSiteDepthFollowsRotation(t *testing.T) {
+	game := Game{Repos: []GameRepo{{ID: "a", Name: "a", Level: 1}, {ID: "b", Name: "b", Level: 1}}}
+	depth := func(sin, cos float32) (float32, float32) {
+		var a, b float32
+		for _, prop := range cityProps(game, "", sin, cos) {
+			if prop.building == nil {
+				continue
+			}
+			if prop.building.repo.ID == "a" {
+				a = prop.depth
+			} else {
+				b = prop.depth
+			}
+		}
+		return a, b
+	}
+	a, b := depth(float32(math.Sqrt2/2), float32(math.Sqrt2/2))
+	if a >= b {
+		t.Fatalf("at 45 degrees a=%g b=%g, want a behind b", a, b)
+	}
+	a, b = depth(float32(-math.Sqrt2/2), float32(-math.Sqrt2/2))
+	if a <= b {
+		t.Fatalf("at 225 degrees a=%g b=%g, want a in front of b", a, b)
+	}
+}

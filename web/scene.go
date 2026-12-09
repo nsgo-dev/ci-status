@@ -68,6 +68,18 @@ type cityEffect struct {
 	seed  int
 }
 
+// cityStage lets a horizontal drag turn the city before the canvas sees a
+// press, so a click still opens a site and a vertical drag still scrolls.
+func cityStage(ui *gameUI, embedded bool) core.Node {
+	return core.View{
+		Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
+			Width: core.Pct(100), Height: core.Pct(100)},
+		PanActivation: core.PanActivation{ActiveOffsetX: core.Points(8), FailOffsetY: core.Points(40)},
+		OnPan:         func(event core.PanEvent) { ui.rotate(event) },
+		Children:      []core.Node{cityCanvas(ui, embedded)},
+	}
+}
+
 // cityCanvas draws the isometric construction site. On wide layouts the
 // canvas fills the window and the site is fitted between the side panels; on
 // narrow layouts the canvas lives inside the scrolling column.
@@ -82,7 +94,7 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 		Draw: func(d *core.Drawing, size core.Size) {
 			game := gameData(ui)
 			effects := scene.effectsSnapshot()
-			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), effects, embedded, ui.hud.Get())
+			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(), effects, embedded, ui.hud.Get())
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -111,11 +123,19 @@ type iso struct {
 	s            float32 // screen pixels per world unit
 	ox, oy       float32
 	sinAz, cosAz float32
+	xFace, zFace float32 // +1 or -1: the box faces toward the camera
 }
 
 func makeIso(s, ox, oy, az float32) iso {
-	return iso{s: s, ox: ox, oy: oy,
-		sinAz: float32(math.Sin(float64(az))), cosAz: float32(math.Cos(float64(az)))}
+	sin, cos := float32(math.Sin(float64(az))), float32(math.Cos(float64(az)))
+	xf, zf := float32(1), float32(1)
+	if cos < 0 {
+		xf = -1
+	}
+	if sin < 0 {
+		zf = -1
+	}
+	return iso{s: s, ox: ox, oy: oy, sinAz: sin, cosAz: cos, xFace: xf, zFace: zf}
 }
 
 func (p iso) point(x, y, z float32) (float32, float32) {
@@ -138,7 +158,7 @@ func cityViewport(w, h float32, embedded, hud bool) (x, y, vw, vh float32) {
 	return 20 + sideL + 14, 135, w - 40 - sideL - sideR - 28, h - 315 - 40
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, effects []cityEffect, embedded, hud bool) []cityHit {
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, effects []cityEffect, embedded, hud bool) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -162,10 +182,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 		centerY = vy + h*0.54
 	}
 	t := float32(anim) / sceneFPS
-	az := float32(math.Pi / 4)
-	if !reduced {
-		az += float32(math.Sin(float64(t*0.06))) * 0.06
-	}
+	az := float32(math.Pi/4) + rotation
 	p := makeIso(s, vx+vw/2, centerY+isoC*0.6*s, az)
 	focusMode := !embedded && selected != ""
 	// A focused site zooms in and keeps clear of the detail card below.
@@ -197,7 +214,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	grid := buildGrid(game)
 	drawTiles(d, p, grid)
 
-	props := cityProps(game, selected)
+	props := cityProps(game, selected, p.sinAz, p.cosAz)
 	sort.SliceStable(props, func(i, j int) bool { return props[i].depth < props[j].depth })
 	tags := make([]cityTag, 0, 10)
 	hits := make([]cityHit, 0, 8)
@@ -279,7 +296,8 @@ type cityBuilding struct {
 	failed  bool
 }
 
-func cityProps(game Game, selected string) []cityProp {
+func cityProps(game Game, selected string, sinAz, cosAz float32) []cityProp {
+	depthOf := func(x, z float32) float32 { return x*cosAz + z*sinAz }
 	props := make([]cityProp, 0, 80)
 	props = append(props, cityProp{hq: true, depth: 0})
 	repos := sceneRepos(game, selected)
@@ -298,16 +316,22 @@ func cityProps(game Game, selected string) []cityProp {
 		}
 		status := repo.Status
 		b := &cityBuilding{
-			repo: repo, index: i, bx: float32(pos[0] - 12), bz: float32(pos[1] - 7),
-			depth: float32(pos[0]+pos[1]-19) + 0.1, floors: floors, height: 0.3 + float32(floors)*0.85,
+			repo: repo, index: i, bx: float32(pos[0] - 12), bz: float32(pos[1] - 7), depth: depthOf(float32(pos[0]-12), float32(pos[1]-7)) + 0.1,
+			floors: floors, height: 0.3 + float32(floors)*0.85,
 			accent: accent, flip: pos[1] > 7, running: status == "running", queued: status == "queued",
 			failed: status == "failure",
 		}
 		props = append(props, cityProp{building: b, depth: b.depth})
 		if b.running {
-			props = append(props, cityProp{worker: &workerSpot{x: b.bx + 0.55, z: b.bz + 2.05, index: i}, depth: b.depth + 1.9})
+			gate := float32(1)
+			if b.flip {
+				gate = -1
+			}
+			w1 := &workerSpot{x: b.bx + 0.55, z: b.bz + gate*2.05, index: i}
+			props = append(props, cityProp{worker: w1, depth: depthOf(w1.x, w1.z) + 0.1})
 			if repo.Running > 1 {
-				props = append(props, cityProp{worker: &workerSpot{x: b.bx - 1.15, z: b.bz + 1.35, index: i}, depth: b.depth + 1.2})
+				w2 := &workerSpot{x: b.bx - 1.15, z: b.bz + gate*1.35, index: i}
+				props = append(props, cityProp{worker: w2, depth: depthOf(w2.x, w2.z) + 0.1})
 			}
 		}
 	}
@@ -340,7 +364,7 @@ func cityProps(game Game, selected string) []cityProp {
 		} else {
 			x += spot[2]
 		}
-		props = append(props, cityProp{lamp: &lampSpot{x: x, z: z}, depth: x + z})
+		props = append(props, cityProp{lamp: &lampSpot{x: x, z: z}, depth: depthOf(x, z)})
 	}
 	return props
 }
@@ -461,12 +485,13 @@ func drawSlab(d *core.Drawing, p iso) {
 	d.SetStrokeColor(core.RGB(0x3A414A))
 	d.SetLineWidth(2)
 	strokePoly(d, top)
+	xp, zp := p.xFace*hx, p.zFace*hz
 	right := [][2]float32{
-		proj(p, hx, 0.04, -hz), proj(p, hx, -1.36, -hz), proj(p, hx, -1.36, hz), proj(p, hx, 0.04, hz),
+		proj(p, xp, 0.04, -hz), proj(p, xp, -1.36, -hz), proj(p, xp, -1.36, hz), proj(p, xp, 0.04, hz),
 	}
 	poly(d, right, core.RGB(0x1A2028))
 	front := [][2]float32{
-		proj(p, -hx, 0.04, hz), proj(p, -hx, -1.36, hz), proj(p, hx, -1.36, hz), proj(p, hx, 0.04, hz),
+		proj(p, -hx, 0.04, zp), proj(p, -hx, -1.36, zp), proj(p, hx, -1.36, zp), proj(p, hx, 0.04, zp),
 	}
 	poly(d, front, core.RGB(0x141A21))
 	base := [][2]float32{
@@ -619,21 +644,21 @@ func drawHQ(d *core.Drawing, p iso, game Game, t float32, reduced bool) {
 			if floor == 0 && wx == 0 {
 				continue
 			}
-			faceQuad(d, p, wx-0.3, y-0.29, wx+0.3, y+0.29, 1.51, true, alphaColor(win, 0.35))
-			faceQuad(d, p, wx-0.23, y-0.22, wx+0.23, y+0.22, 1.52, true, win)
+			faceQuad(d, p, wx-0.3, y-0.29, wx+0.3, y+0.29, p.zFace*1.51, true, alphaColor(win, 0.35))
+			faceQuad(d, p, wx-0.23, y-0.22, wx+0.23, y+0.22, p.zFace*1.52, true, win)
 		}
 		for _, wz := range []float32{-0.88, 0, 0.88} {
-			faceQuad(d, p, wz-0.3, y-0.29, wz+0.3, y+0.29, 1.51, false, alphaColor(win, 0.3))
-			faceQuad(d, p, wz-0.23, y-0.22, wz+0.23, y+0.22, 1.52, false, shade(win, 0.92))
+			faceQuad(d, p, wz-0.3, y-0.29, wz+0.3, y+0.29, p.xFace*1.51, false, alphaColor(win, 0.3))
+			faceQuad(d, p, wz-0.23, y-0.22, wz+0.23, y+0.22, p.xFace*1.52, false, shade(win, 0.92))
 		}
 	}
 	for _, wx := range []float32{-0.42, 0.42} {
-		faceQuad(d, p, wx-0.19, base+3.0, wx+0.19, base+3.6, 0.81, true, alphaColor(win, 0.35))
-		faceQuad(d, p, wx-0.16, base+3.03, wx+0.16, base+3.57, 0.815, true, win)
+		faceQuad(d, p, wx-0.19, base+3.0, wx+0.19, base+3.6, p.zFace*0.81, true, alphaColor(win, 0.35))
+		faceQuad(d, p, wx-0.16, base+3.03, wx+0.16, base+3.57, p.zFace*0.815, true, win)
 	}
-	faceQuad(d, p, -0.35, base+0.4, 0.35, base+1.3, 1.53, true, blue)
-	faceQuad(d, p, -0.28, base+0.45, 0.28, base+1.22, 1.55, true, core.RGB(0x0D1117))
-	drawBox(d, p, 0, base+1.3, 1.6, 1.1, 0.06, 0.42, blue, shade(blue, 0.8), shade(blue, 0.65))
+	faceQuad(d, p, -0.35, base+0.4, 0.35, base+1.3, p.zFace*1.53, true, blue)
+	faceQuad(d, p, -0.28, base+0.45, 0.28, base+1.22, p.zFace*1.55, true, core.RGB(0x0D1117))
+	drawBox(d, p, 0, base+1.3, p.zFace*1.6, 1.1, 0.06, 0.42, blue, shade(blue, 0.8), shade(blue, 0.65))
 
 	drawGlow(d, p.ox, p.oy-isoC*0.4*p.s, 3.4*p.s, blue, 0.16)
 	bob := float32(0)
@@ -729,20 +754,23 @@ func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bo
 			if floor == 0 && wx == 0 {
 				continue
 			}
-			faceQuad(d, p, b.bx+wx-0.21, winY-0.24, b.bx+wx+0.21, winY+0.24, b.bz+0.955, true, alphaColor(win, 0.42))
-			faceQuad(d, p, b.bx+wx-0.16, winY-0.19, b.bx+wx+0.16, winY+0.19, b.bz+0.96, true, win)
+			faceQuad(d, p, b.bx+wx-0.21, winY-0.24, b.bx+wx+0.21, winY+0.24, b.bz+p.zFace*0.955, true, alphaColor(win, 0.42))
+			faceQuad(d, p, b.bx+wx-0.16, winY-0.19, b.bx+wx+0.16, winY+0.19, b.bz+p.zFace*0.96, true, win)
 		}
 		for _, wz := range []float32{-0.55, 0, 0.55} {
-			faceQuad(d, p, b.bz+wz-0.21, winY-0.24, b.bz+wz+0.21, winY+0.24, b.bx+0.955, false, alphaColor(win, 0.36))
-			faceQuad(d, p, b.bz+wz-0.16, winY-0.19, b.bz+wz+0.16, winY+0.19, b.bx+0.96, false, shade(win, 0.9))
+			faceQuad(d, p, b.bz+wz-0.21, winY-0.24, b.bz+wz+0.21, winY+0.24, b.bx+p.xFace*0.955, false, alphaColor(win, 0.36))
+			faceQuad(d, p, b.bz+wz-0.16, winY-0.19, b.bz+wz+0.16, winY+0.19, b.bx+p.xFace*0.96, false, shade(win, 0.9))
 		}
 		if floor == 0 {
-			doorZ := b.bz + 0.955
+			gateSign := float32(1)
 			if b.flip {
-				doorZ = b.bz - 0.955
+				gateSign = -1
 			}
-			faceQuad(d, p, b.bx-0.25, y0+0.02, b.bx+0.25, y0+0.64, doorZ, true, accent)
-			faceQuad(d, p, b.bx-0.19, y0+0.07, b.bx+0.19, y0+0.58, doorZ, true, core.RGB(0x0D1117))
+			if gateSign == p.zFace {
+				doorZ := b.bz + gateSign*0.955
+				faceQuad(d, p, b.bx-0.25, y0+0.02, b.bx+0.25, y0+0.64, doorZ, true, accent)
+				faceQuad(d, p, b.bx-0.19, y0+0.07, b.bx+0.19, y0+0.58, doorZ, true, core.RGB(0x0D1117))
+			}
 		}
 	}
 
@@ -806,8 +834,10 @@ func drawFenceBack(d *core.Drawing, p iso, b cityBuilding) {
 	base := float32(0.22)
 	rail := core.RGB(0xDB6D28)
 	post := core.RGB(0xB1BAC4)
-	fenceRun(d, p, b, -f, -f, f, -f, base, rail, post)
-	fenceRun(d, p, b, -f, -f, -f, f, base, rail, post)
+	x := -p.xFace * f
+	z := -p.zFace * f
+	fenceRun(d, p, b, x, -f, x, f, base, rail, post)
+	fenceRunZ(d, p, b, z, base, rail, post)
 }
 
 func drawFenceFront(d *core.Drawing, p iso, b cityBuilding) {
@@ -815,15 +845,25 @@ func drawFenceFront(d *core.Drawing, p iso, b cityBuilding) {
 	base := float32(0.22)
 	rail := core.RGB(0xDB6D28)
 	post := core.RGB(0xB1BAC4)
-	// The gate faces the main road.
-	fenceRun(d, p, b, f, -f, f, f, base, rail, post)
+	x := p.xFace * f
+	z := p.zFace * f
+	fenceRun(d, p, b, x, -f, x, f, base, rail, post)
+	fenceRunZ(d, p, b, z, base, rail, post)
+}
+
+// fenceRunZ draws the fence along z, with the gate on the road side.
+func fenceRunZ(d *core.Drawing, p iso, b cityBuilding, z, base float32, rail, post core.Color) {
+	f := float32(1.47)
+	gate := float32(1)
 	if b.flip {
-		fenceRun(d, p, b, -f, -f, -0.98, -f, base, rail, post)
-		fenceRun(d, p, b, 0.98, -f, f, -f, base, rail, post)
+		gate = -1
+	}
+	if z != gate*f {
+		fenceRun(d, p, b, -f, z, f, z, base, rail, post)
 		return
 	}
-	fenceRun(d, p, b, -f, f, -0.98, f, base, rail, post)
-	fenceRun(d, p, b, 0.98, f, f, f, base, rail, post)
+	fenceRun(d, p, b, -f, z, -0.98, z, base, rail, post)
+	fenceRun(d, p, b, 0.98, z, f, z, base, rail, post)
 }
 
 func fenceRun(d *core.Drawing, p iso, b cityBuilding, x0, z0, x1, z1, base float32, rail, post core.Color) {
@@ -857,12 +897,16 @@ func fenceRun(d *core.Drawing, p iso, b cityBuilding, x0, z0, x1, z1, base float
 }
 
 func drawCones(d *core.Drawing, p iso, b cityBuilding, base float32) {
+	gate := float32(1)
+	if b.flip {
+		gate = -1
+	}
+	if gate != p.zFace {
+		return
+	}
 	for _, side := range []float32{-0.72, 0.72} {
 		x := b.bx + side
-		z := b.bz + 1.75
-		if b.flip {
-			z = b.bz - 1.75
-		}
+		z := b.bz + gate*1.75
 		x0, y0 := p.point(x, base+0.3, z)
 		x1, y1 := p.point(x, base+0.6, z)
 		poly(d, [][2]float32{{x1, y1}, {x0 + 4, y0}, {x0 - 4, y0}}, core.RGB(0xF0883E))
@@ -1453,23 +1497,28 @@ func proj(p iso, x, y, z float32) [2]float32 {
 
 func boxPolys(p iso, x, y, z, sx, sy, sz float32) (top, right, front [4][2]float32) {
 	hx, hz := sx/2, sz/2
+	xp, zp := x+p.xFace*hx, z+p.zFace*hz
 	top = [4][2]float32{
 		proj(p, x-hx, y+sy, z-hz), proj(p, x+hx, y+sy, z-hz),
 		proj(p, x+hx, y+sy, z+hz), proj(p, x-hx, y+sy, z+hz),
 	}
 	right = [4][2]float32{
-		proj(p, x+hx, y, z-hz), proj(p, x+hx, y+sy, z-hz),
-		proj(p, x+hx, y+sy, z+hz), proj(p, x+hx, y, z+hz),
+		proj(p, xp, y, z-hz), proj(p, xp, y+sy, z-hz),
+		proj(p, xp, y+sy, z+hz), proj(p, xp, y, z+hz),
 	}
 	front = [4][2]float32{
-		proj(p, x-hx, y, z+hz), proj(p, x-hx, y+sy, z+hz),
-		proj(p, x+hx, y+sy, z+hz), proj(p, x+hx, y, z+hz),
+		proj(p, x-hx, y, zp), proj(p, x-hx, y+sy, zp),
+		proj(p, x+hx, y+sy, zp), proj(p, x+hx, y, zp),
 	}
 	return top, right, front
 }
 
 func drawBox(d *core.Drawing, p iso, x, y, z, sx, sy, sz float32, top, right, front core.Color) {
 	topPoly, rightPoly, frontPoly := boxPolys(p, x, y, z, sx, sy, sz)
+	// Keep the face on the screen's right lighter, whichever world side it is.
+	if p.xFace*(sx/2)*p.sinAz < -p.zFace*(sz/2)*p.cosAz {
+		right, front = front, right
+	}
 	poly4(d, topPoly, top)
 	poly4(d, rightPoly, right)
 	poly4(d, frontPoly, front)

@@ -49,7 +49,10 @@ type gameUI struct {
 	bottom   *core.Signal[bool]
 	hud      *core.Signal[bool]
 	anim     *core.Signal[int]
+	rotation *core.Signal[float32]
 	clock    *core.Signal[int]
+	panStart float32
+	fling    float32
 	toasts   toastQueue
 
 	toastRev   *core.Signal[int]
@@ -73,6 +76,7 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		bottom:     core.NewSignal(cx, saved.Bottom),
 		hud:        core.NewSignal(cx, saved.HUD),
 		anim:       core.NewSignal(cx, 0),
+		rotation:   core.NewSignal(cx, float32(0)),
 		clock:      core.NewSignal(cx, 0),
 		toastRev:   core.NewSignal(cx, 0),
 		scene:      &cityScene{},
@@ -112,6 +116,13 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		}
 		if !ui.Reduce() {
 			ui.anim.Set(ui.anim.Get() + 1)
+			if ui.fling != 0 {
+				ui.rotation.Set(ui.rotation.Get() + ui.fling/float32(sceneFPS))
+				ui.fling *= 0.92
+				if math.Abs(float64(ui.fling)) < 0.01 {
+					ui.fling = 0
+				}
+			}
 		}
 		if frames%sceneFPS == 0 {
 			ui.clock.Set(ui.clock.Get() + 1)
@@ -133,7 +144,7 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		children := []core.Node{}
 		// Narrow layouts draw the city inside the scrolling column, beside its legend.
 		if window.Width > 900 || !ui.hud.Get() {
-			children = append(children, cityCanvas(ui, false))
+			children = append(children, cityStage(ui, false))
 		}
 		children = append(children,
 			core.Show{When: func() bool { return ui.hud.Get() }, Then: func(cx *core.Scope) core.Node {
@@ -179,6 +190,29 @@ func (u *gameUI) absorb(snapshot Snapshot) {
 
 // Reduce reports the platform's reduced-motion setting.
 func (u *gameUI) Reduce() bool { return uikit.ReduceMotion(u.cx) }
+
+// rotate turns the city with a horizontal drag and lets it coast after a
+// fling. A vertical drag stays with the page.
+func (u *gameUI) rotate(event core.PanEvent) {
+	switch event.Phase {
+	case core.GestureBegan:
+		u.panStart = u.rotation.Get()
+		u.fling = 0
+	case core.GestureChanged:
+		u.rotation.Set(u.panStart - float32(event.Translation.X)*0.008)
+	case core.GestureEnded:
+		if u.Reduce() {
+			u.fling = 0
+			return
+		}
+		u.fling = -float32(event.Velocity.X) * 0.0015
+		r := float64(u.rotation.Get())
+		r = math.Mod(r+math.Pi, 2*math.Pi) - math.Pi
+		u.rotation.Set(float32(r))
+	case core.GestureCancelled:
+		u.fling = 0
+	}
+}
 
 func (u *gameUI) pulse() core.KeyframeAnimation {
 	if u.Reduce() {
@@ -667,7 +701,7 @@ func coreCenter(cx *core.Scope, ui *gameUI, width core.Points, minHeight core.Le
 	})
 	children := []core.Node{}
 	if mobile {
-		children = append(children, cityCanvas(ui, true))
+		children = append(children, cityStage(ui, true))
 	}
 	return core.View{Style: style, Children: append(children,
 		core.View{Style: core.Style{FlexShrink: core.Shrink(0), MinHeight: core.Pt(70), JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
