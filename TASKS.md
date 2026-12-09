@@ -1339,3 +1339,49 @@ HTTP routes.
 ### Milestones
 
 - Module path and app id: implemented; in review.
+
+## CI-025 — Run the checks in GitHub Actions
+
+- Status: In Progress
+- Risk: High
+- Owner: Bob, Con
+- Created: 2026-12-09
+
+### Goal
+
+Gate every pull request and every push to the default branch on the same
+checks a contributor runs locally.
+
+### Scope
+
+In: `.github/workflows/check.yml`, the CI paragraph in `CONTRIBUTING.md`,
+and this record.
+
+Out: branch protection, the checks themselves, secrets, deployment and
+release automation.
+
+### Acceptance criteria
+
+1. The workflow runs on pull requests and pushes to `master`; draft pull
+   requests wait until they are ready for review.
+2. The job has read-only repository permissions and pins both third-party
+   actions to a full commit SHA.
+3. Each run checks formatting on tracked Go files, vets both modules and
+   runs `make check`; no secret is required.
+4. The pull request run is green, and `CONTRIBUTING.md` describes the CI
+   check.
+5. `git diff --check` passes; no tokens, connection strings or local
+   absolute paths in the diff, commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+- The user confirmed the High risk for this workflow in the task plan.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Check workflow: implemented; in review.
