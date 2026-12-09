@@ -1210,3 +1210,46 @@ Out: module paths, CI workflows, repository visibility, and code behavior.
 ### Milestones
 
 - License and community files: implemented; in review.
+
+## CI-022 — Credit nsgo-dev and show the demo
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Make the project copyright read nsgo-dev and show a recorded demo on the
+README.
+
+### Scope
+
+In: the copyright line in `LICENSE` and `NOTICE`, `docs/showcase.gif`, the
+README image and license line, and this record.
+
+Out: code, the NSGo attribution, and the source video.
+
+### Acceptance criteria
+
+1. The project copyright line reads `nsgo-dev`; NSGo keeps its own ONEO
+   attribution.
+2. The README shows `docs/showcase.gif`; the GIF is 1100×603, 14 s and at
+   most 8 MB; the source `.mov` is not committed.
+3. No code, API or workflow changes; `make check` and `git diff --check`
+   pass.
+4. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014; this task changes
+  documents and one image.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Copyright and showcase GIF: implemented; in review.

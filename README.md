@@ -1,5 +1,7 @@
 # ci-status
 
+![The construction game with live GitHub Actions data](docs/showcase.gif)
+
 A CI observatory for public GitHub projects. A poller pulls workflow runs
 and sampled jobs from the GitHub Actions API into PostgreSQL, and an NSGo web
 app turns them into a single-screen construction game: one building per
@@ -194,6 +196,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities through
 
 ## License
 
-[Apache License 2.0](LICENSE), following NSGo. The web build includes NSGo;
-see [NOTICE](NOTICE) and NSGo's own NOTICE for the third-party works it
-lists.
+Copyright 2026 nsgo-dev. [Apache License 2.0](LICENSE), following NSGo.
+The web build includes NSGo; see [NOTICE](NOTICE) and NSGo's own NOTICE for
+the third-party works it lists.
