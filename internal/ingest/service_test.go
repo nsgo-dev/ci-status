@@ -14,10 +14,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/laotree/ci-status/internal/api"
-	"github.com/laotree/ci-status/internal/github"
-	"github.com/laotree/ci-status/internal/ingest"
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/api"
+	"github.com/nsgo-dev/ci-status/internal/github"
+	"github.com/nsgo-dev/ci-status/internal/ingest"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 var baseTime = time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)

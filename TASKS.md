@@ -1295,3 +1295,47 @@ code.
 ### Milestones
 
 - Canonical license text: implemented; in review.
+
+## CI-024 — Move the module path to nsgo-dev
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Move both Go modules and the NSGo app id from the personal namespace to
+nsgo-dev before the repository is published.
+
+### Scope
+
+In: the module lines in `go.mod` and `web/go.mod`, every import of the old
+path, the `web/nsgo.yaml` app id, and this record.
+
+Out: code behavior, dependencies, the API, the build output layout and the
+HTTP routes.
+
+### Acceptance criteria
+
+1. The root module is `github.com/nsgo-dev/ci-status` and the web module is
+   `github.com/nsgo-dev/ci-status/web`; no `laotree` reference remains.
+2. The NSGo app id reads `dev.nsgo.cistatus`.
+3. `make check`, `gofmt -l` and `go vet` pass in both modules, and a built
+   site loads against the mock API with the usual 1440×920 layout.
+4. No dependency, API, route or storage-key change; `git diff --check`
+   passes.
+5. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Module path and app id: implemented; in review.

@@ -1,5 +1,5 @@
 name: ci-status
-id: dev.laotree.cistatus
+id: dev.nsgo.cistatus
 version: 0.2.0
 
 # macOS and iOS use assets/AppIcon.icon with Xcode 26 or later. macOS also
