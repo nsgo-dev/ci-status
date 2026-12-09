@@ -292,6 +292,35 @@ func (s *Store) ListProjectsForTick(ctx context.Context, neverSynced, synced int
 	return projects, rows.Err()
 }
 
+// ListOrgProjects returns every project of one org, enabled or not.
+func (s *Store) ListOrgProjects(ctx context.Context, orgID int64) ([]model.Project, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+projectColumns+`
+		 FROM projects p JOIN orgs o ON o.id = p.org_id
+		 WHERE p.org_id = $1
+		 ORDER BY p.id`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var projects []model.Project
+	for rows.Next() {
+		project, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		projects = append(projects, project)
+	}
+	return projects, rows.Err()
+}
+
+// DeleteProject deletes a project; its workflows, runs, jobs and sync rows go with it through the foreign keys.
+func (s *Store) DeleteProject(ctx context.Context, projectID int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM projects WHERE id = $1`, projectID)
+	return err
+}
+
 // ListProjects returns every project for the API.
 func (s *Store) ListProjects(ctx context.Context) ([]model.Project, error) {
 	rows, err := s.pool.Query(ctx,

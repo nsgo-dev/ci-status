@@ -34,7 +34,7 @@ when a default branch stays red.
 
 ## Ingestion
 
-Every sync tick discovers the configured org, keyed by GitHub's repository id so a renamed repository stays one project, then syncs a bounded set of enabled projects, least recently synced first. Already-synced projects always keep their `SYNC_PROJECT_LIMIT` round-robin slots. Projects that have never been synced get up to three times `SYNC_PROJECT_LIMIT` extra slots per tick, plus any round-robin slots left unused, so a fresh deployment or a newly discovered repository is synced in the tick it appears rather than waiting its turn. A first sync in the scheduler fetches runs only and leaves job samples to the project's next sync, which keeps the burst cheap. A sync that GitHub rate-limits, primary or secondary limit, keeps the project's place in the queue, so it is retried next tick; no request is sent until GitHub's `Retry-After` or rate-limit reset has passed. Each project sync:
+Every sync tick discovers the configured org, keyed by GitHub's repository id so a renamed repository stays one project. A stored project the org's public listing no longer holds is checked on GitHub, and one that is private, deleted or out of sight is deleted together with its runs, jobs and sync rows, since everything stored is served publicly; the same happens when the daily repository read finds a project no longer public. The tick then syncs a bounded set of enabled projects, least recently synced first. Already-synced projects always keep their `SYNC_PROJECT_LIMIT` round-robin slots. Projects that have never been synced get up to three times `SYNC_PROJECT_LIMIT` extra slots per tick, plus any round-robin slots left unused, so a fresh deployment or a newly discovered repository is synced in the tick it appears rather than waiting its turn. A first sync in the scheduler fetches runs only and leaves job samples to the project's next sync, which keeps the burst cheap. A sync that GitHub rate-limits, primary or secondary limit, keeps the project's place in the queue, so it is retried next tick; no request is sent until GitHub's `Retry-After` or rate-limit reset has passed. Each project sync:
 
 - takes a PostgreSQL advisory lock, so the server and the CLI cannot sync the
   same project at the same time;
@@ -50,7 +50,7 @@ Every sync tick discovers the configured org, keyed by GitHub's repository id so
   `(project_id, run_id)`, so repeated syncs do not duplicate rows;
 - fetches jobs only for failed runs, capped per sync, to keep request counts
   bounded;
-- records each attempt in `sync_runs` and advances the workflow's
+- records each attempt in `sync_runs`, keeping GitHub's API errors, rate-limit pauses and timeouts but storing any other error as `internal error` (the full error goes to the log), and advances the workflow's
   `last_synced_at` even when it fails, so one bad project cannot starve the
   others.
 
@@ -143,7 +143,7 @@ Open http://localhost:8099. `make dev` builds the NSGo web app and serves it
 from the Go server. Use `make sync-project PROJECT=owner/repo` for a single
 repository.
 
-The sync command looks a `-project` name up on GitHub and stores it under GitHub's spelling and archived state, so any letter case finds the existing project. `-org` discovers that org and syncs only its projects; `-all` syncs every enabled project with no cap. Ctrl-C or SIGTERM stops the sync in progress after it records its outcome and the pages it stored; any sync error makes the command exit 1, and `-json` keeps stdout to the JSON results.
+The sync command looks a `-project` name up on GitHub and stores it under GitHub's spelling and archived state, so any letter case finds the existing project; a private repository is refused and nothing is stored. `-org` discovers that org and syncs only its projects; `-all` syncs every enabled project with no cap. Ctrl-C or SIGTERM stops the sync in progress after it records its outcome and the pages it stored; any sync error makes the command exit 1, and `-json` keeps stdout to the JSON results.
 
 ## Checks
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -79,6 +80,9 @@ type fakeGitHub struct {
 	pageErr map[int64]error
 	// jobsErr returns this error for the jobs of a run.
 	jobsErr map[int64]error
+	// reposByName answers GetRepo for these owner/repo names instead of repoInfo; repoErrs fails it.
+	reposByName map[string]github.RepoInfo
+	repoErrs    map[string]error
 
 	mu               sync.Mutex
 	repoCalls        int
@@ -126,7 +130,7 @@ func (f *fakeGitHub) ListOrgRepos(ctx context.Context, _ string) ([]github.Repo,
 	return f.repos, nil
 }
 
-func (f *fakeGitHub) GetRepo(ctx context.Context, _, _ string) (*github.RepoInfo, error) {
+func (f *fakeGitHub) GetRepo(ctx context.Context, owner, repo string) (*github.RepoInfo, error) {
 	f.mu.Lock()
 	f.repoCalls++
 	f.mu.Unlock()
@@ -137,7 +141,13 @@ func (f *fakeGitHub) GetRepo(ctx context.Context, _, _ string) (*github.RepoInfo
 	if f.failRepo != nil {
 		return nil, f.failRepo
 	}
+	if err := f.repoErrs[owner+"/"+repo]; err != nil {
+		return nil, err
+	}
 	info := f.repoInfo
+	if named, ok := f.reposByName[owner+"/"+repo]; ok {
+		info = named
+	}
 	if info.DefaultBranch == "" {
 		info.DefaultBranch = "main"
 	}
@@ -244,8 +254,9 @@ type memStore struct {
 	autoSelected  map[string]bool
 	fetchedSeq    map[string]int
 	nextFetch     int
-	// failUpsert fails UpsertRun for this run id.
+	// failUpsert fails UpsertRun for this run id, with upsertErr when set.
 	failUpsert int64
+	upsertErr  error
 }
 
 func newMemStore() *memStore {
@@ -366,6 +377,65 @@ func (m *memStore) ListProjectsForSync(_ context.Context, limit int) ([]model.Pr
 	return projects, nil
 }
 
+func (m *memStore) ListOrgProjects(_ context.Context, orgID int64) ([]model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var projects []model.Project
+	for _, project := range m.projects {
+		if project.OrgID == orgID {
+			projects = append(projects, *project)
+		}
+	}
+	sort.Slice(projects, func(i, j int) bool { return projects[i].ID < projects[j].ID })
+	return projects, nil
+}
+
+// DeleteProject mirrors the SQL store, whose foreign keys cascade to every row of the project.
+func (m *memStore) DeleteProject(_ context.Context, projectID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	project, ok := m.projects[projectID]
+	if !ok {
+		return nil
+	}
+	delete(m.byName, project.FullName)
+	delete(m.projects, projectID)
+	delete(m.githubIDs, projectID)
+	delete(m.workflows, projectID)
+	prefix := fmt.Sprintf("%d/", projectID)
+	for key, metric := range m.metrics {
+		if metric.projectID == projectID {
+			delete(m.metrics, key)
+		}
+	}
+	for _, keyed := range []map[string]bool{m.jobsFetched, m.autoSelected} {
+		for key := range keyed {
+			if strings.HasPrefix(key, prefix) {
+				delete(keyed, key)
+			}
+		}
+	}
+	for key := range m.jobs {
+		if strings.HasPrefix(key, prefix) {
+			delete(m.jobs, key)
+		}
+	}
+	for _, keyed := range []map[string]int{m.jobTotals, m.fetchedSeq} {
+		for key := range keyed {
+			if strings.HasPrefix(key, prefix) {
+				delete(keyed, key)
+			}
+		}
+	}
+	for id, run := range m.syncs {
+		if run.ProjectID != nil && *run.ProjectID == projectID {
+			delete(m.syncs, id)
+			delete(m.results, id)
+		}
+	}
+	return nil
+}
+
 func (m *memStore) ListProjectsForTick(_ context.Context, neverSynced, synced int) ([]model.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -457,6 +527,9 @@ func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byt
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failUpsert != 0 && metric.RunID == m.failUpsert {
+		if m.upsertErr != nil {
+			return false, m.upsertErr
+		}
 		return false, errors.New("simulated upsert failure")
 	}
 	key := fmt.Sprintf("%d/%d", projectID, metric.RunID)
@@ -1968,6 +2041,130 @@ func TestResolveProjectRejectsMalformedNames(t *testing.T) {
 		}
 		if len(st.projects) != 1 || len(st.organizations) != 1 {
 			t.Errorf("ResolveProject(%q) left %d projects and %d orgs, want the 1 and 1 newService made", name, len(st.projects), len(st.organizations))
+		}
+	}
+}
+
+func TestDiscoverOrgRemovesReposThatAreNoLongerPublic(t *testing.T) {
+	gh := &fakeGitHub{repos: []github.Repo{
+		{ID: 1, FullName: "nsgo-dev/nsgo"},
+		{ID: 2, FullName: "nsgo-dev/secret"},
+		{ID: 3, FullName: "nsgo-dev/gone"},
+		{ID: 4, FullName: "nsgo-dev/flaky"},
+		{ID: 5, FullName: "nsgo-dev/unknown"},
+	}}
+	svc, st, _ := newService(t, gh)
+	ctx := context.Background()
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("DiscoverOrg: %v", err)
+	}
+	secret := st.projectByName(t, "nsgo-dev/secret")
+	if _, err := st.UpsertRun(ctx, secret.ID, []byte(`{"id":9}`), nil, model.Metric{RunID: 9, DisplayTitle: "private title", CreatedAt: baseTime}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+
+	// secret was made private and gone was deleted or moved out of sight; flaky is still public and unknown cannot be checked right now, so both stay.
+	gh.repos = []github.Repo{{ID: 1, FullName: "nsgo-dev/nsgo"}}
+	gh.reposByName = map[string]github.RepoInfo{
+		"nsgo-dev/secret": {ID: 2, FullName: "nsgo-dev/secret", Private: true, Visibility: "private"},
+		"nsgo-dev/flaky":  {ID: 4, FullName: "nsgo-dev/flaky", Visibility: "public"},
+	}
+	gh.repoErrs = map[string]error{
+		"nsgo-dev/gone":    &github.APIError{Status: 404, Message: "Not Found"},
+		"nsgo-dev/unknown": &github.APIError{Status: 502, Message: "Bad Gateway"},
+	}
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("second DiscoverOrg: %v", err)
+	}
+	for _, name := range []string{"nsgo-dev/secret", "nsgo-dev/gone"} {
+		if _, ok := st.byName[name]; ok {
+			t.Errorf("%s is still stored and synced after it stopped being public", name)
+		}
+	}
+	if st.missingRuns(secret.ID, 9, 9) != 1 {
+		t.Error("the run of the repository made private is still stored")
+	}
+	for _, name := range []string{"nsgo-dev/nsgo", "nsgo-dev/flaky", "nsgo-dev/unknown"} {
+		st.projectByName(t, name)
+	}
+}
+
+func TestResolveProjectRejectsPrivateRepos(t *testing.T) {
+	gh := &fakeGitHub{repoInfo: github.RepoInfo{ID: 9, FullName: "nsgo-dev/secret", Private: true, Visibility: "private"}}
+	svc, st, _ := newService(t, gh)
+	if _, err := svc.ResolveProject(context.Background(), "nsgo-dev/secret"); err == nil {
+		t.Error("ResolveProject error = nil, want a private repository to be refused")
+	}
+	if len(st.projects) != 1 {
+		t.Errorf("projects = %d, want only the 1 newService made", len(st.projects))
+	}
+}
+
+func TestSyncRemovesProjectThatWentPrivate(t *testing.T) {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{ID: 1, FullName: "nsgo-dev/nsgo", Private: true, Visibility: "private"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+	}
+	svc, st, project := newService(t, gh)
+	ctx := context.Background()
+	if _, err := st.UpsertRun(ctx, project.ID, []byte(`{"id":9}`), nil, model.Metric{RunID: 9, CreatedAt: baseTime}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	result, err := svc.SyncProject(ctx, project, 3)
+	if err != nil {
+		t.Fatalf("SyncProject: %v", err)
+	}
+	if result.Status != "removed" {
+		t.Errorf("status = %q, want removed", result.Status)
+	}
+	if _, ok := st.byName["nsgo-dev/nsgo"]; ok {
+		t.Error("the project made private is still stored")
+	}
+	if st.missingRuns(project.ID, 9, 9) != 1 {
+		t.Error("the run of the project made private is still stored")
+	}
+	if gh.workflowRequests != 0 {
+		t.Errorf("runs requests = %d, want none for a private repository", gh.workflowRequests)
+	}
+}
+
+func TestSyncErrorsDoNotPublishInternalDetails(t *testing.T) {
+	const secret = "failed to connect to user=ci_status database=ci_status: 10.1.2.3:5432"
+	gh := &fakeGitHub{
+		pages:   map[int64][][]github.RunPayload{42: {pageRuns(1100, 100)}},
+		pageErr: map[int64]error{43: &github.APIError{Status: 502, Message: "Bad Gateway"}},
+	}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow, checkWorkflow)
+	st.failUpsert, st.upsertErr = 1060, errors.New(secret)
+	result, err := svc.SyncProject(context.Background(), project, 3)
+	if err == nil {
+		t.Fatal("SyncProject error = nil, want the store failure")
+	}
+	if strings.Contains(result.Error, "10.1.2.3") || !strings.Contains(result.Error, "Bad Gateway") {
+		t.Errorf("result error = %q, want GitHub's error and no database details", result.Error)
+	}
+
+	gh.failRepo = errors.New("dial tcp 10.1.2.3:443: connect: connection refused")
+	if _, err := svc.DiscoverOrg(context.Background(), "nsgo-dev"); err == nil {
+		t.Fatal("DiscoverOrg error = nil, want the listing failure")
+	}
+
+	server := httptest.NewServer(api.New(st, "").Handler())
+	defer server.Close()
+	for _, path := range []string{"/api/syncs", "/api/projects"} {
+		resp, err := http.Get(server.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		var body json.RawMessage
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if strings.Contains(string(body), "10.1.2.3") {
+			t.Errorf("%s publishes the internal address 10.1.2.3", path)
 		}
 	}
 }

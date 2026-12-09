@@ -225,7 +225,7 @@ func TestGetRepoAndListWorkflows(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/owner/repo":
-			fmt.Fprint(w, `{"default_branch":"main"}`)
+			fmt.Fprint(w, `{"default_branch":"main","private":true,"visibility":"private"}`)
 		case "/repos/owner/repo/actions/workflows":
 			if r.URL.Query().Get("per_page") != "100" {
 				t.Errorf("per_page = %q", r.URL.Query().Get("per_page"))
@@ -249,6 +249,9 @@ func TestGetRepoAndListWorkflows(t *testing.T) {
 	}
 	if repo.DefaultBranch != "main" {
 		t.Errorf("default branch = %q", repo.DefaultBranch)
+	}
+	if repo.Public() {
+		t.Error("a private repository reads as public")
 	}
 
 	workflows, err := client.ListWorkflows(context.Background(), "owner", "repo")

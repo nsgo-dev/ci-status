@@ -23,6 +23,9 @@ const (
 	maxBodyBytes   = 16 << 20
 )
 
+// MaxOrgRepos is the most repositories ListOrgRepos returns; a listing this long may be cut short.
+const MaxOrgRepos = maxOrgPages * perPage
+
 // HTTPClient calls the GitHub REST API.
 type HTTPClient struct {
 	baseURL    string
