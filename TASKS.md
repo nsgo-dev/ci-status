@@ -876,10 +876,60 @@ Engineering
   stop. A fresh completion raises the level-up toast and the `LEVEL UP`
   and `+XP` float text. Pulse uses 1.2 s, spin 1 s, pop 0.5 s and hot
   1.6 s. Rise is not applied: NSGo v0.5.0 has no translate keyframe below
-  a quarter of the view's height, so the focus card appears at rest.
+  a quarter of the view's height, so the focus card appears at rest. CI-015
+  replaces this once NSGo custom keyframes are available.
 
 ### Milestones
 
 - M1 layout, copy, data and behaviour: implemented; in review.
 - M2 isometric city: implemented; in review.
 - M3 motion and effects: implemented; in review.
+
+## CI-015 — Adopt NSGo custom keyframes
+
+- Status: In Progress
+- Risk: Medium
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Replace the entry-motion approximations with the design's keyframes after
+NSGo PR #3480 (custom keyframe stops) merged.
+
+### Scope
+
+In: the NSGo dependency in `web/go.mod` and `web/go.sum`, the focus card and
+toast animations in `web/game.go`, and this record.
+
+Out: API, store, migrations, workflows, and the rest of the design's motion.
+
+### Acceptance criteria
+
+1. `web/go.mod` requires an NSGo pseudo-version at or after `9c73512`, which
+   contains #3480; `go.mod` and `go.sum` update together.
+2. The focus card uses a 350 ms custom keyframe: opacity 0 → 1 and
+   `TranslateY` 0.035, about 10 px on the card.
+3. The toast uses a 500 ms custom keyframe with opacity, scale 0.94 → 1.02
+   → 1 and a small vertical move.
+4. On the web build, sampling the card's computed opacity and top shows the
+   350 ms ramp and the 10 px rise; the toast scales in.
+5. Reduced motion disables both; the 30 fps scene and the 1440×920 geometry
+   are unchanged.
+6. `make check`, `gofmt -l` and `go vet` pass in both modules; no API,
+   migration or workflow change.
+7. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014; Go 1.27.4 builds and
+  tests the merged NSGo pseudo-version on darwin/arm64.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Dependency bump and exact entry motion: implemented; in review.

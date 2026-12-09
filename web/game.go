@@ -187,13 +187,27 @@ func (u *gameUI) pulse() core.KeyframeAnimation {
 	return core.KeyframeAnimation{Keyframes: core.KeyframesPulse, Duration: 1200 * time.Millisecond}
 }
 
-// pop and hot approximate the design's pop and glow keyframes with the
-// built-in bounce and pulse, at the design's durations.
+// pop and rise are the design's entry keyframes: the toast drops in from
+// 94% with a slight overshoot, and the detail card rises ten points.
 func (u *gameUI) pop() core.KeyframeAnimation {
 	if u.Reduce() {
 		return core.KeyframeAnimation{}
 	}
-	return core.KeyframeAnimation{Keyframes: core.KeyframesBounce, Duration: 500 * time.Millisecond, Iterations: 1}
+	return core.KeyframeAnimation{Keyframes: core.CustomKeyframes(
+		core.KeyframeStep{Offset: 0, Opacity: core.Alpha(0), Scale: 0.94, TranslateY: -0.06},
+		core.KeyframeStep{Offset: 0.6, Opacity: core.Alpha(1), Scale: 1.02, TranslateY: 0.01},
+		core.KeyframeStep{Offset: 1, Opacity: core.Alpha(1), Scale: 1},
+	), Duration: 500 * time.Millisecond, Iterations: 1, Easing: core.EaseOut}
+}
+
+func (u *gameUI) rise() core.KeyframeAnimation {
+	if u.Reduce() {
+		return core.KeyframeAnimation{}
+	}
+	return core.KeyframeAnimation{Keyframes: core.CustomKeyframes(
+		core.KeyframeStep{Offset: 0, Opacity: core.Alpha(0), TranslateY: 0.035},
+		core.KeyframeStep{Offset: 1, Opacity: core.Alpha(1)},
+	), Duration: 350 * time.Millisecond, Iterations: 1, Easing: core.EaseOut}
 }
 
 func (u *gameUI) hotIf(on bool) core.KeyframeAnimation {
@@ -820,7 +834,7 @@ func focusCard(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 	body := core.View{Style: core.Style{Direction: core.Column, Gap: 12, Width: core.Pct(100)}, Children: children}
 	return core.View{TestID: "focus-card", Style: panel(14).Merge(core.Style{Width: core.Pt(540), MaxWidth: core.Pct(100), FlexShrink: core.Shrink(1),
 		MaxHeight: core.Pct(100), Padding: core.Edges{Top: 14, Right: 16, Bottom: 14, Left: 16}, Borders: core.Edges{Top: 3},
-		BorderColors: core.EdgeColors{Top: accent}, PointerEvents: core.PointerEventsOn}),
+		BorderColors: core.EdgeColors{Top: accent}, PointerEvents: core.PointerEventsOn, Animation: ui.rise()}),
 		Children: []core.Node{uikit.ScrollView{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
 			ContentStyle: core.Style{Width: core.Pct(100)}, Children: []core.Node{body}}}}
 }
