@@ -249,7 +249,7 @@ func TestGameRepoRateIgnoresOtherRuns(t *testing.T) {
 		gameTestRun(2, 10, "Test", "main", "cancelled", 100, gameTestNow.Add(-2*time.Hour)),
 		gameTestRun(3, 10, "Test", "main", "failure", 100, gameTestNow.Add(-time.Hour)),
 	}
-	game := buildGame(gameTestNow, 7, []model.Project{project}, rows, nil, nil)
+	game := buildGame(gameTestNow, 7, "org", []model.Project{project}, rows, nil, nil)
 	if len(game.Repos) != 1 {
 		t.Fatalf("repos = %d, want 1", len(game.Repos))
 	}

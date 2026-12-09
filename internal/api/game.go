@@ -31,6 +31,8 @@ const (
 	gameFixXP         = 40
 	gameBossXP        = 60
 	gameActiveWindow  = 2 * time.Hour
+	// A default-branch failure stops being a boss candidate once its workflow has not failed again for this long, so a deleted, renamed or abandoned workflow cannot hold the boss forever.
+	gameBossTTL = 7 * 24 * time.Hour
 )
 
 var (
@@ -160,7 +162,21 @@ type gameFlow struct {
 	name      string
 	last      string
 	lastDur   int64
+	lastAt    time.Time
 	durations []int64
+	// result is the latest success or failure; cancelled and skipped runs leave it unchanged.
+	result string
+	// boss is the outstanding default-branch failure of this workflow, cleared by a default-branch success; bossLast is its latest failure.
+	boss     *gameBoss
+	bossLast time.Time
+}
+
+type gameDay struct {
+	ok   int
+	fail int
+	fix  int
+	ship int
+	kill int
 }
 
 type gameRepoTally struct {
@@ -201,11 +217,7 @@ type gameLedger struct {
 	bestCombo int
 	kills     int
 	lastKill  time.Time
-	todayOK   int
-	todayFail int
-	todayFix  int
-	todayShip int
-	todayKill int
+	days      map[time.Time]*gameDay
 	boss      *gameBoss
 	bossRepo  int64
 	bossFlow  gameFlowKey
@@ -229,6 +241,8 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 	running := map[int64]int{}
 	queued := 0
 	starts := map[gameFlowKey]gameEvent{}
+	// mainStarts holds the default-branch runs in progress; only those can fix the boss.
+	mainStarts := map[gameFlowKey]gameEvent{}
 	candidates := make([]gameCandidate, 0, len(active)+len(recent))
 	for _, run := range active {
 		if queuedStatus(run.Status) {
@@ -244,6 +258,9 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 		key := gameFlowKey{project: run.ProjectID, workflow: run.WorkflowID}
 		if _, seen := starts[key]; !seen {
 			starts[key] = event
+		}
+		if _, seen := mainStarts[key]; !seen && run.Branch != "" && run.Branch == defaultBranch(projectByID[run.ProjectID]) {
+			mainStarts[key] = event
 		}
 		candidates = append(candidates, gameCandidate{project: run.ProjectID, event: event})
 	}
@@ -285,14 +302,21 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
 	type repoEntry struct {
 		repo   gameRepo
+		boss   bool
 		lastAt time.Time
 	}
 	entries := make([]repoEntry, 0, len(ledger.repos))
 	for id, tally := range ledger.repos {
-		if running[id] == 0 && !tally.lastAt.After(windowStart) {
+		boss := ledger.boss != nil && ledger.bossRepo == id
+		if running[id] == 0 && !boss && !tally.lastAt.After(windowStart) {
 			continue
 		}
-		entries = append(entries, repoEntry{lastAt: tally.lastAt, repo: gameRepo{
+		// A repository building right now counts as active now, so the cap keeps it.
+		lastAt := tally.lastAt
+		if running[id] > 0 {
+			lastAt = now
+		}
+		entries = append(entries, repoEntry{boss: boss, lastAt: lastAt, repo: gameRepo{
 			ID:             tally.project.FullName,
 			Name:           shortRepo(tally.project.FullName),
 			FullName:       tally.project.FullName,
@@ -305,14 +329,18 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 			AverageSeconds: meanSeconds(tally.durations),
 			Running:        running[id],
 			Status:         ledger.repoStatus(id, running[id]),
-			Boss:           ledger.boss != nil && ledger.bossRepo == id,
+			Boss:           boss,
 			Accent:         gameAccent(tally.project.FullName),
 			History:        append([]string{}, tally.history...),
 			Workflows:      ledger.workflowsOf(id, starts),
 			Recent:         repoRecent(candidates, id, gameRepoEvents),
 		}})
 	}
+	// The boss repository ranks first so the cap never hides it, then the most recently active ones.
 	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].boss != entries[j].boss {
+			return entries[i].boss
+		}
 		if !entries[i].lastAt.Equal(entries[j].lastAt) {
 			return entries[i].lastAt.After(entries[j].lastAt)
 		}
@@ -324,24 +352,6 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 	}
 	if len(repos) > gameRepoLimit {
 		repos = repos[:gameRepoLimit]
-		if ledger.boss != nil {
-			bossName := projectByID[ledger.bossRepo].FullName
-			found := false
-			for _, repo := range repos {
-				if repo.ID == bossName {
-					found = true
-					break
-				}
-			}
-			if !found {
-				for _, entry := range entries {
-					if entry.repo.ID == bossName {
-						repos[gameRepoLimit-1] = entry.repo
-						break
-					}
-				}
-			}
-		}
 	}
 	// Keep the eight sites in a stable order so the city does not reshuffle
 	// whenever another run finishes.
@@ -353,12 +363,7 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 	})
 
 	quests := ledger.quests()
-	coins := ledger.coins
-	for _, quest := range quests {
-		if quest.Done {
-			coins += quest.Reward
-		}
-	}
+	coins := ledger.coins + ledger.questRewards()
 
 	game := observatoryGame{
 		Level:         orgLevel(ledger.xp),
@@ -368,9 +373,9 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 		BestCombo:     ledger.bestCombo,
 		Repos:         repos,
 		Events:        events,
-		Boss:          ledger.bossView(starts),
+		Boss:          ledger.bossView(mainStarts),
 		Quests:        quests,
-		RunsToday:     ledger.todayOK + ledger.todayFail,
+		RunsToday:     ledger.today().ok + ledger.today().fail,
 		SuccessRate:   gameRate(ledger.orgRecent),
 		MedianSeconds: median(ledger.orgDurs),
 		Running:       sumRunning(running),
@@ -399,14 +404,55 @@ func playGame(now time.Time, projects map[int64]model.Project, rows []model.Metr
 		flows:   map[gameFlowKey]*gameFlow{},
 		facts:   map[gameRunKey]gameRunFact{},
 		best:    map[string]int64{},
+		days:    map[time.Time]*gameDay{},
 	}
+	// Streaks, fixes and bosses follow the order runs finished in, while rows arrive in creation order; sort a copy so the caller's slice keeps its order.
+	completed := make([]model.MetricRow, 0, len(rows))
 	for _, row := range rows {
-		if row.Status != "completed" {
-			continue
+		if row.Status == "completed" {
+			completed = append(completed, row)
 		}
+	}
+	sort.SliceStable(completed, func(i, j int) bool {
+		return completedAt(completed[i]).Before(completedAt(completed[j]))
+	})
+	for _, row := range completed {
 		ledger.record(row, projects[row.ProjectID])
 	}
+	ledger.boss, ledger.bossFlow = ledger.currentBoss(now)
+	ledger.bossRepo = ledger.bossFlow.project
 	return ledger
+}
+
+func (l *gameLedger) day(at time.Time) *gameDay {
+	start := jstDayStart(at)
+	day := l.days[start]
+	if day == nil {
+		day = &gameDay{}
+		l.days[start] = day
+	}
+	return day
+}
+
+// currentBoss returns the latest outstanding default-branch failure that is still fresh at the given time.
+func (l *gameLedger) currentBoss(at time.Time) (*gameBoss, gameFlowKey) {
+	var best *gameFlow
+	var bestKey gameFlowKey
+	for key, flow := range l.flows {
+		if flow.boss == nil || flow.bossLast.Before(at.Add(-gameBossTTL)) {
+			continue
+		}
+		if best == nil || flow.bossLast.After(best.bossLast) ||
+			(flow.bossLast.Equal(best.bossLast) && (key.project < bestKey.project ||
+				(key.project == bestKey.project && key.workflow < bestKey.workflow))) {
+			best, bestKey = flow, key
+		}
+	}
+	if best == nil {
+		return nil, gameFlowKey{}
+	}
+	boss := *best.boss
+	return &boss, bestKey
 }
 
 func (l *gameLedger) repo(project int64, info model.Project) *gameRepoTally {
@@ -430,24 +476,29 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 	if at.After(repo.lastAt) {
 		repo.lastAt = at
 	}
-	today := !at.Before(l.todayAt)
+	if at.After(flow.lastAt) {
+		flow.lastAt = at
+	}
 	category := conclusionCategory(row.Conclusion)
 	run := gameRunKey{project: row.ProjectID, run: row.RunID}
 	switch category {
 	case "success":
-		l.facts[run] = l.succeed(row, repo, flow, key, at, today)
+		l.facts[run] = l.succeed(row, repo, flow, key, at)
 	case "failure":
-		l.facts[run] = l.fail(row, repo, key, at, today)
+		l.facts[run] = l.fail(row, repo, flow, at)
 	}
 	repo.history = appendCapped(repo.history, category, gameHistory)
 	flow.last = category
+	if category != "other" {
+		flow.result = category
+	}
 	if row.DurationSec > 0 {
 		flow.lastDur = row.DurationSec
 	}
 }
 
 func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gameFlow,
-	key gameFlowKey, at time.Time, today bool) gameRunFact {
+	key gameFlowKey, at time.Time) gameRunFact {
 	var fact gameRunFact
 	oldLevel := gameLevel(repo.okTotal)
 	repo.okTotal++
@@ -459,23 +510,22 @@ func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gam
 	}
 	fact.combo = l.combo
 	xp := 12 + minInt(repo.streak, gameStreakCap)
-	if flow.last == "failure" {
+	if flow.result == "failure" {
 		fact.fix = true
 		xp += gameFixXP
-		if today {
-			l.todayFix++
-		}
+		l.day(at).fix++
 	}
-	if l.boss != nil && l.bossRepo == repo.id && l.bossFlow == key {
-		fact.bossKill = true
-		fact.bossName = l.boss.Name
-		xp += gameBossXP
-		l.kills++
-		l.boss = nil
-		l.lastKill = at
-		if today {
-			l.todayKill++
+	// Only a default-branch success clears a default-branch failure, and it is a kill only when that failure is the boss at this moment.
+	if flow.boss != nil && row.Branch != "" && row.Branch == defaultBranch(repo.project) {
+		if boss, bossKey := l.currentBoss(at); boss != nil && bossKey == key {
+			fact.bossKill = true
+			fact.bossName = boss.Name
+			xp += gameBossXP
+			l.kills++
+			l.lastKill = at
+			l.day(at).kill++
 		}
+		flow.boss = nil
 	}
 	if newLevel > oldLevel {
 		fact.levelUp = newLevel
@@ -498,33 +548,30 @@ func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gam
 		}
 	}
 	l.orgRecent = appendCapped(l.orgRecent, "success", gameRateWindow)
-	if today {
-		l.todayOK++
-		if isShipWorkflow(flow.name) {
-			l.todayShip++
-		}
+	day := l.day(at)
+	day.ok++
+	if isShipWorkflow(flow.name) {
+		day.ship++
 	}
 	return fact
 }
 
-func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, key gameFlowKey,
-	at time.Time, today bool) gameRunFact {
+func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFlow, at time.Time) gameRunFact {
 	fact := gameRunFact{brokenCombo: l.combo}
 	l.combo = 0
 	repo.streak = 0
 	l.orgRecent = appendCapped(l.orgRecent, "failure", gameRateWindow)
-	if today {
-		l.todayFail++
-	}
-	if l.boss == nil && row.Branch != "" && row.Branch == defaultBranch(repo.project) {
-		l.boss = &gameBoss{
-			Repo:     shortRepo(repo.project.FullName),
-			Workflow: row.Workflow,
-			Name:     bugName(row.Workflow),
-			Since:    at,
+	l.day(at).fail++
+	if row.Branch != "" && row.Branch == defaultBranch(repo.project) {
+		if flow.boss == nil {
+			flow.boss = &gameBoss{
+				Repo:     shortRepo(repo.project.FullName),
+				Workflow: row.Workflow,
+				Name:     bugName(row.Workflow),
+				Since:    at,
+			}
 		}
-		l.bossRepo = repo.id
-		l.bossFlow = key
+		flow.bossLast = at
 	}
 	return fact
 }
@@ -586,7 +633,7 @@ func (l *gameLedger) repoStatus(project int64, running int) string {
 		if key.project != project {
 			continue
 		}
-		switch flow.last {
+		switch flow.result {
 		case "failure":
 			return "failure"
 		case "success":
@@ -608,19 +655,47 @@ func (l *gameLedger) workflowsOf(project int64, starts map[gameFlowKey]gameEvent
 			keys[key] = true
 		}
 	}
-	out := make([]gameWorkflow, 0, len(keys))
+	type ranked struct {
+		item   gameWorkflow
+		rank   int
+		lastAt time.Time
+	}
+	all := make([]ranked, 0, len(keys))
 	for key := range keys {
 		flow := l.flows[key]
-		var item gameWorkflow
+		var entry ranked
+		entry.rank = 2
 		if flow != nil {
-			item = gameWorkflow{Name: flow.name, State: flow.last, DurationSec: flow.lastDur, Progress: -1}
+			entry.item = gameWorkflow{Name: flow.name, State: flow.last, DurationSec: flow.lastDur, Progress: -1}
+			entry.lastAt = flow.lastAt
+			if flow.result == "failure" {
+				entry.rank = 1
+			}
 		}
 		if event, ok := starts[key]; ok {
-			item.Name = event.Workflow
-			item.State = "running"
-			item.Progress = event.Progress
+			entry.item.Name = event.Workflow
+			entry.item.State = "running"
+			entry.item.Progress = event.Progress
+			entry.rank = 0
 		}
-		out = append(out, item)
+		all = append(all, entry)
+	}
+	// Running, then failing, then the most recently finished workflows survive the cut.
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].rank != all[j].rank {
+			return all[i].rank < all[j].rank
+		}
+		if !all[i].lastAt.Equal(all[j].lastAt) {
+			return all[i].lastAt.After(all[j].lastAt)
+		}
+		return all[i].item.Name < all[j].item.Name
+	})
+	if len(all) > gameRepoFlows {
+		all = all[:gameRepoFlows]
+	}
+	out := make([]gameWorkflow, 0, len(all))
+	for _, entry := range all {
+		out = append(out, entry.item)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -628,9 +703,6 @@ func (l *gameLedger) workflowsOf(project int64, starts map[gameFlowKey]gameEvent
 		}
 		return out[i].State < out[j].State
 	})
-	if len(out) > gameRepoFlows {
-		out = out[:gameRepoFlows]
-	}
 	return out
 }
 
@@ -648,12 +720,36 @@ func (l *gameLedger) bossView(starts map[gameFlowKey]gameEvent) *gameBoss {
 	return &boss
 }
 
+func (l *gameLedger) today() gameDay {
+	if day := l.days[l.todayAt]; day != nil {
+		return *day
+	}
+	return gameDay{}
+}
+
 func (l *gameLedger) quests() []gameQuest {
+	return questsOf(l.today())
+}
+
+// questRewards sums the rewards of every quest completed on any JST day, so the coin total does not drop when the day turns.
+func (l *gameLedger) questRewards() int {
+	total := 0
+	for _, day := range l.days {
+		for _, quest := range questsOf(*day) {
+			if quest.Done {
+				total += quest.Reward
+			}
+		}
+	}
+	return total
+}
+
+func questsOf(day gameDay) []gameQuest {
 	quests := []gameQuest{
-		{Key: "ok", Title: "成功跑完 40 次 workflow", Current: l.todayOK, Goal: 40, Reward: 50},
-		{Key: "fix", Title: "修好 3 个失败的 workflow", Current: l.todayFix, Goal: 3, Reward: 80},
-		{Key: "ship", Title: "发版 / 发布站点成功 4 次", Current: l.todayShip, Goal: 4, Reward: 60},
-		{Key: "kill", Title: "击杀 1 只 BUG Boss", Current: l.todayKill, Goal: 1, Reward: 120},
+		{Key: "ok", Title: "成功跑完 40 次 workflow", Current: day.ok, Goal: 40, Reward: 50},
+		{Key: "fix", Title: "修好 3 个失败的 workflow", Current: day.fix, Goal: 3, Reward: 80},
+		{Key: "ship", Title: "发版 / 发布站点成功 4 次", Current: day.ship, Goal: 4, Reward: 60},
+		{Key: "kill", Title: "击杀 1 只 BUG Boss", Current: day.kill, Goal: 1, Reward: 120},
 	}
 	for i := range quests {
 		if quests[i].Current >= quests[i].Goal {
