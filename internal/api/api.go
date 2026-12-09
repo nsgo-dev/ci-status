@@ -3,8 +3,11 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"mime"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -246,12 +250,19 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "list projects", err)
 		return
 	}
-	rows, err := s.st.ListMetricRows(r.Context(), nil, now.Add(-1*days30))
+	// Rows cover both the requested window and the 30-day buckets and trends, whichever reaches further back.
+	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
+	since := now.Add(-1 * days30)
+	if windowStart.Before(since) {
+		since = windowStart
+	}
+	rows, err := s.st.ListMetricRows(r.Context(), nil, since)
 	if err != nil {
 		s.serverError(w, "list metric rows", err)
 		return
 	}
-	windowRows := filterSince(rows, now.Add(-time.Duration(days)*24*time.Hour))
+	windowRows := filterSince(rows, windowStart)
+	trendRows := filterSince(rows, now.Add(-1*days30))
 	lastRuns, err := s.st.LastRuns(r.Context())
 	if err != nil {
 		s.serverError(w, "last runs", err)
@@ -283,7 +294,7 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	byProject := groupRows(rows)
+	byProject := groupRows(trendRows)
 	windowByProject := groupRows(windowRows)
 	infos := make([]projectInfo, 0, len(projects))
 	for _, project := range projects {
@@ -421,6 +432,11 @@ func (s *Server) handleSyncs(w http.ResponseWriter, r *http.Request) {
 var hashedAsset = regexp.MustCompile(`\.[0-9a-f]{8,}\.`)
 
 func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
+	// Unknown API paths are API errors, not app routes.
+	if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if s.webDir == "" {
 		http.NotFound(w, r)
 		return
@@ -449,6 +465,11 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// index.html loads its assets by relative URL and the app has no path routes, so a nested path would resolve them under a directory that does not exist; send it to the root instead.
+	if strings.ContainsRune(clean, filepath.Separator) {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
 	serveStatic(w, r, index)
 }
 
@@ -461,45 +482,99 @@ func serveStatic(w http.ResponseWriter, r *http.Request, target string) {
 	case ".webmanifest":
 		contentType = "application/manifest+json"
 	}
-	if hashedAsset.MatchString(filepath.Base(target)) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
+	revalidate := !hashedAsset.MatchString(filepath.Base(target))
+	if revalidate {
 		w.Header().Set("Cache-Control", "no-cache")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
-	if encoding, path := precompressed(r, target); encoding != "" {
-		w.Header().Set("Content-Encoding", encoding)
+	encoding, path, variants := precompressed(r, target)
+	// Every response of a URL that has encoded variants depends on Accept-Encoding, the identity one included.
+	if variants {
 		w.Header().Add("Vary", "Accept-Encoding")
-		serveContent(w, r, path, contentType)
+	}
+	if encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+		serveContent(w, r, path, contentType, revalidate)
 		return
 	}
-	serveContent(w, r, target, contentType)
+	serveContent(w, r, target, contentType, revalidate)
 }
 
-func precompressed(r *http.Request, target string) (encoding, path string) {
+// precompressed picks the encoded variant of target the request accepts; variants reports whether any variant exists.
+func precompressed(r *http.Request, target string) (encoding, path string, variants bool) {
 	candidates := []struct{ encoding, suffix string }{{"br", ".br"}, {"gzip", ".gz"}}
 	for _, candidate := range candidates {
 		path := target + candidate.suffix
 		if _, err := os.Stat(path); err != nil {
 			continue
 		}
+		variants = true
 		if acceptsEncoding(r.Header.Get("Accept-Encoding"), candidate.encoding) {
-			return candidate.encoding, path
+			return candidate.encoding, path, true
 		}
 	}
-	return "", ""
+	return "", "", variants
 }
 
+// acceptsEncoding reports whether an Accept-Encoding header allows encoding: coding names are case-insensitive, q=0 refuses a coding, and "*" covers codings not listed (RFC 9110 section 12.5.3).
 func acceptsEncoding(header, encoding string) bool {
+	wildcard := false
 	for _, part := range strings.Split(header, ",") {
-		part = strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
-		if part == encoding {
-			return true
+		params := strings.Split(part, ";")
+		name := strings.TrimSpace(params[0])
+		if name == "" {
+			continue
+		}
+		accepted := true
+		for _, param := range params[1:] {
+			key, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+				continue
+			}
+			q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			accepted = err == nil && q > 0
+		}
+		if strings.EqualFold(name, encoding) {
+			return accepted
+		}
+		if name == "*" {
+			wildcard = accepted
 		}
 	}
-	return false
+	return wildcard
 }
 
-func serveContent(w http.ResponseWriter, r *http.Request, path, contentType string) {
+type etagEntry struct {
+	modTime time.Time
+	size    int64
+	etag    string
+}
+
+// etags caches content ETags of revalidated files by path, keyed again by mtime and size so a replaced file is hashed afresh.
+var etags sync.Map
+
+// contentETag returns a strong ETag from the file's content, so a rollback to an older build with an older mtime is still seen as a change.
+func contentETag(file *os.File, path string, info os.FileInfo) (string, error) {
+	if cached, ok := etags.Load(path); ok {
+		entry := cached.(etagEntry)
+		if entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
+			return entry.etag, nil
+		}
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	etag := `"` + hex.EncodeToString(hash.Sum(nil)[:16]) + `"`
+	etags.Store(path, etagEntry{modTime: info.ModTime(), size: info.Size(), etag: etag})
+	return etag, nil
+}
+
+func serveContent(w http.ResponseWriter, r *http.Request, path, contentType string, revalidate bool) {
 	file, err := os.Open(path)
 	if err != nil {
 		http.NotFound(w, r)
@@ -513,6 +588,14 @@ func serveContent(w http.ResponseWriter, r *http.Request, path, contentType stri
 	}
 	if contentType != "" {
 		w.Header().Set("Content-Type", contentType)
+	}
+	if revalidate {
+		etag, err := contentETag(file, path, info)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", etag)
 	}
 	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
 }

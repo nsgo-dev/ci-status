@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,7 +45,6 @@ func main() {
 		ProjectsPerTick: cfg.SyncProjectLimit,
 		JobsPerProject:  cfg.JobsPerProject,
 	})
-	go runSync(ctx, cfg, service)
 
 	webDir := os.Getenv("WEB_DIR")
 	if webDir == "" {
@@ -63,20 +63,41 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	if err := serve(ctx, server, func(ctx context.Context) { runSync(ctx, cfg, service) }); err != nil {
+		db.Close()
+		log.Fatalf("serve: %v", err)
+	}
+}
+
+// serve runs the HTTP server and the sync loop until ctx is done or the server fails. It returns only after the sync loop has stopped, so an in-flight sync can record its result before the database is closed, and it returns the server's error so a failed listen exits non-zero.
+func serve(ctx context.Context, server *http.Server, syncLoop func(context.Context)) error {
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	defer cancelSync()
+	var syncs sync.WaitGroup
+	syncs.Go(func() { syncLoop(syncCtx) })
+
+	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("listening on %s", cfg.Addr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("serve: %v", err)
-			stop()
-		}
+		log.Printf("listening on %s", server.Addr)
+		serveErr <- server.ListenAndServe()
 	}()
 
-	<-ctx.Done()
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-serveErr:
+	}
+	cancelSync()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
+		log.Printf("shutdown: %v", shutdownErr)
 	}
+	syncs.Wait()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func runSync(ctx context.Context, cfg config.Config, service *ingest.Service) {
