@@ -1921,3 +1921,53 @@ func TestMultiPageJobListingIsCounted(t *testing.T) {
 		t.Errorf("requests = %d, want 1 runs page + 3 jobs pages", result.Requests)
 	}
 }
+
+func TestDiscoverOrgStoresGitHubSpellingOfLogin(t *testing.T) {
+	gh := &fakeGitHub{repos: []github.Repo{{ID: 1, FullName: "nsgo-dev/nsgo"}}}
+	svc, st, _ := newService(t, gh)
+
+	if _, err := svc.DiscoverOrg(context.Background(), "NSGO-Dev"); err != nil {
+		t.Fatalf("DiscoverOrg error = %v", err)
+	}
+	if _, typed := st.organizations["NSGO-Dev"]; typed {
+		t.Error("DiscoverOrg stored the typed spelling NSGO-Dev as an org")
+	}
+	if got := st.projectByName(t, "nsgo-dev/nsgo").OrgLogin; got != "nsgo-dev" {
+		t.Errorf("project org = %q, want nsgo-dev", got)
+	}
+}
+
+func TestResolveProjectUsesGitHubSpellingAndState(t *testing.T) {
+	gh := &fakeGitHub{repoInfo: github.RepoInfo{ID: 7, FullName: "nsgo-dev/old-repo", Archived: true}}
+	svc, st, _ := newService(t, gh)
+	orgID, _ := st.UpsertOrg(context.Background(), "nsgo-dev")
+	if _, err := st.UpsertProject(context.Background(), orgID, 7, "nsgo-dev/old-repo", true); err != nil {
+		t.Fatal(err)
+	}
+
+	project, err := svc.ResolveProject(context.Background(), "NSGo-Dev/Old-Repo")
+	if err != nil {
+		t.Fatalf("ResolveProject error = %v", err)
+	}
+	if project.FullName != "nsgo-dev/old-repo" || project.OrgLogin != "nsgo-dev" {
+		t.Errorf("project = %s in %s, want nsgo-dev/old-repo in nsgo-dev", project.FullName, project.OrgLogin)
+	}
+	if !project.Archived || !st.projectByName(t, "nsgo-dev/old-repo").Archived {
+		t.Error("ResolveProject un-archived an archived repository")
+	}
+	if len(st.organizations) != 1 || len(st.projects) != 2 {
+		t.Errorf("orgs = %d, projects = %d, want no new rows", len(st.organizations), len(st.projects))
+	}
+}
+
+func TestResolveProjectRejectsMalformedNames(t *testing.T) {
+	for _, name := range []string{"nsgo-dev", "nsgo-dev/", "/repo", "a/b/c", "owner//x", "owner/re po"} {
+		svc, st, _ := newService(t, &fakeGitHub{})
+		if _, err := svc.ResolveProject(context.Background(), name); err == nil {
+			t.Errorf("ResolveProject(%q) error = nil, want invalid name", name)
+		}
+		if len(st.projects) != 1 || len(st.organizations) != 1 {
+			t.Errorf("ResolveProject(%q) left %d projects and %d orgs, want the 1 and 1 newService made", name, len(st.projects), len(st.organizations))
+		}
+	}
+}

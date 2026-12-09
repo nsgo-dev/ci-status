@@ -143,6 +143,8 @@ Open http://localhost:8099. `make dev` builds the NSGo web app and serves it
 from the Go server. Use `make sync-project PROJECT=owner/repo` for a single
 repository.
 
+The sync command looks a `-project` name up on GitHub and stores it under GitHub's spelling and archived state, so any letter case finds the existing project. `-org` discovers that org and syncs only its projects; `-all` syncs every enabled project with no cap. Ctrl-C or SIGTERM stops the sync in progress after it records its outcome and the pages it stored; any sync error makes the command exit 1, and `-json` keeps stdout to the JSON results.
+
 ## Checks
 
 ```sh
