@@ -85,7 +85,7 @@ func runSync(ctx context.Context, cfg config.Config, service *ingest.Service) {
 		return
 	}
 	sync := func() {
-		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(cfg.SyncProjectLimit)*cfg.SyncTimeout)
+		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(service.MaxProjectsPerTick())*cfg.SyncTimeout)
 		defer cancel()
 		results := service.RunOnce(runCtx, []string{cfg.DemoOrg})
 		for _, result := range results {

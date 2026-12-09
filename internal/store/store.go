@@ -176,6 +176,36 @@ func (s *Store) ListProjectsForSync(ctx context.Context, limit int) ([]model.Pro
 	return projects, rows.Err()
 }
 
+// ListProjectsForTick returns up to neverSynced enabled projects that have never been synced, oldest first, plus up to synced enabled projects that have, least recently synced first.
+func (s *Store) ListProjectsForTick(ctx context.Context, neverSynced, synced int) ([]model.Project, error) {
+	rows, err := s.pool.Query(ctx,
+		`(SELECT `+projectColumns+`
+		  FROM projects p JOIN orgs o ON o.id = p.org_id
+		  WHERE p.enabled AND NOT p.archived AND p.last_synced_at IS NULL
+		  ORDER BY p.id
+		  LIMIT $1)
+		 UNION ALL
+		 (SELECT `+projectColumns+`
+		  FROM projects p JOIN orgs o ON o.id = p.org_id
+		  WHERE p.enabled AND NOT p.archived AND p.last_synced_at IS NOT NULL
+		  ORDER BY p.last_synced_at, p.id
+		  LIMIT $2)`, neverSynced, synced)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var projects []model.Project
+	for rows.Next() {
+		project, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		projects = append(projects, project)
+	}
+	return projects, rows.Err()
+}
+
 // ListProjects returns every project for the API.
 func (s *Store) ListProjects(ctx context.Context) ([]model.Project, error) {
 	rows, err := s.pool.Query(ctx,

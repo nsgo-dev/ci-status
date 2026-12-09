@@ -54,10 +54,18 @@ type responseMeta struct {
 type APIError struct {
 	Status  int
 	Message string
+	// RateLimited is set for 429, and for 403 with no requests remaining.
+	RateLimited bool
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("github api: status %d: %s", e.Status, e.Message)
+}
+
+// IsRateLimited reports whether err is a GitHub rate-limit response.
+func IsRateLimited(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.RateLimited
 }
 
 // ListOrgRepos returns the public repositories of an org, up to ten pages.
@@ -257,10 +265,9 @@ func (c *HTTPClient) doJSON(ctx context.Context, path string, q url.Values, etag
 		}
 
 		apiErr := parseAPIError(resp.StatusCode, body)
-		retryable := resp.StatusCode == http.StatusTooManyRequests ||
-			resp.StatusCode >= http.StatusInternalServerError ||
+		apiErr.RateLimited = resp.StatusCode == http.StatusTooManyRequests ||
 			(resp.StatusCode == http.StatusForbidden && meta.Remaining != nil && *meta.Remaining == 0)
-		if retryable {
+		if apiErr.RateLimited || resp.StatusCode >= http.StatusInternalServerError {
 			lastErr = apiErr
 			continue
 		}
@@ -272,7 +279,7 @@ func (c *HTTPClient) doJSON(ctx context.Context, path string, q url.Values, etag
 	return responseMeta{}, lastErr
 }
 
-func parseAPIError(status int, body []byte) error {
+func parseAPIError(status int, body []byte) *APIError {
 	var payload struct {
 		Message string `json:"message"`
 	}

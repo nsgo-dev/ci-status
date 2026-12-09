@@ -265,6 +265,30 @@ func (m *memStore) ListProjectsForSync(_ context.Context, limit int) ([]model.Pr
 	return projects, nil
 }
 
+func (m *memStore) ListProjectsForTick(_ context.Context, neverSynced, synced int) ([]model.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var never, done []model.Project
+	for _, project := range m.projects {
+		if !project.Enabled || project.Archived {
+			continue
+		}
+		if project.LastSyncedAt == nil {
+			never = append(never, *project)
+		} else {
+			done = append(done, *project)
+		}
+	}
+	sort.Slice(never, func(i, j int) bool { return never[i].ID < never[j].ID })
+	sort.Slice(done, func(i, j int) bool {
+		if !done[i].LastSyncedAt.Equal(*done[j].LastSyncedAt) {
+			return done[i].LastSyncedAt.Before(*done[j].LastSyncedAt)
+		}
+		return done[i].ID < done[j].ID
+	})
+	return append(never[:min(len(never), neverSynced)], done[:min(len(done), synced)]...), nil
+}
+
 func (m *memStore) SetProjectRepo(_ context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1088,5 +1112,177 @@ func TestWorkflowSamplesJobsWithinBudget(t *testing.T) {
 	first := st.jobs["1/1"]
 	if len(first) != 2 || first[0].DurationSec != 120 || first[0].WorkflowID != 42 {
 		t.Errorf("stored jobs = %+v", first)
+	}
+}
+
+func orgFake(count int) *fakeGitHub {
+	gh := &fakeGitHub{
+		repoInfo:  github.RepoInfo{DefaultBranch: "main"},
+		workflows: []github.Workflow{testWorkflow},
+		pages:     map[int64][][]github.RunPayload{42: {{makeRun(1, "success", baseTime)}}},
+	}
+	for i := 1; i <= count; i++ {
+		gh.repos = append(gh.repos, github.Repo{FullName: fmt.Sprintf("nsgo-dev/r%02d", i)})
+	}
+	return gh
+}
+
+func (m *memStore) syncedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	synced := 0
+	for _, project := range m.projects {
+		if project.LastSyncedAt != nil {
+			synced++
+		}
+	}
+	return synced
+}
+
+func TestRunOnceSyncsNewReposInDiscoveryTick(t *testing.T) {
+	gh := orgFake(4)
+	st := newMemStore()
+	svc := ingest.New(gh, st, ingest.Options{
+		ProjectsPerTick: 2, Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+	if got := svc.MaxProjectsPerTick(); got != 8 {
+		t.Fatalf("MaxProjectsPerTick = %d, want 2 + 3*2 first-sync slots", got)
+	}
+	ctx := context.Background()
+
+	if got := len(svc.RunOnce(ctx, []string{"nsgo-dev"})); got != 4 {
+		t.Errorf("first tick results = %d, want 4", got)
+	}
+	if got := st.syncedCount(); got != 4 {
+		t.Fatalf("synced after first tick = %d, want 4", got)
+	}
+
+	gh.repos = append(gh.repos, github.Repo{FullName: "nsgo-dev/r05"})
+	results := svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if len(results) != 3 {
+		t.Fatalf("second tick results = %d, want 2 round robin + 1 first sync", len(results))
+	}
+	if st.projectByName(t, "nsgo-dev/r05").LastSyncedAt == nil {
+		t.Errorf("new repo was not synced in its discovery tick")
+	}
+}
+
+func TestRunOnceRetriesLockedFirstSync(t *testing.T) {
+	gh := orgFake(3)
+	st := newMemStore()
+	ctx := context.Background()
+	orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+	locked, _ := st.UpsertProject(ctx, orgID, "nsgo-dev/r01", false)
+	_, release, _ := st.AcquireProjectLock(ctx, locked.ID)
+	svc := ingest.New(gh, st, ingest.Options{
+		ProjectsPerTick: 1, Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+
+	results := svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if len(results) != 3 {
+		t.Fatalf("first tick results = %d, want 3", len(results))
+	}
+	if results[0].ProjectFullName != "nsgo-dev/r01" || results[0].Status != "skipped" {
+		t.Errorf("locked project result = %+v, want skipped", results[0])
+	}
+	if st.projectByName(t, "nsgo-dev/r01").LastSyncedAt != nil {
+		t.Errorf("skipped project was marked synced")
+	}
+
+	release()
+	results = svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if len(results) != 2 || results[0].ProjectFullName != "nsgo-dev/r01" || results[0].Status != "done" {
+		t.Errorf("second tick results = %+v, want nsgo-dev/r01 done plus one round-robin project", results)
+	}
+}
+
+func TestRunOnceBurstsFirstSyncsWithinCap(t *testing.T) {
+	gh := orgFake(12)
+	st := newMemStore()
+	svc := ingest.New(gh, st, ingest.Options{
+		ProjectsPerTick: 2, FirstSyncsPerTick: 5,
+		Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+	if got := svc.MaxProjectsPerTick(); got != 7 {
+		t.Fatalf("MaxProjectsPerTick = %d, want 7", got)
+	}
+	ctx := context.Background()
+
+	if got := len(svc.RunOnce(ctx, []string{"nsgo-dev"})); got != 7 {
+		t.Errorf("first tick results = %d, want 7", got)
+	}
+	if gh.repoCalls != 7 {
+		t.Errorf("first tick repo calls = %d, want 7", gh.repoCalls)
+	}
+	if got := st.syncedCount(); got != 7 {
+		t.Errorf("synced after first tick = %d, want 7", got)
+	}
+
+	// The round robin keeps its two slots while the five remaining never-synced projects use the first-sync slots.
+	results := svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if len(results) != 7 {
+		t.Fatalf("second tick results = %d, want 7", len(results))
+	}
+	if results[0].ProjectFullName != "nsgo-dev/r01" || results[1].ProjectFullName != "nsgo-dev/r02" {
+		t.Errorf("second tick round robin = %s, %s, want nsgo-dev/r01, nsgo-dev/r02", results[0].ProjectFullName, results[1].ProjectFullName)
+	}
+	if got := st.syncedCount(); got != 12 {
+		t.Errorf("synced after second tick = %d, want 12", got)
+	}
+
+	repoCalls := gh.repoCalls
+	if got := len(svc.RunOnce(ctx, []string{"nsgo-dev"})); got != 2 {
+		t.Errorf("steady tick results = %d, want ProjectsPerTick 2", got)
+	}
+	if gh.repoCalls != repoCalls {
+		t.Errorf("steady tick repo calls = %d, want %d", gh.repoCalls, repoCalls)
+	}
+}
+
+func TestRunOnceFirstSyncSkipsJobSampling(t *testing.T) {
+	gh := orgFake(1)
+	gh.pages = map[int64][][]github.RunPayload{42: {{makeRun(1, "failure", baseTime)}}}
+	st := newMemStore()
+	svc := ingest.New(gh, st, ingest.Options{
+		ProjectsPerTick: 1, Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+	ctx := context.Background()
+
+	svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if gh.jobRequests != 0 {
+		t.Errorf("first sync job requests = %d, want 0", gh.jobRequests)
+	}
+	if st.projectByName(t, "nsgo-dev/r01").LastSyncedAt == nil {
+		t.Fatalf("first sync did not mark the project synced")
+	}
+
+	svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if gh.jobRequests == 0 {
+		t.Errorf("second sync sampled no jobs")
+	}
+}
+
+func TestRunOnceKeepsRateLimitedFirstSyncQueued(t *testing.T) {
+	gh := orgFake(2)
+	gh.failWFList = &github.APIError{Status: 403, Message: "API rate limit exceeded", RateLimited: true}
+	st := newMemStore()
+	svc := ingest.New(gh, st, ingest.Options{
+		ProjectsPerTick: 1, Now: func() time.Time { return baseTime }, Logf: quietLog,
+	})
+	ctx := context.Background()
+
+	for _, result := range svc.RunOnce(ctx, []string{"nsgo-dev"}) {
+		if result.Status != "failed" {
+			t.Errorf("rate-limited result = %+v, want failed", result)
+		}
+	}
+	if got := st.syncedCount(); got != 0 {
+		t.Fatalf("synced after rate-limited tick = %d, want 0", got)
+	}
+
+	gh.failWFList = errors.New("boom")
+	svc.RunOnce(ctx, []string{"nsgo-dev"})
+	if got := st.syncedCount(); got != 2 {
+		t.Errorf("synced after failed tick = %d, want 2", got)
 	}
 }
