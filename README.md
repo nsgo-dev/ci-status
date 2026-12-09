@@ -34,8 +34,7 @@ when a default branch stays red.
 
 ## Ingestion
 
-Every sync tick discovers the configured org, then syncs a bounded set of
-enabled projects, least recently synced first. Each project sync:
+Every sync tick discovers the configured org, then syncs a bounded set of enabled projects, least recently synced first. Already-synced projects always keep their `SYNC_PROJECT_LIMIT` round-robin slots. Projects that have never been synced get up to three times `SYNC_PROJECT_LIMIT` extra slots per tick, plus any round-robin slots left unused, so a fresh deployment or a newly discovered repository is synced in the tick it appears rather than waiting its turn. A first sync in the scheduler fetches runs only and leaves job samples to the project's next sync, which keeps the burst cheap. A sync that GitHub rate-limits keeps the project's place in the queue, so it is retried next tick. Each project sync:
 
 - takes a PostgreSQL advisory lock, so the server and the CLI cannot sync the
   same project at the same time;
@@ -176,7 +175,7 @@ make web-test
 | `GITHUB_TOKEN` | empty | required for sync; anonymous access is too limited |
 | `ADDR` | `:8099` | HTTP listen address |
 | `SYNC_INTERVAL` | `5m` | scheduler tick |
-| `SYNC_PROJECT_LIMIT` | `6` | projects synced per tick |
+| `SYNC_PROJECT_LIMIT` | `6` | projects synced per tick; never-synced projects get up to 3x this many extra slots |
 | `SYNC_MAX_PAGES` | `3` | page budget per project per sync |
 | `SYNC_TIMEOUT` | `60s` | time budget per project sync |
 | `JOBS_PER_PROJECT` | `6` | job sample budget per workflow per sync |

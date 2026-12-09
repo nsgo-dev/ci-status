@@ -29,6 +29,7 @@ type Store interface {
 	UpsertOrg(ctx context.Context, login string) (int64, error)
 	UpsertProject(ctx context.Context, orgID int64, fullName string, archived bool) (model.Project, error)
 	ListProjectsForSync(ctx context.Context, limit int) ([]model.Project, error)
+	ListProjectsForTick(ctx context.Context, neverSynced, synced int) ([]model.Project, error)
 	SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error
 	UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, workflowPath string, selected bool) error
 	ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error)
@@ -47,12 +48,14 @@ type Options struct {
 	MaxPages        int
 	ProjectTimeout  time.Duration
 	ProjectsPerTick int
-	JobsPerSync     int
-	JobsPerProject  int
-	JobTrendDays    int
-	WorkflowRefresh time.Duration
-	Now             func() time.Time
-	Logf            func(format string, args ...any)
+	// FirstSyncsPerTick is the number of extra slots per tick for projects that have never been synced; zero means 3*ProjectsPerTick. A first sync in RunOnce fetches runs only, so these slots stay cheap.
+	FirstSyncsPerTick int
+	JobsPerSync       int
+	JobsPerProject    int
+	JobTrendDays      int
+	WorkflowRefresh   time.Duration
+	Now               func() time.Time
+	Logf              func(format string, args ...any)
 }
 
 // Service coordinates discovery and workflow ingestion.
@@ -72,6 +75,9 @@ func New(gh github.Client, st Store, opt Options) *Service {
 	}
 	if opt.ProjectsPerTick <= 0 {
 		opt.ProjectsPerTick = 6
+	}
+	if opt.FirstSyncsPerTick <= 0 {
+		opt.FirstSyncsPerTick = 3 * opt.ProjectsPerTick
 	}
 	if opt.JobsPerSync <= 0 {
 		opt.JobsPerSync = 20
@@ -133,6 +139,11 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	return len(repos), nil
 }
 
+// MaxProjectsPerTick is the most projects one RunOnce call syncs: the regular round robin plus the first-sync slots.
+func (s *Service) MaxProjectsPerTick() int {
+	return s.opt.ProjectsPerTick + s.opt.FirstSyncsPerTick
+}
+
 // RunOnce discovers the given orgs and syncs a bounded set of projects.
 func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult {
 	for _, org := range orgs {
@@ -144,11 +155,22 @@ func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult
 		}
 	}
 
-	projects, err := s.st.ListProjectsForSync(ctx, s.opt.ProjectsPerTick)
+	candidates, err := s.st.ListProjectsForTick(ctx, s.MaxProjectsPerTick(), s.opt.ProjectsPerTick)
 	if err != nil {
 		s.opt.Logf("list projects: %v", err)
 		return nil
 	}
+	// Already-synced projects keep their ProjectsPerTick round robin; never-synced projects get the first-sync slots plus any round-robin slots left unused.
+	var neverSynced, projects []model.Project
+	for _, p := range candidates {
+		if p.LastSyncedAt == nil {
+			neverSynced = append(neverSynced, p)
+		} else {
+			projects = append(projects, p)
+		}
+	}
+	firstSyncs := min(len(neverSynced), s.MaxProjectsPerTick()-len(projects))
+	projects = append(neverSynced[:firstSyncs], projects...)
 
 	results := make([]model.SyncResult, 0, len(projects))
 	var mu sync.Mutex
@@ -161,7 +183,8 @@ func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			result, err := s.SyncProject(ctx, project, s.opt.MaxPages)
+			// A first sync fetches runs only, keeping the first-sync burst cheap; later round-robin syncs sample the jobs.
+			result, err := s.syncProject(ctx, project, s.opt.MaxPages, project.LastSyncedAt != nil)
 			if err != nil {
 				s.opt.Logf("sync %s: %v", project.FullName, err)
 			}
@@ -180,6 +203,10 @@ func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult
 // SyncProject refreshes the project's workflows when stale, then syncs each
 // selected workflow.
 func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPages int) (model.SyncResult, error) {
+	return s.syncProject(ctx, project, maxPages, true)
+}
+
+func (s *Service) syncProject(ctx context.Context, project model.Project, maxPages int, sampleJobs bool) (model.SyncResult, error) {
 	if maxPages <= 0 {
 		maxPages = s.opt.MaxPages
 	}
@@ -205,7 +232,7 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 		if err := s.refreshWorkflows(runCtx, &project); err != nil {
 			result.Status = "failed"
 			result.Error = err.Error()
-			s.touchProject(ctx, project.ID)
+			s.touchProject(ctx, project.ID, err)
 			return result, err
 		}
 	}
@@ -214,16 +241,19 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 	if err != nil {
 		result.Status = "failed"
 		result.Error = err.Error()
-		s.touchProject(ctx, project.ID)
+		s.touchProject(ctx, project.ID, err)
 		return result, err
 	}
 	if len(workflows) == 0 {
 		result.Status = "no_workflows"
-		s.touchProject(ctx, project.ID)
+		s.touchProject(ctx, project.ID, nil)
 		return result, nil
 	}
 
-	jobsBudget := s.opt.JobsPerSync
+	jobsBudget, jobsPerWorkflow := s.opt.JobsPerSync, s.opt.JobsPerProject
+	if !sampleJobs {
+		jobsBudget, jobsPerWorkflow = 0, 0
+	}
 	var syncErr error
 	for _, workflow := range workflows {
 		if err := runCtx.Err(); err != nil {
@@ -232,14 +262,14 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 			syncErr = err
 			break
 		}
-		jobRunBudget := s.opt.JobsPerProject
+		jobRunBudget := jobsPerWorkflow
 		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, maxPages, &jobsBudget, &jobRunBudget)
 		mergeResult(&result, workflowResult)
 		if err != nil && syncErr == nil {
 			syncErr = err
 		}
 	}
-	s.touchProject(ctx, project.ID)
+	s.touchProject(ctx, project.ID, syncErr)
 	return result, syncErr
 }
 
@@ -604,7 +634,11 @@ func modelJobs(workflowID, runID int64, jobs *github.JobsPage) []model.Job {
 	return stored
 }
 
-func (s *Service) touchProject(ctx context.Context, projectID int64) {
+// touchProject moves the project to the back of the round robin, unless GitHub rate-limited the sync: then the project keeps its place, so a throttled first sync is retried next tick instead of waiting a full round.
+func (s *Service) touchProject(ctx context.Context, projectID int64, syncErr error) {
+	if github.IsRateLimited(syncErr) {
+		return
+	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := s.st.UpdateProjectSync(finishCtx, projectID, 0, s.opt.Now()); err != nil {

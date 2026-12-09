@@ -115,6 +115,43 @@ func TestListRunsRetriesServerErrors(t *testing.T) {
 	}
 }
 
+func TestRateLimitErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		remaining string
+		want      bool
+	}{
+		{"exhausted 403", http.StatusForbidden, "0", true},
+		{"429", http.StatusTooManyRequests, "", true},
+		{"forbidden with quota left", http.StatusForbidden, "10", false},
+		{"not found", http.StatusNotFound, "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.remaining != "" {
+					w.Header().Set("X-RateLimit-Remaining", tc.remaining)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"message":"nope"}`)
+			}))
+			defer server.Close()
+
+			client := New("token")
+			client.baseURL = server.URL
+			client.backoff = time.Millisecond
+
+			_, err := client.ListWorkflows(context.Background(), "owner", "repo")
+			if err == nil {
+				t.Fatal("ListWorkflows error = nil")
+			}
+			if got := IsRateLimited(fmt.Errorf("wrapped: %w", err)); got != tc.want {
+				t.Errorf("IsRateLimited(%v) = %v, want %v", err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestListOrgReposPaginates(t *testing.T) {
 	var pages atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
