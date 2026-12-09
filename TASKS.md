@@ -1253,3 +1253,45 @@ Out: code, the NSGo attribution, and the source video.
 ### Milestones
 
 - Copyright and showcase GIF: implemented; in review.
+
+## CI-023 — Make GitHub recognise the Apache-2.0 license
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Make GitHub report the repository license as Apache-2.0.
+
+### Scope
+
+In: `LICENSE` and this record.
+
+Out: the license choice, the copyright holder, `NOTICE`, the README and all
+code.
+
+### Acceptance criteria
+
+1. `LICENSE` is the canonical Apache License 2.0 text with the nsgo-dev
+   copyright; GitHub and licensee report Apache-2.0.
+2. The copyright holder stays nsgo-dev; `NOTICE` keeps the NSGo attribution
+   unchanged.
+3. No code, API, workflow or document changes beyond `LICENSE` and the task
+   record; `git diff --check` and `make check` pass.
+4. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014; this task changes
+  one document.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Canonical license text: implemented; in review.
