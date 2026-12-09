@@ -202,7 +202,7 @@ func TestGameCapsReposAtEightAndKeepsBoss(t *testing.T) {
 		Branch: "main", Conclusion: "failure", Status: "completed", DurationSec: 60,
 		CreatedAt: gameTestNow.Add(-9*time.Hour - 30*time.Minute)})
 
-	game := buildGame(gameTestNow, 7, projects, rows, nil, nil)
+	game := buildGame(gameTestNow, 7, "org", projects, rows, nil, nil)
 	if len(game.Repos) != gameRepoLimit {
 		t.Fatalf("repos = %d, want %d", len(game.Repos), gameRepoLimit)
 	}

@@ -75,13 +75,14 @@ The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does no
 
 The observatory window is seven days. Readouts: runs per day, runner-hours
 per day, and the 24-hour average and peak concurrency. Concurrency is computed
-from the start and end of stored runs; the pulse curve buckets the last 24
+from the start and end of stored runs, with runs still in progress counted up to
+now; the pulse curve buckets the last 24
 hours into ten-minute averages. Lanes sample runs from the four busiest
 workflows. Anatomy and the ledger aggregate completed runs by repository and
 workflow. Findings are generated from the top consumer, never-success
 workflows, duration regressions, cancellation share, and peak-to-average
 concurrency. Platform entries come from job names and runner names; jobs with
-no platform token default to Linux. Job sampling and run concurrency are
+no platform token default to Linux; their shares are of sampled job time. Job sampling and run concurrency are
 labeled as sampled where they are partial.
 
 `game` adds the page view of the same window: per-repository level, streak,
@@ -165,7 +166,7 @@ make web-test
 | `SYNC_MAX_PAGES` | `3` | page budget per project per sync |
 | `SYNC_TIMEOUT` | `60s` | time budget per project sync |
 | `JOBS_PER_PROJECT` | `6` | job sample budget per workflow per sync |
-| `DEMO_ORG` | `nsgo-dev` | org discovered by the scheduler and `make sync-demo` |
+| `DEMO_ORG` | `nsgo-dev` | org discovered by the scheduler and `make sync-demo`, and shown by the observatory |
 | `WEB_DIR` | `web/dist/site` | built NSGo app directory |
 
 Step-level timings inside a job and every run's jobs are intentionally out of
