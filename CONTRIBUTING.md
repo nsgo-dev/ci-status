@@ -39,9 +39,9 @@ gofmt -l .
 go vet ./...
 ```
 
-in both the root module and `web`. The repository has no CI workflow yet, so
-include the real commands and their output in the pull request's Testing
-section.
+in both the root module and `web`. CI runs formatting, vet and `make check` on
+every pull request; include the real commands and their output in the pull
+request's Testing section as well.
 
 ## Pull requests
 
