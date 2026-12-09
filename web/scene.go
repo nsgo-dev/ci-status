@@ -97,7 +97,7 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 			game := gameData(ui)
 			effects := scene.effectsSnapshot()
 			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(),
-				bossScaleFor(scene, game, ui.anim.Get()), effects, embedded, ui.hud.Get())
+				bossScaleFor(scene, game, ui.anim.Get(), ui.Reduce()), effects, embedded, ui.hud.Get(), ui.bottom.Get())
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -106,15 +106,13 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 			x, y := float32(event.Position.X), float32(event.Position.Y)
 			scene.mu.Lock()
 			defer scene.mu.Unlock()
-			for _, hit := range scene.hits {
-				if x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1 {
-					if ui.selected.Get() == hit.id {
-						ui.selected.Set("")
-					} else {
-						ui.selected.Set(hit.id)
-					}
-					return
+			if id, ok := hitAt(scene.hits, x, y); ok {
+				if ui.selected.Get() == id {
+					ui.selected.Set("")
+				} else {
+					ui.selected.Set(id)
 				}
+				return
 			}
 			ui.selected.Set("")
 		}}
@@ -147,21 +145,33 @@ func (p iso) point(x, y, z float32) (float32, float32) {
 }
 
 // cityViewport returns the rectangle the site is fitted into.
-func cityViewport(w, h float32, embedded, hud bool) (x, y, vw, vh float32) {
+func cityViewport(w, h float32, embedded, hud, bottom bool) (x, y, vw, vh float32) {
 	if embedded {
 		return 0, 0, w, h - 64
 	}
 	if !hud {
 		return 0, 0, w, h - 50
 	}
+	// The side panels' flex bases, which they never shrink below.
 	sideL, sideR := float32(302), float32(352)
 	if w <= 1180 {
-		sideL, sideR = 250, 210
+		sideL, sideR = 252, 252
 	}
-	return 20 + sideL + 14, 135, w - 40 - sideL - sideR - 28, h - 315 - 40
+	x, vw = 20+sideL+14, w-40-sideL-sideR-28
+	// The top bar ends at 135; the bottom bar with its gap and padding takes 220, or 66 when folded.
+	reserve := float32(220)
+	if !bottom {
+		reserve = 66
+	}
+	y, vh = 135, h-135-reserve
+	// A window too short for both bars still shows the city, at full height behind them.
+	if vh < 160 {
+		y, vh = 0, h
+	}
+	return x, y, vw, vh
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud bool) []cityHit {
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud, bottom bool) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -169,7 +179,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	d.SetFillColor(gBg)
 	d.FillRect(0, 0, w, h)
 
-	vx, vy, vw, vh := cityViewport(w, h, embedded, hud)
+	vx, vy, vw, vh := cityViewport(w, h, embedded, hud, bottom)
 	if vw <= 80 || vh <= 80 {
 		return nil
 	}
@@ -185,9 +195,11 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 		centerY = vy + h*0.54
 	}
 	t := float32(anim) / sceneFPS
+	now := time.Now()
 	az := float32(math.Pi/4) + rotation
 	p := makeIso(s, vx+vw/2, centerY+isoC*0.6*s, az)
-	focusMode := !embedded && selected != ""
+	// A hidden HUD hides the detail card too, so the city shows whole.
+	focusMode := !embedded && hud && selected != ""
 	// A focused site zooms in and keeps clear of the detail card below.
 	if focusMode {
 		for i, repo := range sceneRepos(game, selected) {
@@ -244,11 +256,12 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 			}
 			if bossHere {
 				drawBossBeam(d, p, *b, t, reduced)
-				bossHP, _, _ := bossState(game, time.Now())
+				bossHP, _, _ := bossState(game, now)
 				tags = append(tags, cityTag{x: tagPoint(p, pose.x, pose.y+2.2*bossScale, pose.z),
 					kind: tagBoss, name: game.Boss.Name, hp: bossHP})
 			}
-			tags = append(tags, cityTag{x: tagPoint(p, b.bx, b.height+1.92, b.bz), kind: tagRepo, repo: b.repo, name: b.repo.Name, level: b.floors})
+			tags = append(tags, cityTag{x: tagPoint(p, b.bx, b.height+1.92, b.bz), kind: tagRepo, repo: b.repo, name: b.repo.Name, level: b.floors,
+				progress: repoLiveProgress(game, b.repo, now)})
 			hits = append(hits, buildingHit(p, *b))
 		case item.worker != nil:
 			drawWorker(d, p, *item.worker, t, reduced)
@@ -265,8 +278,22 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	}
 	if focusMode {
 		d.Restore()
+		hits = clipHits(hits, vx, vy, vx+vw, vy+vh)
 	}
 	return hits
+}
+
+// clipHits cuts the tap targets to the clipped viewport and drops those left outside it, so a tap on what is not drawn opens nothing.
+func clipHits(hits []cityHit, x0, y0, x1, y1 float32) []cityHit {
+	out := hits[:0]
+	for _, hit := range hits {
+		hit.x0, hit.y0 = max(hit.x0, x0), max(hit.y0, y0)
+		hit.x1, hit.y1 = min(hit.x1, x1), min(hit.y1, y1)
+		if hit.x0 < hit.x1 && hit.y0 < hit.y1 {
+			out = append(out, hit)
+		}
+	}
+	return out
 }
 
 /* ---------- props and depth order ---------- */
@@ -360,12 +387,10 @@ func cityProps(game Game, selected string, sinAz, cosAz float32) []cityProp {
 		if onSite(c, r) {
 			continue
 		}
-		props = append(props, cityProp{
-			tree: &treeSpot{x: float32(c-12) + (hash01(idx+7)-0.5)*0.3,
-				z:     float32(r-7) + (hash01(idx+13)-0.5)*0.3,
-				scale: 0.8 + hash01(idx+3)*0.5, color: idx % 4},
-			depth: float32(c+r-19) + 0.2,
-		})
+		tree := &treeSpot{x: float32(c-12) + (hash01(idx+7)-0.5)*0.3,
+			z:     float32(r-7) + (hash01(idx+13)-0.5)*0.3,
+			scale: 0.8 + hash01(idx+3)*0.5, color: idx % 4}
+		props = append(props, cityProp{tree: tree, depth: depthOf(tree.x, tree.z)})
 	}
 	for _, spot := range [][3]float32{
 		{1, 7, 0.44}, {4, 7, -0.44}, {7, 7, 0.44}, {17, 7, -0.44}, {20, 7, 0.44}, {23, 7, -0.44},
@@ -591,14 +616,9 @@ func fillPolys(d *core.Drawing, color core.Color, polys [][4][2]float32) {
 }
 
 func drawTree(d *core.Drawing, p iso, tree treeSpot, g groundGrid, t float32) {
-	c := int(tree.x + 12)
-	r := int(tree.z + 7)
-	if c < 0 || c >= gridCols || r < 0 || r >= gridRows {
+	base, ok := treeGround(g, tree)
+	if !ok {
 		return
-	}
-	base := float32(0.22)
-	if g.kind[r*gridCols+c] == 0 {
-		base += float32(g.lv[r*gridCols+c]) * 0.2
 	}
 	scale := tree.scale
 	drawBox(d, p, tree.x, base, tree.z, 0.1*scale, 0.32*scale, 0.1*scale,
@@ -616,6 +636,20 @@ func drawTree(d *core.Drawing, p iso, tree treeSpot, g groundGrid, t float32) {
 	poly(d, pts, shade(col, 0.92))
 	poly(d, [][2]float32{pts[0], pts[1], pts[2], pts[3], pts[4], {cx, cy + rh*0.2}}, shade(col, 0.7))
 	poly(d, [][2]float32{pts[0], pts[7], pts[6], pts[5], pts[4], {cx, cy + rh*0.2}}, col)
+}
+
+// treeGround returns the top of the tile a tree stands on. A tree sits within 0.15 of its tile's centre either way, so rounding recovers the tile.
+func treeGround(g groundGrid, tree treeSpot) (float32, bool) {
+	c := int(math.Round(float64(tree.x))) + 12
+	r := int(math.Round(float64(tree.z))) + 7
+	if c < 0 || c >= gridCols || r < 0 || r >= gridRows {
+		return 0, false
+	}
+	base := float32(0.22)
+	if g.kind[r*gridCols+c] == 0 {
+		base += float32(g.lv[r*gridCols+c]) * 0.2
+	}
+	return base, true
 }
 
 func drawLamp(d *core.Drawing, p iso, lamp lampSpot, t float32, reduced bool) {
@@ -1057,6 +1091,17 @@ func repoProgress(repo GameRepo) float64 {
 	return best
 }
 
+// repoLiveProgress is the furthest live progress of a repository's running workflows, or -1 when none is known.
+func repoLiveProgress(game Game, repo GameRepo, now time.Time) float64 {
+	best := -1.0
+	for _, flow := range repo.Workflows {
+		if flow.State == "running" {
+			best = max(best, workflowProgress(game, repo, flow, now))
+		}
+	}
+	return best
+}
+
 /* ---------- workers ---------- */
 
 func drawWorker(d *core.Drawing, p iso, w workerSpot, t float32, reduced bool) {
@@ -1107,8 +1152,9 @@ func drawWorker(d *core.Drawing, p iso, w workerSpot, t float32, reduced bool) {
 /* ---------- BOSS ---------- */
 
 // bossScaleFor grows a new boss from a point to its full size in 0.6 s.
-func bossScaleFor(scene *cityScene, game Game, anim int) float32 {
-	if game.Boss == nil {
+func bossScaleFor(scene *cityScene, game Game, anim int, reduced bool) float32 {
+	// Reduced motion stops the animation clock, so the boss shows at full size at once.
+	if game.Boss == nil || reduced {
 		scene.bossKey = ""
 		return 1.15
 	}
@@ -1397,6 +1443,8 @@ type cityTag struct {
 	level int
 	repo  GameRepo
 	hp    int
+	// progress is a running site's live progress, -1 when unknown.
+	progress float64
 }
 
 func drawTag(d *core.Drawing, p iso, tag cityTag) {
@@ -1474,13 +1522,16 @@ func drawTag(d *core.Drawing, p iso, tag cityTag) {
 		return
 	}
 	if tag.repo.Status == "running" {
-		progress := repoProgress(tag.repo)
-		if progress <= 0 {
-			progress = 0.01
+		d.SetTextAlign(core.TextAlignRight)
+		d.SetFillColor(gYellow)
+		// Unknown progress leaves the bar empty with a dash, as the event list shows.
+		if tag.progress < 0 {
+			d.FillText("—", bx0+barW-6, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightBold})
+			return
 		}
+		progress := max(tag.progress, 0.01)
 		roundRectFill(d, bx0+5, barY+3, (barW-10)*float32(progress), barH-6, 3, gYellow)
 		d.SetFillColor(gYellow)
-		d.SetTextAlign(core.TextAlignRight)
 		d.FillText(fmt.Sprintf("%.0f%%", progress*100), bx0+barW-6, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightBold})
 		return
 	}
@@ -1928,6 +1979,17 @@ func sceneRepos(game Game, selected string) []GameRepo {
 		include(selected)
 	}
 	return repos
+}
+
+// hitAt returns the site under a point. Hits are listed back to front as the sites are drawn, so the last one that contains the point is the one on top.
+func hitAt(hits []cityHit, x, y float32) (string, bool) {
+	for i := len(hits) - 1; i >= 0; i-- {
+		hit := hits[i]
+		if x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1 {
+			return hit.id, true
+		}
+	}
+	return "", false
 }
 
 func buildingHit(p iso, b cityBuilding) cityHit {

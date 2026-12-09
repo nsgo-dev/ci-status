@@ -30,12 +30,12 @@ func TestCityViewport(t *testing.T) {
 		x, y, vw, vh  float32
 	}{
 		{"wide", 1440, 920, false, true, 336, 135, 718, 565},
-		{"medium", 1024, 900, false, true, 284, 135, 496, 545},
+		{"medium", 1024, 900, false, true, 286, 135, 452, 545},
 		{"hidden hud", 1440, 920, false, false, 0, 0, 1440, 870},
 		{"embedded", 760, 420, true, true, 0, 0, 760, 356},
 	}
 	for _, c := range cases {
-		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud)
+		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud, true)
 		if x != c.x || y != c.y || vw != c.vw || vh != c.vh {
 			t.Fatalf("%s: got (%g,%g,%g,%g), want (%g,%g,%g,%g)", c.name, x, y, vw, vh, c.x, c.y, c.vw, c.vh)
 		}
@@ -201,10 +201,10 @@ func TestBossPoseFollowsTheDesignOrbit(t *testing.T) {
 func TestBossScaleGrowsFromAPoint(t *testing.T) {
 	scene := &cityScene{}
 	game := Game{Boss: &GameBoss{Repo: "repo", Workflow: "CI"}}
-	if got := bossScaleFor(scene, game, 0); got > 0.02 {
+	if got := bossScaleFor(scene, game, 0, false); got > 0.02 {
 		t.Fatalf("first frame scale = %g, want about 0.01", got)
 	}
-	if got := bossScaleFor(scene, game, sceneFPS); math.Abs(float64(got-1.15)) > 1e-4 {
+	if got := bossScaleFor(scene, game, sceneFPS, false); math.Abs(float64(got-1.15)) > 1e-4 {
 		t.Fatalf("after a second scale = %g, want 1.15", got)
 	}
 }
