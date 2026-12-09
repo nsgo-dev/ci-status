@@ -447,9 +447,11 @@ func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node 
 		}},
 	}
 	if showLinks {
-		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
+			Width: core.Pct(100), JustifyContent: core.JustifyEnd}, Children: []core.Node{
 			core.Text{Content: "在 GitHub 打开 " + game.Org, MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
-				Style: core.Style{Color: gBlue, FontSize: 12, LineHeight: 16, TextDecoration: core.TextDecorationUnderline},
+				Style: core.Style{Color: gBlue, FontSize: 11, LineHeight: 16, TextDecoration: core.TextDecorationUnderline,
+					FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
 				OnPress: func(core.PressEvent) {
 					if game.Org != "" {
 						cx.OpenURL("https://github.com/"+game.Org, nil)
@@ -457,7 +459,7 @@ func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node 
 				}},
 			core.View{TestID: "hide-hud", Role: core.RoleButton, Label: "隐藏界面，只看场景",
 				OnPress: func(core.PressEvent) { ui.toggleHUD() },
-				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Height: core.Pt(26),
+				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Height: core.Pt(26), FlexShrink: core.Shrink(0),
 					Padding: core.Symmetric(0, 9), BorderWidth: 1, BorderColor: gBorder, CornerRadius: 999},
 				Children: []core.Node{
 					eyeIcon(false, 14, gMuted),

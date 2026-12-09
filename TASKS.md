@@ -933,3 +933,44 @@ Out: API, store, migrations, workflows, and the rest of the design's motion.
 ### Milestones
 
 - Dependency bump and exact entry motion: implemented; in review.
+
+## CI-016 — Keep the clock actions inside the card
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Keep the "在 GitHub 打开 <org>" link and the hide button inside the clock
+card when the system font is wider than the design's.
+
+### Scope
+
+In: the clock card's action row in `web/game.go` and this record.
+
+Out: API, data, and the other panels.
+
+### Acceptance criteria
+
+1. At 1440×920 and 1152×640 the link's box starts at or right of the card's
+   content left, ends left of the button, and the button ends inside the
+   card's content right. The full organisation name shows, with no ellipsis.
+2. The clock card stays 268×107 at 1440; the actions stay on one line and
+   nothing is clipped.
+3. `make check`, `gofmt -l` and `go vet` pass in both modules.
+4. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Clock action row: implemented; in review.
