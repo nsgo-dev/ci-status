@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+bin/
+web/dist/
+web/.nsgo/
+web/web
+docs/
+*.log
+.DS_Store
