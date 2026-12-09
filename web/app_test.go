@@ -159,3 +159,26 @@ func TestGameCollapsesPanelsAndHud(t *testing.T) {
 	app.Press("id:show-hud")
 	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:repo-nsgo") })
 }
+
+func TestOrgCardShowsLogoForNSGoOnly(t *testing.T) {
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return GameRoot(cx, fakeSource{snapshot: fixture()})
+	}, nsgotest.Size(1440, 900))
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("text:nsgo-dev") })
+	if !app.Exists("label:NSGo") {
+		t.Error("nsgo-dev org card has no NSGo logo")
+	}
+	if app.Exists("text:NS") {
+		t.Error("nsgo-dev org card still shows its initials")
+	}
+
+	other := fixture()
+	other.Observatory.Game.Org, other.Observatory.Game.Initials = "octo-org", "OO"
+	app2 := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return GameRoot(cx, fakeSource{snapshot: other})
+	}, nsgotest.Size(1440, 900))
+	app2.WaitUntil(5*time.Second, func() bool { return app2.Exists("text:octo-org") })
+	if !app2.Exists("text:OO") || app2.Exists("label:NSGo") {
+		t.Error("other orgs should keep their initials tile")
+	}
+}
