@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 func row(conclusion, status string, duration int64, created time.Time) model.MetricRow {

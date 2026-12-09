@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 //go:embed migrations/*.sql

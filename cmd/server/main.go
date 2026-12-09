@@ -10,11 +10,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/laotree/ci-status/internal/api"
-	"github.com/laotree/ci-status/internal/config"
-	"github.com/laotree/ci-status/internal/github"
-	"github.com/laotree/ci-status/internal/ingest"
-	"github.com/laotree/ci-status/internal/store"
+	"github.com/nsgo-dev/ci-status/internal/api"
+	"github.com/nsgo-dev/ci-status/internal/config"
+	"github.com/nsgo-dev/ci-status/internal/github"
+	"github.com/nsgo-dev/ci-status/internal/ingest"
+	"github.com/nsgo-dev/ci-status/internal/store"
 )
 
 func main() {

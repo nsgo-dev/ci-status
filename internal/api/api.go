@@ -17,8 +17,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/laotree/ci-status/internal/metrics"
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/metrics"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 const (

@@ -13,9 +13,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/laotree/ci-status/internal/github"
-	"github.com/laotree/ci-status/internal/metrics"
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/github"
+	"github.com/nsgo-dev/ci-status/internal/metrics"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 const (

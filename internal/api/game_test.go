@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/laotree/ci-status/internal/model"
+	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
 var gameTestNow = time.Date(2026, 12, 8, 12, 0, 0, 0, gameJST)

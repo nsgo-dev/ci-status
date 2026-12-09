@@ -1,4 +1,4 @@
-module github.com/laotree/ci-status
+module github.com/nsgo-dev/ci-status
 
 go 1.27
 
