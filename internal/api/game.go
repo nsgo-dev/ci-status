@@ -87,6 +87,7 @@ type gameRepo struct {
 	Streak         int            `json:"streak"`
 	OKTotal        int            `json:"ok_total"`
 	Rate           float64        `json:"rate"`
+	Decided        int            `json:"decided"`
 	AverageSeconds float64        `json:"average_seconds"`
 	Running        int            `json:"running"`
 	Status         string         `json:"status"`
@@ -300,6 +301,7 @@ func buildGame(now time.Time, days int, projects []model.Project, all []model.Me
 			Streak:         tally.streak,
 			OKTotal:        tally.okTotal,
 			Rate:           gameRate(tally.history),
+			Decided:        gameDecided(tally.history),
 			AverageSeconds: meanSeconds(tally.durations),
 			Running:        running[id],
 			Status:         ledger.repoStatus(id, running[id]),
@@ -730,17 +732,32 @@ func orgLevel(xp int) int {
 	return int(math.Floor(math.Sqrt(float64(xp)/60))) + 1
 }
 
+// gameRate reports the success share of decided runs. Cancelled, skipped and
+// other outcomes are not failures, so they stay out of the base.
 func gameRate(history []string) float64 {
-	if len(history) == 0 {
+	success, failure := gameTally(history)
+	if success+failure == 0 {
 		return 0
 	}
-	success := 0
+	return float64(success) / float64(success+failure)
+}
+
+// gameDecided counts the success and failure entries in a history.
+func gameDecided(history []string) int {
+	success, failure := gameTally(history)
+	return success + failure
+}
+
+func gameTally(history []string) (success, failure int) {
 	for _, value := range history {
-		if value == "success" {
+		switch value {
+		case "success":
 			success++
+		case "failure":
+			failure++
 		}
 	}
-	return float64(success) / float64(len(history))
+	return success, failure
 }
 
 func meanSeconds(values []int64) float64 {

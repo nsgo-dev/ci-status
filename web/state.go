@@ -113,6 +113,7 @@ type GameRepo struct {
 	Streak         int            `json:"streak"`
 	OKTotal        int            `json:"ok_total"`
 	Rate           float64        `json:"rate"`
+	Decided        int            `json:"decided"`
 	AverageSeconds float64        `json:"average_seconds"`
 	Running        int            `json:"running"`
 	Status         string         `json:"status"`

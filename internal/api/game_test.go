@@ -219,3 +219,42 @@ func TestGameCapsReposAtEightAndKeepsBoss(t *testing.T) {
 		t.Fatalf("most recent repository = %q, want repo1", game.Repos[0].Name)
 	}
 }
+
+func TestGameRateCountsOnlyDecidedRuns(t *testing.T) {
+	cases := []struct {
+		name    string
+		history []string
+		rate    float64
+		decided int
+	}{
+		{"empty", nil, 0, 0},
+		{"only other", []string{"other", "other"}, 0, 0},
+		{"mixed", []string{"success", "other", "failure", "other"}, 0.5, 2},
+		{"successes", []string{"success", "other", "success"}, 1, 2},
+	}
+	for _, test := range cases {
+		if got := gameRate(test.history); got != test.rate {
+			t.Errorf("%s: rate = %g, want %g", test.name, got, test.rate)
+		}
+		if got := gameDecided(test.history); got != test.decided {
+			t.Errorf("%s: decided = %d, want %d", test.name, got, test.decided)
+		}
+	}
+}
+
+func TestGameRepoRateIgnoresOtherRuns(t *testing.T) {
+	project := gameTestProjects()[1]
+	rows := []model.MetricRow{
+		gameTestRun(1, 10, "Test", "main", "success", 100, gameTestNow.Add(-3*time.Hour)),
+		gameTestRun(2, 10, "Test", "main", "cancelled", 100, gameTestNow.Add(-2*time.Hour)),
+		gameTestRun(3, 10, "Test", "main", "failure", 100, gameTestNow.Add(-time.Hour)),
+	}
+	game := buildGame(gameTestNow, 7, []model.Project{project}, rows, nil, nil)
+	if len(game.Repos) != 1 {
+		t.Fatalf("repos = %d, want 1", len(game.Repos))
+	}
+	repo := game.Repos[0]
+	if repo.Decided != 2 || repo.Rate != 0.5 {
+		t.Fatalf("rate = %g with %d decided, want 0.5 with 2", repo.Rate, repo.Decided)
+	}
+}
