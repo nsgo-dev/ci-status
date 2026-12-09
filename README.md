@@ -117,7 +117,7 @@ with the API every 30 seconds.
 
 The web target writes `web/dist/ci-status-<version>-web`; `make web-build`
 links it as `web/dist/site`, which the Go server serves. Hashed assets are
-cached as immutable, `index.html` and `nsgo.json` are revalidated, and
+cached as immutable, `index.html` and `nsgo.json` are revalidated by a content ETag, and
 `.br`/`.gz` files are served with their `Content-Encoding` when the browser
 accepts them.
 
