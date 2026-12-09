@@ -21,13 +21,20 @@ import (
 const (
 	runsPerPage       = 100
 	globalConcurrency = 2
+	// maxRunPages is how deep a workflow's runs listing is read: GitHub exposes about the newest 1,000 runs.
+	maxRunPages = 10
+	// unfinishedRunsPerWorkflow caps how many stored queued or running runs outside the listed pages are re-read per sync.
+	unfinishedRunsPerWorkflow = 5
 )
+
+// errRateLimitPause stops a sync while GitHub's rate limit is in force.
+var errRateLimitPause = errors.New("paused by a GitHub rate limit")
 
 // Store is the write side needed by ingestion.
 type Store interface {
 	AcquireProjectLock(ctx context.Context, projectID int64) (acquired bool, release func(), err error)
 	UpsertOrg(ctx context.Context, login string) (int64, error)
-	UpsertProject(ctx context.Context, orgID int64, fullName string, archived bool) (model.Project, error)
+	UpsertProject(ctx context.Context, orgID, githubID int64, fullName string, archived bool) (model.Project, error)
 	ListProjectsForSync(ctx context.Context, limit int) ([]model.Project, error)
 	ListProjectsForTick(ctx context.Context, neverSynced, synced int) ([]model.Project, error)
 	SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error
@@ -35,10 +42,13 @@ type Store interface {
 	ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error)
 	UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs []byte, m model.Metric) (bool, error)
 	JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error)
+	JobsFetched(ctx context.Context, projectID int64, runIDs []int64) (map[int64]bool, error)
+	UnfinishedRuns(ctx context.Context, projectID, workflowID, skipFrom, skipTo int64, limit int) ([]int64, error)
 	SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
 	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
 	SaveWorkflowETag(ctx context.Context, projectID, workflowID int64, etag string) error
+	SetWorkflowBackfill(ctx context.Context, projectID, workflowID, topRunID int64, page int) error
 	StartSyncRun(ctx context.Context, projectID *int64, kind, workflow string) (int64, error)
 	FinishSyncRun(ctx context.Context, id int64, result model.SyncResult) error
 }
@@ -63,6 +73,56 @@ type Service struct {
 	gh  github.Client
 	st  Store
 	opt Options
+
+	mu sync.Mutex
+	// pausedUntil is when GitHub's last rate limit ends; no requests are sent before it.
+	pausedUntil time.Time
+}
+
+// projectSync is the state shared by the workflows of one project sync.
+type projectSync struct {
+	// pages is the page budget left for the project; a 304 costs nothing.
+	pages int
+	// jobs is the budget left for listing the jobs of failed runs met while paging.
+	jobs int
+	// rateLimited is set once GitHub rate-limits a request; nothing more is sent.
+	rateLimited bool
+}
+
+// noteErr records a rate limit from err: it stops the current sync and, when GitHub said how long to wait, pauses every sync until then.
+func (s *Service) noteErr(state *projectSync, err error) {
+	var apiErr *github.APIError
+	if !errors.As(err, &apiErr) || !apiErr.RateLimited {
+		return
+	}
+	if state != nil {
+		state.rateLimited = true
+	}
+	if apiErr.RetryAfter > 0 {
+		until := s.opt.Now().Add(apiErr.RetryAfter)
+		s.mu.Lock()
+		if until.After(s.pausedUntil) {
+			s.pausedUntil = until
+		}
+		s.mu.Unlock()
+	}
+}
+
+// halted reports whether the sync must stop sending requests: GitHub rate-limited it or another sync, or the context ended.
+func (s *Service) halted(ctx context.Context, state *projectSync) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if !state.rateLimited && s.paused() {
+		state.rateLimited = true
+	}
+	return state.rateLimited
+}
+
+func (s *Service) paused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opt.Now().Before(s.pausedUntil)
 }
 
 // New returns a service with defaults for zero option fields.
@@ -108,7 +168,10 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	}
 	result := model.SyncResult{Status: "done"}
 	defer func() {
-		if err := s.st.FinishSyncRun(ctx, syncID, result); err != nil {
+		// The caller's context may have ended, which is often why discovery failed; the row must still leave "running".
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.st.FinishSyncRun(finishCtx, syncID, result); err != nil {
 			s.opt.Logf("finish discovery telemetry %d: %v", syncID, err)
 		}
 	}()
@@ -130,7 +193,7 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 		return 0, err
 	}
 	for _, repo := range repos {
-		if _, err := s.st.UpsertProject(ctx, orgID, repo.FullName, repo.Archived); err != nil {
+		if _, err := s.st.UpsertProject(ctx, orgID, repo.ID, repo.FullName, repo.Archived); err != nil {
 			result.Status = "failed"
 			result.Error = err.Error()
 			return 0, err
@@ -146,13 +209,22 @@ func (s *Service) MaxProjectsPerTick() int {
 
 // RunOnce discovers the given orgs and syncs a bounded set of projects.
 func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult {
+	if s.paused() {
+		s.opt.Logf("skip tick: %v", errRateLimitPause)
+		return nil
+	}
 	for _, org := range orgs {
 		if strings.TrimSpace(org) == "" {
 			continue
 		}
 		if _, err := s.DiscoverOrg(ctx, org); err != nil {
 			s.opt.Logf("discover %s: %v", org, err)
+			s.noteErr(nil, err)
 		}
+	}
+	if s.paused() {
+		s.opt.Logf("skip project syncs: %v", errRateLimitPause)
+		return nil
 	}
 
 	candidates, err := s.st.ListProjectsForTick(ctx, s.MaxProjectsPerTick(), s.opt.ProjectsPerTick)
@@ -183,6 +255,13 @@ func (s *Service) RunOnce(ctx context.Context, orgs []string) []model.SyncResult
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if s.paused() {
+				// Another project hit the rate limit; this one keeps its place in the queue.
+				mu.Lock()
+				results = append(results, model.SyncResult{ProjectFullName: project.FullName, Status: "skipped", Error: errRateLimitPause.Error()})
+				mu.Unlock()
+				return
+			}
 			// A first sync fetches runs only, keeping the first-sync burst cheap; later round-robin syncs sample the jobs.
 			result, err := s.syncProject(ctx, project, s.opt.MaxPages, project.LastSyncedAt != nil)
 			if err != nil {
@@ -228,11 +307,18 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	runCtx, cancel := context.WithTimeout(ctx, s.opt.ProjectTimeout)
 	defer cancel()
 
+	state := &projectSync{pages: maxPages, jobs: s.opt.JobsPerSync}
+	jobsPerWorkflow := s.opt.JobsPerProject
+	if !sampleJobs {
+		state.jobs, jobsPerWorkflow = 0, 0
+	}
+
 	if s.workflowsStale(project) {
 		if err := s.refreshWorkflows(runCtx, &project); err != nil {
+			s.noteErr(state, err)
 			result.Status = "failed"
 			result.Error = err.Error()
-			s.touchProject(ctx, project.ID, err)
+			s.touchProject(ctx, project.ID, state.rateLimited)
 			return result, err
 		}
 	}
@@ -241,19 +327,23 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	if err != nil {
 		result.Status = "failed"
 		result.Error = err.Error()
-		s.touchProject(ctx, project.ID, err)
+		s.touchProject(ctx, project.ID, false)
 		return result, err
 	}
 	if len(workflows) == 0 {
 		result.Status = "no_workflows"
-		s.touchProject(ctx, project.ID, nil)
+		s.touchProject(ctx, project.ID, false)
 		return result, nil
 	}
+	// Least recently synced first, so a workflow that uses up the time or page budget cannot keep the ones after it from ever syncing.
+	sort.SliceStable(workflows, func(i, j int) bool {
+		a, b := workflows[i].LastSyncedAt, workflows[j].LastSyncedAt
+		if a == nil || b == nil {
+			return a == nil && b != nil
+		}
+		return a.Before(*b)
+	})
 
-	jobsBudget, jobsPerWorkflow := s.opt.JobsPerSync, s.opt.JobsPerProject
-	if !sampleJobs {
-		jobsBudget, jobsPerWorkflow = 0, 0
-	}
 	var syncErr error
 	for _, workflow := range workflows {
 		if err := runCtx.Err(); err != nil {
@@ -262,15 +352,81 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 			syncErr = err
 			break
 		}
+		if s.halted(runCtx, state) {
+			if syncErr == nil {
+				syncErr = errRateLimitPause
+				result.Status = "failed"
+				if result.Error != "" {
+					result.Error += "; "
+				}
+				result.Error += errRateLimitPause.Error()
+			}
+			break
+		}
+		if state.pages <= 0 {
+			if result.Status == "done" {
+				result.Status = "budget_exceeded"
+			}
+			break
+		}
 		jobRunBudget := jobsPerWorkflow
-		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, maxPages, &jobsBudget, &jobRunBudget)
+		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, state, &jobRunBudget)
 		mergeResult(&result, workflowResult)
-		if err != nil && syncErr == nil {
-			syncErr = err
+		if err != nil {
+			s.noteErr(state, err)
+			if syncErr == nil {
+				syncErr = err
+			}
 		}
 	}
-	s.touchProject(ctx, project.ID, syncErr)
+	if project.LastSyncedAt != nil {
+		s.probeRunning(runCtx, project, workflows, state, &result)
+	}
+	s.touchProject(ctx, project.ID, state.rateLimited)
 	return result, syncErr
+}
+
+// probeRunning stores the repository's running runs of selected workflows. A re-run keeps its id and creation time, so it can sit below the pages a sync reads; seen running here, it is then refreshed until it completes.
+func (s *Service) probeRunning(ctx context.Context, project model.Project, workflows []model.Workflow, state *projectSync, result *model.SyncResult) {
+	owner, repo, ok := splitFullName(project.FullName)
+	if !ok || s.halted(ctx, state) {
+		return
+	}
+	paths := make(map[int64]string, len(workflows))
+	for _, workflow := range workflows {
+		paths[workflow.WorkflowID] = workflow.Path
+	}
+	page, err := s.gh.ListRepoRuns(ctx, owner, repo, github.ListRunsOptions{Page: 1, Status: "in_progress"})
+	result.Requests++
+	if err != nil {
+		s.noteErr(state, err)
+		s.opt.Logf("running runs for %s: %v", project.FullName, err)
+		return
+	}
+	for _, run := range page.Runs {
+		path, ok := paths[run.WorkflowID]
+		if !ok {
+			continue
+		}
+		metric := buildMetric(run)
+		metric.WorkflowID = run.WorkflowID
+		metric.WorkflowPath = path
+		inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, nil, metric)
+		if err != nil {
+			s.opt.Logf("store running run %s#%d: %v", project.FullName, run.ID, err)
+			return
+		}
+		countRun(result, inserted)
+	}
+}
+
+func countRun(result *model.SyncResult, inserted bool) {
+	result.RunsSeen++
+	if inserted {
+		result.RunsInserted++
+	} else {
+		result.RunsUpdated++
+	}
 }
 
 func (s *Service) workflowsStale(project model.Project) bool {
@@ -291,7 +447,10 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	}
 	result := model.SyncResult{Status: "done"}
 	defer func() {
-		if err := s.st.FinishSyncRun(ctx, syncID, result); err != nil {
+		// ctx carries the project deadline, which is often why the refresh failed; the row must still leave "running".
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.st.FinishSyncRun(finishCtx, syncID, result); err != nil {
 			s.opt.Logf("finish workflows telemetry %d: %v", syncID, err)
 		}
 	}()
@@ -365,7 +524,7 @@ func isCIWorkflow(workflow github.Workflow) bool {
 	return false
 }
 
-func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, maxPages int, jobsBudget, jobRunBudget *int) (model.SyncResult, error) {
+func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, state *projectSync, jobRunBudget *int) (model.SyncResult, error) {
 	result := model.SyncResult{ProjectFullName: project.FullName, Workflow: workflow.Name, Status: "done"}
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
@@ -389,122 +548,264 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		}
 	}()
 
+	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage; new runs only push older ones to later pages, so resuming at that page re-reads a few runs and skips none.
 	watermark := workflow.WatermarkRunID
-	pageOneMax := int64(0)
-	var syncErr error
+	backfillTop, backfillPage := workflow.BackfillTopRunID, workflow.BackfillPage
+	storedTop := max(watermark, backfillTop)
 
-syncLoop:
-	for page := 1; page <= maxPages; page++ {
+	var syncErr error
+	complete := false // the listing was read down to the watermark or its end
+	inGap := false    // reading below backfillTop toward the watermark
+	resumePage := 0   // the next page to read once the head of the listing is stored
+	pageOneMax := int64(0)
+	pageOneETag := ""
+	seenMin, seenMax := int64(0), int64(0)
+
+	page := 1
+	for {
+		if page > maxRunPages {
+			complete = true
+			break
+		}
+		if state.pages <= 0 {
+			result.Status = "budget_exceeded"
+			break
+		}
+		if s.halted(ctx, state) {
+			syncErr = ctx.Err()
+			if syncErr == nil {
+				syncErr = errRateLimitPause
+			}
+			result.Status = "failed"
+			result.Error = syncErr.Error()
+			break
+		}
 		etag := ""
 		if page == 1 {
 			etag = workflow.RunsETag
 		}
 		pageData, err := s.gh.ListWorkflowRuns(ctx, owner, repo, workflow.WorkflowID,
 			github.ListRunsOptions{Page: page, ETag: etag})
+		result.Requests++
+		if err != nil {
+			state.pages--
+			s.noteErr(state, err)
+			result.Status = "failed"
+			result.Error = err.Error()
+			syncErr = err
+			break
+		}
+		if pageData.NotModified {
+			// Page 1 is unchanged since its runs were stored.
+			if backfillPage == 0 {
+				result.Status = "not_modified"
+				complete = true
+				break
+			}
+			inGap = true
+			resumePage = backfillPage
+			page = backfillPage
+			continue
+		}
+		state.pages--
+		if len(pageData.Runs) == 0 {
+			complete = true
+			break
+		}
+		result.Pages++
+
+		pageMin, pageMax, err := s.storePage(ctx, project, workflow, owner, repo, pageData.Runs, state, &result)
 		if err != nil {
 			result.Status = "failed"
 			result.Error = err.Error()
 			syncErr = err
-			break syncLoop
-		}
-		result.Requests++
-		if pageData.NotModified {
-			result.Status = "not_modified"
 			break
 		}
-		if len(pageData.Runs) == 0 {
-			break
+		if seenMin == 0 || pageMin < seenMin {
+			seenMin = pageMin
 		}
-		result.Pages++
-		if page == 1 && pageData.ETag != "" {
-			if err := s.st.SaveWorkflowETag(ctx, project.ID, workflow.WorkflowID, pageData.ETag); err != nil {
-				s.opt.Logf("save etag for %s %s: %v", project.FullName, workflow.Name, err)
-			}
+		seenMax = max(seenMax, pageMax)
+		if page == 1 {
+			pageOneMax = pageMax
+			pageOneETag = pageData.ETag
 		}
-
-		pageMaxID := int64(0)
-		for _, run := range pageData.Runs {
-			if run.ID > pageMaxID {
-				pageMaxID = run.ID
-			}
-			metric, rawJobs, runJobs, err := s.buildMetric(ctx, owner, repo, run, jobsBudget)
-			if err != nil {
-				// Jobs are auxiliary; keep the run metric.
-				s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
-			}
-			metric.WorkflowID = workflow.WorkflowID
-			metric.WorkflowPath = workflow.Path
-			inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, rawJobs, metric)
-			if err != nil {
-				result.Status = "failed"
-				result.Error = err.Error()
-				syncErr = err
-				break syncLoop
-			}
-			result.RunsSeen++
-			if inserted {
-				result.RunsInserted++
-			} else {
-				result.RunsUpdated++
-			}
-			if len(runJobs) > 0 {
-				for i := range runJobs {
-					runJobs[i].WorkflowID = workflow.WorkflowID
-				}
-				failedJobs := 0
-				for _, job := range runJobs {
-					if metrics.IsFailure(job.Conclusion) {
-						failedJobs++
-					}
-				}
-				if err := s.st.SaveJobs(ctx, project.ID, run.ID, len(runJobs), failedJobs, rawJobs, runJobs); err != nil {
-					s.opt.Logf("save jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
-				}
-			}
-		}
-		if page == 1 && pageMaxID > pageOneMax {
-			pageOneMax = pageMaxID
-		}
+		// Everything down to this page is stored; a later sync resumes below it.
+		resumePage = page + 1
 
 		if len(pageData.Runs) < runsPerPage {
+			complete = true
 			break
 		}
-		if watermark > 0 && pageMaxID <= watermark {
+		if !inGap {
+			if storedTop > 0 && pageMin <= storedTop {
+				if backfillPage == 0 {
+					complete = true
+					break
+				}
+				// The head reached the stored runs; continue the catch-up where it stopped.
+				inGap = true
+				page = max(backfillPage, page+1)
+				resumePage = page
+				continue
+			}
+		} else if pageMin <= watermark {
+			complete = true
 			break
 		}
-		if page == maxPages {
-			result.Status = "budget_exceeded"
-		}
+		page++
 	}
 
-	s.fetchJobs(ctx, project, workflow, jobRunBudget, &result)
+	s.fetchJobs(ctx, project, workflow, jobRunBudget, state, &result)
+	s.refreshUnfinished(ctx, project, workflow, seenMin, seenMax, state, &result)
 
-	persistWatermark := watermark
-	if pageOneMax > persistWatermark {
-		persistWatermark = pageOneMax
+	// Advance the watermark only over a gap-free stretch; otherwise record where the catch-up stopped.
+	newWatermark, newTop, newPage := watermark, backfillTop, backfillPage
+	switch {
+	case complete:
+		newWatermark = max(watermark, backfillTop, pageOneMax)
+		newTop, newPage = 0, 0
+	case inGap:
+		newTop = max(backfillTop, pageOneMax)
+		newPage = max(resumePage, backfillPage)
+	case resumePage > 0:
+		// Stopped in the head: re-reading from resumePage down to the watermark also covers any older gap.
+		newTop, newPage = pageOneMax, resumePage
 	}
 	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
-	if err := s.st.UpdateWorkflowSync(finishCtx, project.ID, workflow.WorkflowID, persistWatermark, s.opt.Now()); err != nil {
-		s.opt.Logf("update workflow %s %s: %v", project.FullName, workflow.Name, err)
+	stateErr := s.st.UpdateWorkflowSync(finishCtx, project.ID, workflow.WorkflowID, newWatermark, s.opt.Now())
+	if stateErr == nil && (newTop != backfillTop || newPage != backfillPage) {
+		stateErr = s.st.SetWorkflowBackfill(finishCtx, project.ID, workflow.WorkflowID, newTop, newPage)
+	}
+	if stateErr == nil && pageOneETag != "" {
+		// Saved only once page 1's runs and the catch-up state are stored, so a later 304 cannot hide unsynced runs.
+		if err := s.st.SaveWorkflowETag(finishCtx, project.ID, workflow.WorkflowID, pageOneETag); err != nil {
+			s.opt.Logf("save etag for %s %s: %v", project.FullName, workflow.Name, err)
+		}
+	}
+	if stateErr != nil {
+		s.opt.Logf("update workflow %s %s: %v", project.FullName, workflow.Name, stateErr)
 		if result.Status == "done" {
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = stateErr.Error()
 		}
 		if syncErr == nil {
-			syncErr = err
+			syncErr = stateErr
 		}
 	}
 	return result, syncErr
 }
 
-func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow model.Workflow, budget *int, result *model.SyncResult) {
+// storePage stores one page of runs, listing the jobs of failed runs whose jobs are not stored yet, and returns the page's run id range.
+func (s *Service) storePage(ctx context.Context, project model.Project, workflow model.Workflow, owner, repo string, runs []github.RunPayload, state *projectSync, result *model.SyncResult) (int64, int64, error) {
+	pageMin, pageMax := runs[0].ID, runs[0].ID
+	var failedIDs []int64
+	for _, run := range runs {
+		pageMin, pageMax = min(pageMin, run.ID), max(pageMax, run.ID)
+		if run.Conclusion != nil && metrics.IsFailure(*run.Conclusion) {
+			failedIDs = append(failedIDs, run.ID)
+		}
+	}
+	fetched := map[int64]bool{}
+	if len(failedIDs) > 0 && state.jobs > 0 {
+		var err error
+		if fetched, err = s.st.JobsFetched(ctx, project.ID, failedIDs); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	for _, run := range runs {
+		metric := buildMetric(run)
+		metric.WorkflowID = workflow.WorkflowID
+		metric.WorkflowPath = workflow.Path
+		var jobs *github.JobsPage
+		if metrics.IsFailure(metric.Conclusion) && !fetched[run.ID] && state.jobs > 0 && !s.halted(ctx, state) {
+			state.jobs--
+			var err error
+			jobs, err = s.gh.ListJobs(ctx, owner, repo, run.ID)
+			if err != nil {
+				result.Requests++
+				s.noteErr(state, err)
+				// Jobs are auxiliary; keep the run metric.
+				s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
+				jobs = nil
+			} else {
+				result.Requests += max(jobs.Requests, 1)
+			}
+		}
+		var rawJobs []byte
+		var runJobs []model.Job
+		failedJobs := 0
+		if jobs != nil {
+			rawJobs, _ = jobs.RawJSON()
+			runJobs = modelJobs(workflow.WorkflowID, run.ID, jobs)
+			for _, job := range runJobs {
+				if metrics.IsFailure(job.Conclusion) {
+					failedJobs++
+				}
+			}
+			total := jobs.TotalCount
+			if total == 0 {
+				total = len(runJobs)
+			}
+			metric.JobsTotal, metric.JobsFailed = &total, &failedJobs
+			applyJobTiming(&metric, runJobs)
+		}
+		inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, rawJobs, metric)
+		if err != nil {
+			return 0, 0, err
+		}
+		countRun(result, inserted)
+		if jobs != nil {
+			if err := s.st.SaveJobs(ctx, project.ID, run.ID, *metric.JobsTotal, failedJobs, rawJobs, runJobs); err != nil {
+				s.opt.Logf("save jobs for %s %s#%d: %v", project.FullName, workflow.Name, run.ID, err)
+			}
+		}
+	}
+	return pageMin, pageMax, nil
+}
+
+// refreshUnfinished re-reads stored runs that were queued or running and lie outside the run ids this sync listed, so a long-queued run or a re-run below the pages read still gets its final status.
+func (s *Service) refreshUnfinished(ctx context.Context, project model.Project, workflow model.Workflow, seenMin, seenMax int64, state *projectSync, result *model.SyncResult) {
+	owner, repo, ok := splitFullName(project.FullName)
+	if !ok || s.halted(ctx, state) {
+		return
+	}
+	runIDs, err := s.st.UnfinishedRuns(ctx, project.ID, workflow.WorkflowID, seenMin, seenMax, unfinishedRunsPerWorkflow)
+	if err != nil {
+		s.opt.Logf("unfinished runs for %s %s: %v", project.FullName, workflow.Name, err)
+		return
+	}
+	for _, runID := range runIDs {
+		if s.halted(ctx, state) {
+			return
+		}
+		run, err := s.gh.GetRun(ctx, owner, repo, runID)
+		result.Requests++
+		if err != nil {
+			s.noteErr(state, err)
+			s.opt.Logf("refresh %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			continue
+		}
+		metric := buildMetric(*run)
+		metric.WorkflowID = workflow.WorkflowID
+		metric.WorkflowPath = workflow.Path
+		inserted, err := s.st.UpsertRun(ctx, project.ID, run.Raw, nil, metric)
+		if err != nil {
+			s.opt.Logf("store %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			return
+		}
+		countRun(result, inserted)
+	}
+}
+
+func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow model.Workflow, budget *int, state *projectSync, result *model.SyncResult) {
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
 		return
 	}
 	remaining := *budget
-	if remaining <= 0 {
+	if remaining <= 0 || s.halted(ctx, state) {
 		return
 	}
 	since := s.opt.Now().Add(-time.Duration(s.opt.JobTrendDays) * 24 * time.Hour)
@@ -514,15 +815,17 @@ func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow
 		return
 	}
 	for _, runID := range candidates {
-		if remaining <= 0 || ctx.Err() != nil {
+		if remaining <= 0 || s.halted(ctx, state) {
 			break
 		}
 		jobs, err := s.gh.ListJobs(ctx, owner, repo, runID)
 		if err != nil {
+			result.Requests++
+			s.noteErr(state, err)
 			s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
 			continue
 		}
-		result.Requests++
+		result.Requests += max(jobs.Requests, 1)
 		remaining--
 		*budget = remaining
 		stored := modelJobs(workflow.WorkflowID, runID, jobs)
@@ -544,7 +847,8 @@ func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow
 	}
 }
 
-func (s *Service) buildMetric(ctx context.Context, owner, repo string, run github.RunPayload, jobsBudget *int) (model.Metric, []byte, []model.Job, error) {
+// buildMetric derives the metric row of a run from the runs listing. Its start is GitHub's run_started_at, which includes the wait for a runner; applyJobTiming narrows it once jobs are known.
+func buildMetric(run github.RunPayload) model.Metric {
 	conclusion := ""
 	if run.Conclusion != nil {
 		conclusion = *run.Conclusion
@@ -583,28 +887,25 @@ func (s *Service) buildMetric(ctx context.Context, owner, repo string, run githu
 		number := run.PullRequests[0].Number
 		metric.PRNumber = &number
 	}
+	return metric
+}
 
-	var rawJobs []byte
-	var storedJobs []model.Job
-	if metrics.IsFailure(conclusion) && *jobsBudget > 0 {
-		*jobsBudget--
-		jobs, err := s.gh.ListJobs(ctx, owner, repo, run.ID)
-		if err != nil {
-			return metric, nil, nil, err
+// applyJobTiming starts the run at its first job's start, which leaves out the time the run waited for a runner.
+func applyJobTiming(metric *model.Metric, jobs []model.Job) {
+	var first *time.Time
+	for _, job := range jobs {
+		if job.StartedAt != nil && (first == nil || job.StartedAt.Before(*first)) {
+			first = job.StartedAt
 		}
-		total := jobs.TotalCount
-		failed := 0
-		for _, job := range jobs.Jobs {
-			if job.Conclusion != nil && *job.Conclusion == "failure" {
-				failed++
-			}
-		}
-		metric.JobsTotal = &total
-		metric.JobsFailed = &failed
-		rawJobs, _ = jobs.RawJSON()
-		storedJobs = modelJobs(0, run.ID, jobs)
 	}
-	return metric, rawJobs, storedJobs, nil
+	if first == nil {
+		return
+	}
+	start := *first
+	metric.StartedAt = &start
+	if metric.CompletedAt != nil && metric.CompletedAt.After(start) {
+		metric.DurationSec = int64(metric.CompletedAt.Sub(start).Seconds())
+	}
 }
 
 func modelJobs(workflowID, runID int64, jobs *github.JobsPage) []model.Job {
@@ -635,8 +936,8 @@ func modelJobs(workflowID, runID int64, jobs *github.JobsPage) []model.Job {
 }
 
 // touchProject moves the project to the back of the round robin, unless GitHub rate-limited the sync: then the project keeps its place, so a throttled first sync is retried next tick instead of waiting a full round.
-func (s *Service) touchProject(ctx context.Context, projectID int64, syncErr error) {
-	if github.IsRateLimited(syncErr) {
+func (s *Service) touchProject(ctx context.Context, projectID int64, rateLimited bool) {
+	if rateLimited {
 		return
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

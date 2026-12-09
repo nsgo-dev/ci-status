@@ -8,6 +8,7 @@ import (
 
 // Repo is a public repository returned by the org listing.
 type Repo struct {
+	ID       int64      `json:"id"`
 	FullName string     `json:"full_name"`
 	Name     string     `json:"name"`
 	Archived bool       `json:"archived"`
@@ -67,6 +68,8 @@ type JobPayload struct {
 type ListRunsOptions struct {
 	Page int
 	ETag string
+	// Status filters the listing by run status, such as in_progress.
+	Status string
 }
 
 // RunsPage is one page of the runs listing.
@@ -83,6 +86,8 @@ type JobsPage struct {
 	TotalCount int
 	Jobs       []JobPayload
 	Raw        []json.RawMessage
+	// Requests is the number of page requests the listing took.
+	Requests int
 }
 
 // RawJSON returns the raw jobs array for storage.
@@ -100,4 +105,6 @@ type Client interface {
 	ListWorkflows(ctx context.Context, owner, repo string) ([]Workflow, error)
 	ListWorkflowRuns(ctx context.Context, owner, repo string, workflowID int64, opts ListRunsOptions) (*RunsPage, error)
 	ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error)
+	ListRepoRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error)
+	GetRun(ctx context.Context, owner, repo string, runID int64) (*RunPayload, error)
 }

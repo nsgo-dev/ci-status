@@ -28,6 +28,9 @@ type Workflow struct {
 	WatermarkRunID int64
 	RunsETag       string
 	LastSyncedAt   *time.Time
+	// BackfillTopRunID and BackfillPage record an unfinished catch-up: runs from BackfillTopRunID down to page BackfillPage are stored, and the next sync resumes at that page. Zero when none is pending.
+	BackfillTopRunID int64
+	BackfillPage     int
 }
 
 // Metric is one derived row for a workflow run.

@@ -148,7 +148,7 @@ func collectTargets(ctx context.Context, db *store.Store, projects projectList, 
 			if err != nil {
 				return nil, err
 			}
-			project, err := db.UpsertProject(ctx, orgID, fullName, false)
+			project, err := db.UpsertProject(ctx, orgID, 0, fullName, false)
 			if err != nil {
 				return nil, err
 			}

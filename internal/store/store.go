@@ -127,20 +127,62 @@ func (s *Store) UpsertOrg(ctx context.Context, login string) (int64, error) {
 	return id, err
 }
 
-// UpsertProject returns the project, creating or refreshing it.
-func (s *Store) UpsertProject(ctx context.Context, orgID int64, fullName string, archived bool) (model.Project, error) {
+// UpsertProject returns the project, creating or refreshing it. A non-zero githubID is GitHub's repository id: a project already holding it is renamed to fullName instead of a second project being created. Zero matches by name only.
+func (s *Store) UpsertProject(ctx context.Context, orgID, githubID int64, fullName string, archived bool) (model.Project, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return model.Project{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var id int64
+	if githubID != 0 {
+		err := tx.QueryRow(ctx, `SELECT id FROM projects WHERE github_id = $1`, githubID).Scan(&id)
+		if err != nil && err != pgx.ErrNoRows {
+			return model.Project{}, err
+		}
+	}
+	if id != 0 {
+		var holder int64
+		err := tx.QueryRow(ctx, `SELECT id FROM projects WHERE full_name = $1`, fullName).Scan(&holder)
+		if err != nil && err != pgx.ErrNoRows {
+			return model.Project{}, err
+		}
+		if holder != 0 && holder != id {
+			// Another row still holds the new name, such as a duplicate created before ids were recorded; keep that row and let it take the id below.
+			if _, err := tx.Exec(ctx, `UPDATE projects SET github_id = NULL WHERE id = $1`, id); err != nil {
+				return model.Project{}, err
+			}
+			id = 0
+		}
+	}
+
 	var project model.Project
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO projects (org_id, full_name, archived) VALUES ($1, $2, $3)
-		 ON CONFLICT (full_name) DO UPDATE
-		 SET org_id = EXCLUDED.org_id, archived = EXCLUDED.archived
-		 RETURNING id, org_id, full_name, enabled, archived, default_branch,
-		           workflows_synced_at, last_synced_at, watermark_run_id, runs_etag`,
-		orgID, fullName, archived,
-	).Scan(&project.ID, &project.OrgID, &project.FullName, &project.Enabled,
+	var gid any
+	if githubID != 0 {
+		gid = githubID
+	}
+	const returning = ` RETURNING id, org_id, full_name, enabled, archived, default_branch,
+		           workflows_synced_at, last_synced_at, watermark_run_id, runs_etag`
+	var row pgx.Row
+	if id != 0 {
+		row = tx.QueryRow(ctx,
+			`UPDATE projects SET org_id = $2, full_name = $3, archived = $4 WHERE id = $1`+returning,
+			id, orgID, fullName, archived)
+	} else {
+		row = tx.QueryRow(ctx,
+			`INSERT INTO projects (org_id, full_name, archived, github_id) VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (full_name) DO UPDATE
+			 SET org_id = EXCLUDED.org_id, archived = EXCLUDED.archived,
+			     github_id = COALESCE(EXCLUDED.github_id, projects.github_id)`+returning,
+			orgID, fullName, archived, gid)
+	}
+	if err := row.Scan(&project.ID, &project.OrgID, &project.FullName, &project.Enabled,
 		&project.Archived, &project.DefaultBranch, &project.WorkflowsSyncedAt,
-		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag)
-	return project, err
+		&project.LastSyncedAt, &project.WatermarkRunID, &project.RunsETag); err != nil {
+		return model.Project{}, err
+	}
+	return project, tx.Commit(ctx)
 }
 
 // GetProjectByFullName returns one project or pgx.ErrNoRows.
@@ -282,9 +324,19 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		     status = EXCLUDED.status,
 		     conclusion = EXCLUDED.conclusion,
 		     run_created_at = EXCLUDED.run_created_at,
-		     run_started_at = EXCLUDED.run_started_at,
+		     -- Timing taken from stored jobs excludes runner queue time; keep it while the run attempt is the same one, recognised by its completion time.
+		     run_started_at = CASE WHEN ci_metrics.jobs_fetched_at IS NOT NULL
+		              AND EXCLUDED.jobs_total IS NULL
+		              AND ci_metrics.run_completed_at IS NOT DISTINCT FROM EXCLUDED.run_completed_at
+		         THEN ci_metrics.run_started_at ELSE EXCLUDED.run_started_at END,
+		     duration_s = CASE WHEN ci_metrics.jobs_fetched_at IS NOT NULL
+		              AND EXCLUDED.jobs_total IS NULL
+		              AND ci_metrics.run_completed_at IS NOT DISTINCT FROM EXCLUDED.run_completed_at
+		         THEN ci_metrics.duration_s ELSE EXCLUDED.duration_s END,
 		     run_completed_at = EXCLUDED.run_completed_at,
-		     duration_s = EXCLUDED.duration_s,
+		     -- A new attempt or a run that finished since its jobs were read needs its jobs again.
+		     jobs_fetched_at = CASE WHEN ci_metrics.run_completed_at IS NOT DISTINCT FROM EXCLUDED.run_completed_at
+		         THEN ci_metrics.jobs_fetched_at END,
 		     jobs_total = COALESCE(EXCLUDED.jobs_total, ci_metrics.jobs_total),
 		     jobs_failed = COALESCE(EXCLUDED.jobs_failed, ci_metrics.jobs_failed),
 		     pr_number = COALESCE(EXCLUDED.pr_number, ci_metrics.pr_number),
@@ -334,9 +386,17 @@ func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, fai
 			return err
 		}
 	}
+	// The run's own start is when it was queued; its first job start leaves the runner queue time out.
 	if _, err := tx.Exec(ctx,
-		`UPDATE ci_metrics SET jobs_total = $3, jobs_failed = $4, jobs_fetched_at = now()
-		 WHERE project_id = $1 AND run_id = $2`,
+		`UPDATE ci_metrics m
+		 SET jobs_total = $3, jobs_failed = $4, jobs_fetched_at = now(),
+		     run_started_at = COALESCE(j.first_start, m.run_started_at),
+		     duration_s = CASE WHEN j.first_start IS NOT NULL AND m.run_completed_at > j.first_start
+		         THEN extract(epoch FROM m.run_completed_at - j.first_start)::bigint
+		         ELSE m.duration_s END
+		 FROM (SELECT min(started_at) AS first_start FROM ci_jobs
+		       WHERE project_id = $1 AND run_id = $2) j
+		 WHERE m.project_id = $1 AND m.run_id = $2`,
 		projectID, runID, total, failed); err != nil {
 		return err
 	}
@@ -376,6 +436,51 @@ func (s *Store) JobCandidates(ctx context.Context, projectID, workflowID int64, 
 	}
 	defer rows.Close()
 
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// JobsFetched reports which of the given runs already have their jobs stored.
+func (s *Store) JobsFetched(ctx context.Context, projectID int64, runIDs []int64) (map[int64]bool, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT run_id FROM ci_metrics
+		 WHERE project_id = $1 AND run_id = ANY($2) AND jobs_fetched_at IS NOT NULL`,
+		projectID, runIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	fetched := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		fetched[id] = true
+	}
+	return fetched, rows.Err()
+}
+
+// UnfinishedRuns returns stored runs of a workflow that are not completed, outside the run id range [skipFrom, skipTo] a sync just listed, least recently fetched first.
+func (s *Store) UnfinishedRuns(ctx context.Context, projectID, workflowID, skipFrom, skipTo int64, limit int) ([]int64, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT m.run_id FROM ci_metrics m
+		 JOIN ci_logs l ON l.project_id = m.project_id AND l.run_id = m.run_id
+		 WHERE m.project_id = $1 AND m.workflow_id = $2 AND m.status <> 'completed'
+		   AND NOT (m.run_id BETWEEN $3 AND $4)
+		 ORDER BY l.fetched_at, m.run_id
+		 LIMIT $5`, projectID, workflowID, skipFrom, skipTo, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var ids []int64
 	for rows.Next() {
 		var id int64
@@ -512,13 +617,17 @@ func (s *Store) SetProjectRepo(ctx context.Context, projectID int64, defaultBran
 	return err
 }
 
-// UpsertWorkflow stores a workflow and whether it counts as CI.
+// UpsertWorkflow stores a workflow and whether the heuristic counts it as CI. A selection changed by hand in project_workflows.selected is kept.
 func (s *Store) UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, path string, selected bool) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO project_workflows (project_id, workflow_id, name, path, selected)
-		 VALUES ($1, $2, $3, $4, $5)
+		`INSERT INTO project_workflows (project_id, workflow_id, name, path, selected, auto_selected)
+		 VALUES ($1, $2, $3, $4, $5, $5)
 		 ON CONFLICT (project_id, workflow_id) DO UPDATE
-		 SET name = EXCLUDED.name, path = EXCLUDED.path, selected = EXCLUDED.selected`,
+		 SET name = EXCLUDED.name, path = EXCLUDED.path,
+		     -- A selection that differs from the last heuristic one was changed by hand; keep it.
+		     selected = CASE WHEN project_workflows.selected = project_workflows.auto_selected
+		         THEN EXCLUDED.selected ELSE project_workflows.selected END,
+		     auto_selected = EXCLUDED.auto_selected`,
 		projectID, workflowID, name, path, selected)
 	return err
 }
@@ -526,7 +635,8 @@ func (s *Store) UpsertWorkflow(ctx context.Context, projectID, workflowID int64,
 // ListSelectedWorkflows returns the CI workflows of one project.
 func (s *Store) ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT workflow_id, name, path, selected, watermark_run_id, runs_etag, last_synced_at
+		`SELECT workflow_id, name, path, selected, watermark_run_id, runs_etag, last_synced_at,
+		        backfill_top_run_id, backfill_page
 		 FROM project_workflows
 		 WHERE project_id = $1 AND selected
 		 ORDER BY name, workflow_id`, projectID)
@@ -540,7 +650,7 @@ func (s *Store) ListSelectedWorkflows(ctx context.Context, projectID int64) ([]m
 		var workflow model.Workflow
 		if err := rows.Scan(&workflow.WorkflowID, &workflow.Name, &workflow.Path,
 			&workflow.Selected, &workflow.WatermarkRunID, &workflow.RunsETag,
-			&workflow.LastSyncedAt); err != nil {
+			&workflow.LastSyncedAt, &workflow.BackfillTopRunID, &workflow.BackfillPage); err != nil {
 			return nil, err
 		}
 		workflows = append(workflows, workflow)
@@ -582,6 +692,15 @@ func (s *Store) UpdateWorkflowSync(ctx context.Context, projectID, workflowID, w
 		 SET last_synced_at = $4, watermark_run_id = GREATEST(watermark_run_id, $3)
 		 WHERE project_id = $1 AND workflow_id = $2`,
 		projectID, workflowID, watermark, syncedAt)
+	return err
+}
+
+// SetWorkflowBackfill records an unfinished catch-up, or clears it with zeros.
+func (s *Store) SetWorkflowBackfill(ctx context.Context, projectID, workflowID, topRunID int64, page int) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE project_workflows SET backfill_top_run_id = $3, backfill_page = $4
+		 WHERE project_id = $1 AND workflow_id = $2`,
+		projectID, workflowID, topRunID, page)
 	return err
 }
 
