@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6FA8F8"/>
+      <stop offset="1" stop-color="#D3E5FC"/>
+    </linearGradient>
+    <linearGradient id="o" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E6EEF8"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="1.6" flood-color="#2B5FA8" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <svg x="78" y="86" width="760" height="760" viewBox="-16.51 -2.63 129.26 129.26">
+    <g filter="url(#shadow)">
+      <g transform="skewX(-10)"><rect x="12.5" y="40.5" width="26" height="11" rx="5.5" fill="#2a8fff"/><rect x="2.5" y="56.5" width="36" height="11" rx="5.5" fill="#2a8fff"/><rect x="16.5" y="72.5" width="22" height="11" rx="5.5" fill="#2a8fff"/></g>
+      <g transform="skewX(-10)"><path d="M68.0 23.0 H88.0 A25.0 25.0 0 0 1 113.0 48.0 V76.0 A25.0 25.0 0 0 1 88.0 101.0 H68.0 A25.0 25.0 0 0 1 43.0 76.0 V48.0 A25.0 25.0 0 0 1 68.0 23.0 Z M68.0 37.0 A11.0 11.0 0 0 0 57.0 48.0 V76.0 A11.0 11.0 0 0 0 68.0 87.0 H88.0 A11.0 11.0 0 0 0 99.0 76.0 V48.0 A11.0 11.0 0 0 0 88.0 37.0 Z" fill="url(#o)"/></g>
+    </g>
+  </svg>
+</svg>

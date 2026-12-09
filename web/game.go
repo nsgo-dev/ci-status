@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -427,12 +428,19 @@ func orgCard(ui *gameUI, game Game) core.Node {
 		game.Level = 1
 	}
 	xpPct, xpText := orgProgress(game.XP, game.Level)
-	avatar := core.View{Style: core.Style{Width: core.Pt(58), Height: core.Pt(58), CornerRadius: 16,
+	// The nsgo-dev org shows its logo, which is also its GitHub avatar; any other org keeps its initials tile.
+	var mark core.Node = core.Text{Content: initials, Style: core.Style{Color: gInk, FontSize: 22, FontWeight: core.FontWeight(800), FontFamily: gGame, LineHeight: 26}}
+	tile := core.Style{Width: core.Pt(58), Height: core.Pt(58), CornerRadius: 16,
 		Gradients:  []core.Gradient{core.LinearGradient(160, gGreenD, gGreenDD)},
 		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Position: core.Relative,
-		Shadows: []core.BoxShadow{{Inset: true, Spread: 1, Color: core.RGBA(0xF0F6FC, 0.15)}}},
+		Shadows: []core.BoxShadow{{Inset: true, Spread: 1, Color: core.RGBA(0xF0F6FC, 0.15)}}}
+	if strings.EqualFold(game.Org, "nsgo-dev") {
+		mark = nsgoLogo(58)
+		tile = core.Style{Width: core.Pt(58), Height: core.Pt(58), Position: core.Relative}
+	}
+	avatar := core.View{TestID: "org-avatar", Style: tile,
 		Children: []core.Node{
-			core.Text{Content: initials, Style: core.Style{Color: gInk, FontSize: 22, FontWeight: core.FontWeight(800), FontFamily: gGame, LineHeight: 26}},
+			mark,
 			core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(-6), Bottom: core.Pt(-6),
 				MinWidth: core.Pt(22), Height: core.Pt(22), Padding: core.Symmetric(0, 5), CornerRadius: 999,
 				Background: gYellow, BorderWidth: 2, BorderColor: gBg, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
