@@ -28,14 +28,44 @@ const (
 	unfinishedRunsPerWorkflow = 5
 )
 
-// errRateLimitPause stops a sync while GitHub's rate limit is in force.
-var errRateLimitPause = errors.New("paused by a GitHub rate limit")
+var (
+	// errRateLimitPause stops a sync while GitHub's rate limit is in force.
+	errRateLimitPause = errors.New("paused by a GitHub rate limit")
+	// errNotPublic stops a sync of a repository that is private or no longer visible: its runs must not be stored or served.
+	errNotPublic = errors.New("the repository is not public")
+	// errInvalidProjectName is a stored project name that is not owner/repo.
+	errInvalidProjectName = errors.New("invalid project name")
+)
+
+// publicError is the text of err that may be stored in sync_runs, which the API serves to anyone. GitHub's API errors, the rate-limit pause and timeouts are kept; any other error, such as a database or network error that can name hosts, users and addresses, becomes "internal error" and stays in the logs only.
+func publicError(err error) string {
+	var apiErr *github.APIError
+	switch {
+	case errors.As(err, &apiErr):
+		return apiErr.Error()
+	case errors.Is(err, errRateLimitPause), errors.Is(err, errNotPublic), errors.Is(err, errInvalidProjectName):
+		return err.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded.Error()
+	case errors.Is(err, context.Canceled):
+		return context.Canceled.Error()
+	}
+	return "internal error"
+}
+
+// isNotFound reports whether GitHub answered 404, which it also does for a private repository the token cannot read.
+func isNotFound(err error) bool {
+	var apiErr *github.APIError
+	return errors.As(err, &apiErr) && apiErr.Status == 404
+}
 
 // Store is the write side needed by ingestion.
 type Store interface {
 	AcquireProjectLock(ctx context.Context, projectID int64) (acquired bool, release func(), err error)
 	UpsertOrg(ctx context.Context, login string) (int64, error)
 	UpsertProject(ctx context.Context, orgID, githubID int64, fullName string, archived bool) (model.Project, error)
+	ListOrgProjects(ctx context.Context, orgID int64) ([]model.Project, error)
+	DeleteProject(ctx context.Context, projectID int64) error
 	ListProjectsForSync(ctx context.Context, limit int) ([]model.Project, error)
 	ListProjectsForTick(ctx context.Context, neverSynced, synced int) ([]model.Project, error)
 	SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error
@@ -180,7 +210,7 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	repos, err := s.gh.ListOrgRepos(ctx, login)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return 0, err
 	}
 	result.Pages = (len(repos) + runsPerPage - 1) / runsPerPage
@@ -197,17 +227,76 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	orgID, err := s.st.UpsertOrg(ctx, login)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return 0, err
 	}
 	for _, repo := range repos {
 		if _, err := s.st.UpsertProject(ctx, orgID, repo.ID, repo.FullName, repo.Archived); err != nil {
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
+			return 0, err
+		}
+	}
+	// A listing as long as the client reads may be cut short, so it cannot show which repositories left.
+	if len(repos) < github.MaxOrgRepos {
+		if err := s.removeUnlisted(ctx, orgID, repos); err != nil {
+			result.Status = "failed"
+			result.Error = publicError(err)
 			return 0, err
 		}
 	}
 	return len(repos), nil
+}
+
+// removeUnlisted deletes, with all their runs, the stored projects of the org that its public listing no longer holds and that GitHub confirms are not public: a repository made private, deleted or moved out of sight must stop syncing and leave the public API. A repository GitHub still shows as public is kept, and one it cannot be asked about now is checked again next discovery.
+func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []github.Repo) error {
+	listed := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		listed[strings.ToLower(repo.FullName)] = true
+	}
+	stored, err := s.st.ListOrgProjects(ctx, orgID)
+	if err != nil {
+		return err
+	}
+	for _, project := range stored {
+		if listed[strings.ToLower(project.FullName)] {
+			continue
+		}
+		owner, repo, ok := splitFullName(project.FullName)
+		if !ok || s.paused() {
+			continue
+		}
+		info, err := s.gh.GetRepo(ctx, owner, repo)
+		if err != nil && !isNotFound(err) {
+			s.noteErr(nil, err)
+			s.opt.Logf("check visibility of %s: %v", project.FullName, err)
+			continue
+		}
+		if err == nil && info.Public() {
+			continue
+		}
+		if err := s.removeProject(ctx, project); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeProject deletes a project that is no longer public under its sync lock, so a sync in progress cannot store runs into it; a project locked by another sync is left to that sync's own visibility check or the next discovery.
+func (s *Service) removeProject(ctx context.Context, project model.Project) error {
+	acquired, release, err := s.st.AcquireProjectLock(ctx, project.ID)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return nil
+	}
+	defer release()
+	if err := s.st.DeleteProject(ctx, project.ID); err != nil {
+		return err
+	}
+	s.opt.Logf("removed %s: %v", project.FullName, errNotPublic)
+	return nil
 }
 
 // ResolveProject looks up an owner/repo name on GitHub and stores the repository under GitHub's spelling, id and archived state, so a name typed in another letter case finds the existing project instead of creating a duplicate, and an archived repository stays archived. A malformed name is rejected before anything is stored.
@@ -220,6 +309,10 @@ func (s *Service) ResolveProject(ctx context.Context, fullName string) (model.Pr
 	if err != nil {
 		s.noteErr(nil, err)
 		return model.Project{}, fmt.Errorf("look up %s: %w", fullName, err)
+	}
+	if !info.Public() {
+		// Everything stored is served to anyone, so a private repository is never stored.
+		return model.Project{}, fmt.Errorf("%s: %w", fullName, errNotPublic)
 	}
 	canonical := info.FullName
 	if canonical == "" {
@@ -354,7 +447,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	acquired, release, err := s.st.AcquireProjectLock(ctx, project.ID)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return result, err
 	}
 	if !acquired {
@@ -388,9 +481,21 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 
 	if s.workflowsStale(project) {
 		if err := s.refreshWorkflows(runCtx, &project); err != nil {
+			if errors.Is(err, errNotPublic) {
+				// The lock is held, so no sync can store runs into the project while it is deleted.
+				if delErr := s.st.DeleteProject(ctx, project.ID); delErr != nil {
+					result.Status = "failed"
+					result.Error = publicError(delErr)
+					return result, delErr
+				}
+				s.opt.Logf("removed %s: %v", project.FullName, errNotPublic)
+				result.Status = "removed"
+				result.Error = errNotPublic.Error()
+				return result, nil
+			}
 			s.noteErr(state, err)
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
 			s.touchProject(ctx, project.ID, state.rateLimited)
 			return result, err
 		}
@@ -399,7 +504,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	workflows, err := s.st.ListSelectedWorkflows(runCtx, project.ID)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		s.touchProject(ctx, project.ID, false)
 		return result, err
 	}
@@ -421,7 +526,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	for _, workflow := range workflows {
 		if err := runCtx.Err(); err != nil {
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
 			syncErr = err
 			break
 		}
@@ -449,6 +554,9 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 			s.noteErr(state, err)
 			if syncErr == nil {
 				syncErr = err
+			} else {
+				// Only the first error is returned and logged by the caller; the result keeps only a public summary of this one.
+				s.opt.Logf("sync %s %s: %v", project.FullName, workflow.Name, err)
 			}
 		}
 	}
@@ -512,7 +620,7 @@ func (s *Service) workflowsStale(project model.Project) bool {
 func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) error {
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
-		return errors.New("invalid project name")
+		return errInvalidProjectName
 	}
 	syncID, err := s.st.StartSyncRun(ctx, &project.ID, "workflows", "")
 	if err != nil {
@@ -529,16 +637,21 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	}()
 
 	repoInfo, err := s.gh.GetRepo(ctx, owner, repo)
+	if isNotFound(err) || err == nil && !repoInfo.Public() {
+		result.Status = "failed"
+		result.Error = errNotPublic.Error()
+		return errNotPublic
+	}
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return err
 	}
 	result.Requests++
 	workflows, err := s.gh.ListWorkflows(ctx, owner, repo)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return err
 	}
 	result.Requests++
@@ -550,14 +663,14 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 		if err := s.st.UpsertWorkflow(ctx, project.ID, workflow.ID, workflow.Name,
 			workflow.Path, active && selections[i]); err != nil {
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
 			return err
 		}
 	}
 	now := s.opt.Now()
 	if err := s.st.SetProjectRepo(ctx, project.ID, repoInfo.DefaultBranch, now); err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return err
 	}
 	project.DefaultBranch = repoInfo.DefaultBranch
@@ -601,16 +714,15 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 	result := model.SyncResult{ProjectFullName: project.FullName, Workflow: workflow.Name, Status: "done"}
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok {
-		err := errors.New("invalid project name")
 		result.Status = "failed"
-		result.Error = err.Error()
-		return result, err
+		result.Error = errInvalidProjectName.Error()
+		return result, errInvalidProjectName
 	}
 
 	syncID, err := s.st.StartSyncRun(ctx, &project.ID, "workflow", workflow.Name)
 	if err != nil {
 		result.Status = "failed"
-		result.Error = err.Error()
+		result.Error = publicError(err)
 		return result, err
 	}
 	defer func() {
@@ -650,7 +762,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 				syncErr = errRateLimitPause
 			}
 			result.Status = "failed"
-			result.Error = syncErr.Error()
+			result.Error = publicError(syncErr)
 			break
 		}
 		etag := ""
@@ -664,7 +776,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			state.pages--
 			s.noteErr(state, err)
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
 			syncErr = err
 			break
 		}
@@ -690,7 +802,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		pageMin, pageMax, err := s.storePage(ctx, project, workflow, owner, repo, pageData.Runs, state, &result)
 		if err != nil {
 			result.Status = "failed"
-			result.Error = err.Error()
+			result.Error = publicError(err)
 			syncErr = err
 			break
 		}
@@ -760,7 +872,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		s.opt.Logf("update workflow %s %s: %v", project.FullName, workflow.Name, stateErr)
 		if result.Status == "done" {
 			result.Status = "failed"
-			result.Error = stateErr.Error()
+			result.Error = publicError(stateErr)
 		}
 		if syncErr == nil {
 			syncErr = stateErr

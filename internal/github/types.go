@@ -21,6 +21,14 @@ type RepoInfo struct {
 	FullName      string `json:"full_name"`
 	Archived      bool   `json:"archived"`
 	DefaultBranch string `json:"default_branch"`
+	Private       bool   `json:"private"`
+	// Visibility is public, private or internal; GitHub Enterprise's internal repositories are not public either.
+	Visibility string `json:"visibility"`
+}
+
+// Public reports whether anyone can see the repository, so its runs may be published.
+func (r *RepoInfo) Public() bool {
+	return !r.Private && (r.Visibility == "" || r.Visibility == "public")
 }
 
 // Workflow is one GitHub Actions workflow of a repository.

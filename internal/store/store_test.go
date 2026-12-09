@@ -467,3 +467,54 @@ func TestMigrationRereadsJobsReadMidRun(t *testing.T) {
 		t.Errorf("JobCandidates = %v, want run 1 read again", candidates)
 	}
 }
+
+func TestDeleteProjectRemovesEverythingServed(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	kept := testProject(t, st, "nsgo-dev/nsgo")
+	gone := testProject(t, st, "nsgo-dev/secret")
+
+	for _, project := range []model.Project{kept, gone} {
+		_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+		if _, err := st.UpsertRun(ctx, project.ID, []byte(`{"id":7}`), nil, model.Metric{RunID: 7, WorkflowID: 1, Workflow: "CI", Status: "completed", Conclusion: "failure", CreatedAt: time.Now()}); err != nil {
+			t.Fatalf("UpsertRun: %v", err)
+		}
+		if err := st.SaveJobs(ctx, project.ID, 7, 1, 1, []byte(`[]`), []model.Job{{JobID: 1, RunID: 7, WorkflowID: 1, Name: "test", Conclusion: "failure"}}); err != nil {
+			t.Fatalf("SaveJobs: %v", err)
+		}
+		syncID, _ := st.StartSyncRun(ctx, &project.ID, "project", "")
+		_ = st.FinishSyncRun(ctx, syncID, model.SyncResult{Status: "done"})
+	}
+
+	orgProjects, err := st.ListOrgProjects(ctx, gone.OrgID)
+	if err != nil || len(orgProjects) != 2 {
+		t.Fatalf("ListOrgProjects = %d projects, %v; want 2", len(orgProjects), err)
+	}
+	if err := st.DeleteProject(ctx, gone.ID); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+
+	projects, _ := st.ListProjects(ctx)
+	runs, _ := st.ListRecentRuns(ctx, 10)
+	syncs, _ := st.ListSyncs(ctx, 10)
+	jobs, _ := st.AllLatestJobs(ctx)
+	if len(projects) != 1 || projects[0].ID != kept.ID {
+		t.Errorf("projects = %+v, want only %s", projects, kept.FullName)
+	}
+	for _, run := range runs {
+		if run.Project == gone.FullName {
+			t.Errorf("run of the deleted project is still listed: %+v", run)
+		}
+	}
+	for _, sync := range syncs {
+		if sync.ProjectID != nil && *sync.ProjectID == gone.ID {
+			t.Errorf("sync of the deleted project is still listed: %+v", sync)
+		}
+	}
+	if _, ok := jobs[gone.ID]; ok {
+		t.Error("jobs of the deleted project are still listed")
+	}
+	if len(runs) != 1 || len(syncs) != 1 || len(jobs[kept.ID]) == 0 {
+		t.Errorf("runs = %d, syncs = %d, jobs = %d; want the kept project's rows untouched", len(runs), len(syncs), len(jobs[kept.ID]))
+	}
+}
