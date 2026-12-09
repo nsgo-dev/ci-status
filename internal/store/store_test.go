@@ -518,3 +518,134 @@ func TestDeleteProjectRemovesEverythingServed(t *testing.T) {
 		t.Errorf("runs = %d, syncs = %d, jobs = %d; want the kept project's rows untouched", len(runs), len(syncs), len(jobs[kept.ID]))
 	}
 }
+
+func TestJobCandidatesRereadReRunsOlderThanTheWindow(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	old := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	upsertTestRun(t, st, project.ID, completedRun(1, 42, "failure", old))
+	jobEnd := old.Add(5 * time.Minute)
+	jobs := []model.Job{{JobID: 10, RunID: 1, WorkflowID: 42, Name: "build", Status: "completed", Conclusion: "failure", StartedAt: &old, CompletedAt: &jobEnd, DurationSec: 300}}
+	if err := st.SaveJobs(ctx, project.ID, 1, 1, 1, nil, jobs); err != nil {
+		t.Fatalf("SaveJobs: %v", err)
+	}
+	// The run is re-run and passes a month later, long after the sample window moved past its creation day.
+	rerun := completedRun(1, 42, "success", old)
+	rerunEnd := old.Add(30 * 24 * time.Hour)
+	rerun.CompletedAt = &rerunEnd
+	upsertTestRun(t, st, project.ID, rerun)
+
+	since := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	candidates, err := st.JobCandidates(ctx, project.ID, 42, since, 10)
+	if err != nil || fmt.Sprint(candidates) != "[1]" {
+		t.Errorf("JobCandidates = %v, %v; want the re-run [1] whose stored jobs belong to the failed attempt", candidates, err)
+	}
+}
+
+func TestJobCandidatesReadUnusuallyLongRuns(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	// Run 1 waited over two hours for a runner; its run-level duration is far above the workflow's usual ten minutes.
+	long := completedRun(1, 42, "success", day)
+	longEnd := day.Add(142 * time.Minute)
+	long.CompletedAt, long.DurationSec = &longEnd, int64((142 * time.Minute).Seconds())
+	upsertTestRun(t, st, project.ID, long)
+	for id := int64(2); id <= 6; id++ {
+		upsertTestRun(t, st, project.ID, completedRun(id, 42, "success", day.Add(time.Duration(id)*time.Minute)))
+	}
+
+	candidates, err := st.JobCandidates(ctx, project.ID, 42, day.Add(-time.Hour), 10)
+	if err != nil || fmt.Sprint(candidates) != "[6 5 1]" {
+		t.Errorf("JobCandidates = %v, %v; want the two newest runs and the unusually long run [6 5 1]", candidates, err)
+	}
+}
+
+func TestMigrationScrubsSyncErrorsAndETags(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+	if err := st.SaveWorkflowETag(ctx, project.ID, 42, `W/"page1"`); err != nil {
+		t.Fatalf("SaveWorkflowETag: %v", err)
+	}
+	want := map[string]string{
+		`failed to connect to user=ci_status database=ci_status host=10.0.0.5: dial error`: "internal error",
+		`workflow CI page 2: github api: status 502: Bad Gateway`:                          "github api: status 502: Bad Gateway",
+		`paused by a GitHub rate limit`:                                                    "paused by a GitHub rate limit",
+		`list runs: context deadline exceeded`:                                             "context deadline exceeded",
+		``:                                                                                 ``,
+	}
+	ids := map[int64]string{}
+	for raw := range want {
+		id, err := st.StartSyncRun(ctx, &project.ID, "workflow", "CI")
+		if err != nil {
+			t.Fatalf("StartSyncRun: %v", err)
+		}
+		if _, err := st.pool.Exec(ctx, `UPDATE sync_runs SET error = $2 WHERE id = $1`, id, raw); err != nil {
+			t.Fatal(err)
+		}
+		ids[id] = raw
+	}
+
+	if _, err := st.pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '0007_scrub_sync_errors.sql'`); err != nil {
+		t.Fatalf("forget migration: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	for id, raw := range ids {
+		var got string
+		if err := st.pool.QueryRow(ctx, `SELECT error FROM sync_runs WHERE id = $1`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want[raw] {
+			t.Errorf("error %q became %q, want %q", raw, got, want[raw])
+		}
+	}
+	workflows, err := st.ListSelectedWorkflows(ctx, project.ID)
+	if err != nil || len(workflows) != 1 || workflows[0].RunsETag != "" {
+		t.Errorf("workflows = %+v, %v; want the stored ETag cleared", workflows, err)
+	}
+}
+
+func TestSetAsideUnfinishedRuns(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	for id := int64(1); id <= 3; id++ {
+		upsertTestRun(t, st, project.ID, model.Metric{RunID: id, WorkflowID: 42, Workflow: "CI", Status: "queued", CreatedAt: day, StartedAt: &day})
+	}
+	if err := st.TouchRun(ctx, project.ID, 1); err != nil {
+		t.Fatalf("TouchRun: %v", err)
+	}
+	if err := st.DeleteRun(ctx, project.ID, 2); err != nil {
+		t.Fatalf("DeleteRun: %v", err)
+	}
+	unfinished, err := st.UnfinishedRuns(ctx, project.ID, 42, 0, 0, 10)
+	if err != nil || fmt.Sprint(unfinished) != "[3 1]" {
+		t.Errorf("UnfinishedRuns = %v, %v; want [3 1]: run 2 deleted and run 1 moved to the back", unfinished, err)
+	}
+}
+
+func TestProjectsCarryTheirGitHubID(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+	project, err := st.UpsertProject(ctx, orgID, 77, "nsgo-dev/nsgo", false)
+	if err != nil || project.GitHubID != 77 {
+		t.Fatalf("UpsertProject = %+v, %v; want github id 77", project, err)
+	}
+	listed, err := st.ListOrgProjects(ctx, orgID)
+	if err != nil || len(listed) != 1 || listed[0].GitHubID != 77 {
+		t.Errorf("ListOrgProjects = %+v, %v; want github id 77", listed, err)
+	}
+}

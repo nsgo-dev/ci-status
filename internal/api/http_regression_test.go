@@ -186,6 +186,25 @@ func TestNestedAppPathsRedirectToRoot(t *testing.T) {
 	}
 }
 
+func TestTrailingSlashAppPathsRedirectToRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeWebFile(t, dir, "index.html", "<html>status</html>")
+	writeWebFile(t, dir, "assets/app.css", "css")
+	server := newServer(&fakeStore{}, dir)
+	defer server.Close()
+
+	for _, path := range []string{"/foo/", "/assets/"} {
+		resp, _ := doGet(t, server.URL+path, nil)
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/" {
+			t.Errorf("GET %s = %d Location %q, want 302 to /", path, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+	resp, body := doGet(t, server.URL+"/assets/app.css", nil)
+	if resp.StatusCode != http.StatusOK || body != "css" {
+		t.Errorf("GET /assets/app.css = %d %q, want the file", resp.StatusCode, body)
+	}
+}
+
 func TestRevalidatedFilesUseContentETag(t *testing.T) {
 	dir := t.TempDir()
 	index := writeWebFile(t, dir, "index.html", "<html>new</html>")

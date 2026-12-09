@@ -455,6 +455,11 @@ func TestButtonLabelsKeepTheirContent(t *testing.T) {
 	if bar := app.Find("id:expand-bottom").Props; !strings.Contains(bar.Label, "今日运行 36") {
 		t.Errorf("collapsed bottom label = %q", bar.Label)
 	}
+	app.Press("id:collapse-left")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:expand-left") })
+	if bar := app.Find("id:expand-left").Props; !strings.Contains(bar.Label, "施工中") || !strings.Contains(bar.Label, "BOSS 在 spruce-app") || !strings.Contains(bar.Hint, "展开") {
+		t.Errorf("collapsed site list label = %q hint = %q", bar.Label, bar.Hint)
+	}
 	app.Press("id:collapse-right")
 	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:expand-right") })
 	if bar := app.Find("id:expand-right").Props; !strings.Contains(bar.Label, "3") {
