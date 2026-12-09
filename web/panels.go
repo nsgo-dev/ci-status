@@ -8,12 +8,13 @@ type panelState struct {
 	Right  bool `json:"right"`
 	Bottom bool `json:"bottom"`
 	HUD    bool `json:"hud"`
+	Boss   bool `json:"boss"`
 }
 
 const panelStorageKey = "ci-site-panels"
 
 func defaultPanels() panelState {
-	return panelState{Left: true, Right: true, Bottom: true, HUD: true}
+	return panelState{Left: true, Right: true, Bottom: true, HUD: true, Boss: true}
 }
 
 // parsePanels reads a stored state; a missing or partial value keeps the
@@ -28,6 +29,7 @@ func parsePanels(raw string) panelState {
 		Right  *bool `json:"right"`
 		Bottom *bool `json:"bottom"`
 		HUD    *bool `json:"hud"`
+		Boss   *bool `json:"boss"`
 	}
 	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
 		return state
@@ -43,6 +45,9 @@ func parsePanels(raw string) panelState {
 	}
 	if saved.HUD != nil {
 		state.HUD = *saved.HUD
+	}
+	if saved.Boss != nil {
+		state.Boss = *saved.Boss
 	}
 	return state
 }

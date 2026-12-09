@@ -1024,3 +1024,49 @@ Out: API, data, the other panels, and pinch zoom.
 ### Milestones
 
 - Free city rotation: implemented; in review.
+
+## CI-018 — Fold the boss banner
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Let the boss alert fold into a compact pill so it stops occupying the top
+centre, and remember the choice.
+
+### Scope
+
+In: the boss banner and pill in `web/game.go`, the panel state in
+`web/panels.go`, tests, and this record.
+
+Out: data, API, and the other panels.
+
+### Acceptance criteria
+
+1. Pressing the boss banner folds it into a compact pill with the boss name
+   and HP; pressing the pill restores the banner.
+2. The choice persists in `ci-site-panels` under `boss` across reloads;
+   older stored values without the key open the banner.
+3. The expanded banner and folded pill stay within 380 px at 1440, 1024 and
+   800 widths; the 1440×920 geometry is unchanged.
+4. Hiding the HUD hides both; the boss stays visible in the left row badge
+   and on the city.
+5. `make check`, `gofmt -l` and `go vet` pass in both modules; no API
+   change.
+6. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Foldable boss banner: implemented; in review.

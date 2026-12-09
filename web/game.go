@@ -48,6 +48,7 @@ type gameUI struct {
 	right    *core.Signal[bool]
 	bottom   *core.Signal[bool]
 	hud      *core.Signal[bool]
+	boss     *core.Signal[bool]
 	anim     *core.Signal[int]
 	rotation *core.Signal[float32]
 	clock    *core.Signal[int]
@@ -75,6 +76,7 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		right:      core.NewSignal(cx, saved.Right),
 		bottom:     core.NewSignal(cx, saved.Bottom),
 		hud:        core.NewSignal(cx, saved.HUD),
+		boss:       core.NewSignal(cx, saved.Boss),
 		anim:       core.NewSignal(cx, 0),
 		rotation:   core.NewSignal(cx, float32(0)),
 		clock:      core.NewSignal(cx, 0),
@@ -268,25 +270,32 @@ func (u *gameUI) spin() core.KeyframeAnimation {
 func (u *gameUI) toggleLeft() {
 	value := !u.left.Get()
 	u.left.Set(value)
-	storePanels(panelState{Left: value, Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get()})
+	storePanels(panelState{Left: value, Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleRight() {
 	value := !u.right.Get()
 	u.right.Set(value)
-	storePanels(panelState{Left: u.left.Get(), Right: value, Bottom: u.bottom.Get(), HUD: u.hud.Get()})
+	storePanels(panelState{Left: u.left.Get(), Right: value, Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleBottom() {
 	value := !u.bottom.Get()
 	u.bottom.Set(value)
-	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: value, HUD: u.hud.Get()})
+	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: value, HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleHUD() {
 	value := !u.hud.Get()
 	u.hud.Set(value)
-	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: value})
+	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: value, Boss: u.boss.Get()})
+}
+
+// toggleBoss folds the boss banner into a pill and back.
+func (u *gameUI) toggleBoss() {
+	value := !u.boss.Get()
+	u.boss.Set(value)
+	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: value})
 }
 
 func gameHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
@@ -434,28 +443,11 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 	if game.Boss != nil {
 		boss := game.Boss
 		hp, hint, fraction := bossState(game, time.Now())
-		children = append(children, core.View{Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(380), Direction: core.Column, Gap: 7,
-			Padding: core.Edges{Top: 10, Right: 14, Bottom: 11, Left: 14}, CornerRadius: 14,
-			Gradients:   []core.Gradient{core.LinearGradient(180, core.RGBA(0x400E0E, 0.95), core.RGBA(0x240A0A, 0.95))},
-			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.7), PointerEvents: core.PointerEventsOn,
-			Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)},
-				{Blur: 30, Color: core.RGBA(0xF85149, 0.18)}}},
-			Children: []core.Node{
-				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 12}, Children: []core.Node{
-					core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-						core.View{Style: core.Style{Padding: core.Edges{Top: 1, Right: 7, Bottom: 1, Left: 7}, CornerRadius: 6, Background: gRed},
-							Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LetterSpacing: 0.88, LineHeight: 15}}}},
-						core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 16, FontWeight: core.FontWeightBold, LineHeight: 20}},
-					}},
-					core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 17}},
-				}},
-				gradientBar(fraction, 10, gRed, gRedSoft, core.RGB(0x3D1D1D)),
-				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, Gap: 10}, Children: []core.Node{
-					core.Text{Content: fmt.Sprintf("盘踞在 %s / %s · main", boss.Repo, boss.Workflow),
-						Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
-					core.Text{Content: hint, Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
-				}},
-			}})
+		children = append(children, core.Show{
+			When: func() bool { return ui.boss.Get() },
+			Then: func(cx *core.Scope) core.Node { return bossBanner(ui, boss, hp, hint, fraction) },
+			Else: func(cx *core.Scope) core.Node { return bossPill(ui, boss, hp) },
+		})
 	} else if game.PeaceSince != nil {
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter,
 			AlignItems: core.AlignCenter, RowGap: 4, ColumnGap: 8, MaxWidth: core.Pct(100), Padding: core.Symmetric(5, 14),
@@ -469,6 +461,52 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 	}
 	return core.View{TestID: "game-title", Style: core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), Direction: core.Column,
 		AlignItems: core.AlignCenter, Gap: 10, TextAlign: core.TextAlignCenter}, Children: children}
+}
+
+// bossBanner is the expanded boss alert. Pressing it folds it into a pill.
+func bossBanner(ui *gameUI, boss *GameBoss, hp int, hint string, fraction float64) core.Node {
+	return core.View{TestID: "boss-banner", Role: core.RoleButton, Label: "收起 BOSS 信息",
+		OnPress: func(core.PressEvent) { ui.toggleBoss() },
+		Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(380), Direction: core.Column, Gap: 7,
+			Padding: core.Edges{Top: 10, Right: 14, Bottom: 11, Left: 14}, CornerRadius: 14,
+			Gradients:   []core.Gradient{core.LinearGradient(180, core.RGBA(0x400E0E, 0.95), core.RGBA(0x240A0A, 0.95))},
+			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.7), PointerEvents: core.PointerEventsOn,
+			Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)},
+				{Blur: 30, Color: core.RGBA(0xF85149, 0.18)}}},
+		Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter, Gap: 12}, Children: []core.Node{
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+					core.View{Style: core.Style{Padding: core.Edges{Top: 1, Right: 7, Bottom: 1, Left: 7}, CornerRadius: 6, Background: gRed},
+						Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LetterSpacing: 0.88, LineHeight: 15}}}},
+					core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 16, FontWeight: core.FontWeightBold, LineHeight: 20}},
+				}},
+				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
+					core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 17}},
+					chevron("up", 12, gRedPale),
+				}},
+			}},
+			gradientBar(fraction, 10, gRed, gRedSoft, core.RGB(0x3D1D1D)),
+			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, Gap: 10}, Children: []core.Node{
+				core.Text{Content: fmt.Sprintf("盘踞在 %s / %s · main", boss.Repo, boss.Workflow),
+					Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
+				core.Text{Content: hint, Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
+			}},
+		}}
+}
+
+// bossPill is the folded boss alert. Pressing it restores the banner.
+func bossPill(ui *gameUI, boss *GameBoss, hp int) core.Node {
+	return core.View{TestID: "boss-pill", Role: core.RoleButton, Label: "展开 BOSS 信息",
+		OnPress: func(core.PressEvent) { ui.toggleBoss() },
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(5, 12),
+			Background: core.RGBA(0x0D1117, 0.85), BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.6), CornerRadius: 999,
+			PointerEvents: core.PointerEventsOn}, Children: []core.Node{
+			core.View{Style: core.Style{Padding: core.Symmetric(1, 7), CornerRadius: 6, Background: gRed},
+				Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LetterSpacing: 0.88, LineHeight: 15}}}},
+			core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
+			core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 17}},
+			chevron("down", 12, gRedPale),
+		}}
 }
 
 func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node {
