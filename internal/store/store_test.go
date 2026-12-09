@@ -212,3 +212,258 @@ func TestWorkflowSyncState(t *testing.T) {
 		t.Errorf("JobsFetched = %v, %v", fetched, err)
 	}
 }
+
+func upsertTestRun(t *testing.T, st *Store, projectID int64, metric model.Metric) {
+	t.Helper()
+	if _, err := st.UpsertRun(context.Background(), projectID, []byte(`{}`), nil, metric); err != nil {
+		t.Fatalf("UpsertRun %d: %v", metric.RunID, err)
+	}
+}
+
+func completedRun(id, workflowID int64, conclusion string, created time.Time) model.Metric {
+	completed := created.Add(10 * time.Minute)
+	return model.Metric{RunID: id, WorkflowID: workflowID, Workflow: "CI", Status: "completed",
+		Conclusion: conclusion, CreatedAt: created, StartedAt: &created, CompletedAt: &completed, DurationSec: 600}
+}
+
+func TestJobCandidatesSkipUnfinishedRuns(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	upsertTestRun(t, st, project.ID, completedRun(1, 42, "success", day))
+	running := day.Add(time.Hour)
+	upsertTestRun(t, st, project.ID, model.Metric{RunID: 2, WorkflowID: 42, Workflow: "CI", Status: "in_progress", CreatedAt: running, StartedAt: &running})
+
+	candidates, err := st.JobCandidates(ctx, project.ID, 42, day.Add(-time.Hour), 10)
+	if err != nil || fmt.Sprint(candidates) != "[1]" {
+		t.Errorf("JobCandidates = %v, %v; want only the completed run [1]", candidates, err)
+	}
+}
+
+func TestJobCandidatesSampleTwoNewestPerDay(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	for id := int64(1); id <= 6; id++ {
+		upsertTestRun(t, st, project.ID, completedRun(id, 42, "success", day.Add(time.Duration(id)*time.Minute)))
+	}
+	var fetched []int64
+	for range 3 {
+		candidates, err := st.JobCandidates(ctx, project.ID, 42, day.Add(-time.Hour), 10)
+		if err != nil {
+			t.Fatalf("JobCandidates: %v", err)
+		}
+		for _, id := range candidates {
+			if err := st.SaveJobs(ctx, project.ID, id, 0, 0, nil, nil); err != nil {
+				t.Fatalf("SaveJobs: %v", err)
+			}
+			fetched = append(fetched, id)
+		}
+	}
+	if fmt.Sprint(fetched) != "[6 5]" {
+		t.Errorf("fetched = %v, want only the two newest runs [6 5]", fetched)
+	}
+}
+
+func TestJobCandidatesRereadReRunJobs(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	failed := completedRun(1, 42, "failure", day)
+	upsertTestRun(t, st, project.ID, failed)
+	jobEnd := day.Add(5 * time.Minute)
+	jobs := []model.Job{{JobID: 10, RunID: 1, WorkflowID: 42, Name: "build", Status: "completed", Conclusion: "failure", StartedAt: &day, CompletedAt: &jobEnd, DurationSec: 300}}
+	if err := st.SaveJobs(ctx, project.ID, 1, 1, 1, nil, jobs); err != nil {
+		t.Fatalf("SaveJobs: %v", err)
+	}
+	// Two newer runs of the same day take the two newest slots.
+	upsertTestRun(t, st, project.ID, completedRun(2, 42, "success", day.Add(time.Minute)))
+	upsertTestRun(t, st, project.ID, completedRun(3, 42, "success", day.Add(2*time.Minute)))
+
+	// "Re-run failed jobs" succeeds: GitHub keeps the run id and reports a new completion.
+	rerun := completedRun(1, 42, "success", day)
+	rerunEnd := day.Add(3 * time.Hour)
+	rerun.CompletedAt = &rerunEnd
+	upsertTestRun(t, st, project.ID, rerun)
+
+	candidates, err := st.JobCandidates(ctx, project.ID, 42, day.Add(-time.Hour), 10)
+	if err != nil {
+		t.Fatalf("JobCandidates: %v", err)
+	}
+	found := false
+	for _, id := range candidates {
+		found = found || id == 1
+	}
+	if !found {
+		t.Errorf("JobCandidates = %v, want the re-run 1 whose stored jobs belong to the failed attempt", candidates)
+	}
+}
+
+func TestMigrateConcurrently(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	if _, err := st.pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	errs := make(chan error, 4)
+	for range 4 {
+		go func() { errs <- st.Migrate(ctx) }()
+	}
+	for range 4 {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent Migrate: %v", err)
+		}
+	}
+}
+
+func TestLatestSyncsReportsTheProjectSync(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+
+	pass, _ := st.StartSyncRun(ctx, &project.ID, "project", "")
+	build, _ := st.StartSyncRun(ctx, &project.ID, "workflow", "build")
+	_ = st.FinishSyncRun(ctx, build, model.SyncResult{Status: "failed", Error: "boom"})
+	test, _ := st.StartSyncRun(ctx, &project.ID, "workflow", "test")
+	_ = st.FinishSyncRun(ctx, test, model.SyncResult{Status: "done"})
+	_ = st.FinishSyncRun(ctx, pass, model.SyncResult{Status: "done", Error: "build: boom"})
+	// The next pass has started and is still running.
+	_, _ = st.StartSyncRun(ctx, &project.ID, "project", "")
+	_, _ = st.StartSyncRun(ctx, &project.ID, "workflow", "build")
+
+	syncs, err := st.LatestSyncs(ctx)
+	if err != nil {
+		t.Fatalf("LatestSyncs: %v", err)
+	}
+	got := syncs[project.ID]
+	if got.ID != pass || got.Error != "build: boom" {
+		t.Errorf("last sync = %+v, want the finished project sync %d", got, pass)
+	}
+}
+
+func TestRunListsBreakTiesByRunID(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+	_ = st.UpsertWorkflow(ctx, project.ID, 2, "Test", "test.yml", true)
+
+	// One push starts both workflows in the same second.
+	base := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	const pairs = 50
+	for i := range pairs {
+		created := base.Add(time.Duration(i) * time.Minute)
+		upsertTestRun(t, st, project.ID, completedRun(int64(2*i+1), 1, "success", created))
+		upsertTestRun(t, st, project.ID, completedRun(int64(2*i+2), 2, "success", created))
+	}
+
+	// Pages are only disjoint when the order is total: newest first, then the higher run id.
+	all, err := st.ListRuns(ctx, project.ID, 2*pairs, 0)
+	if err != nil || len(all) != 2*pairs {
+		t.Fatalf("ListRuns = %d rows, %v", len(all), err)
+	}
+	for i := 1; i < len(all); i++ {
+		prev, cur := all[i-1], all[i]
+		if cur.CreatedAt.After(prev.CreatedAt) || (cur.CreatedAt.Equal(prev.CreatedAt) && cur.RunID > prev.RunID) {
+			t.Fatalf("run %d follows run %d; want created_at DESC, run_id DESC", cur.RunID, prev.RunID)
+		}
+	}
+	seen := map[int64]bool{}
+	const limit = 7
+	for offset := 0; offset < 2*pairs; offset += limit {
+		runs, err := st.ListRuns(ctx, project.ID, limit, offset)
+		if err != nil {
+			t.Fatalf("ListRuns: %v", err)
+		}
+		for _, run := range runs {
+			if seen[run.RunID] {
+				t.Errorf("run %d appears on two pages", run.RunID)
+			}
+			seen[run.RunID] = true
+		}
+	}
+	if len(seen) != 2*pairs {
+		t.Errorf("pages hold %d distinct runs, want %d", len(seen), 2*pairs)
+	}
+
+	newest := int64(2 * pairs)
+	last, err := st.LastRuns(ctx)
+	if err != nil || last[project.ID].RunID != newest {
+		t.Errorf("LastRuns = %d, %v; want the higher run id %d", last[project.ID].RunID, err, newest)
+	}
+	recent, err := st.ListRecentRuns(ctx, 1)
+	if err != nil || len(recent) != 1 || recent[0].RunID != newest {
+		t.Errorf("ListRecentRuns = %+v, %v; want run %d first", recent, err, newest)
+	}
+}
+
+func TestLastRunsBreakTiesByRunID(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+	_ = st.UpsertWorkflow(ctx, project.ID, 2, "Test", "test.yml", true)
+
+	created := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	// A re-created workflow run and its predecessor share a creation second; the higher id is the later one.
+	upsertTestRun(t, st, project.ID, completedRun(1, 1, "failure", created))
+	upsertTestRun(t, st, project.ID, completedRun(2, 1, "success", created))
+	last, err := st.LastRunsByWorkflow(ctx)
+	if err != nil || last[project.ID][1].RunID != 2 {
+		t.Errorf("LastRunsByWorkflow = %d, %v; want run 2", last[project.ID][1].RunID, err)
+	}
+	// Another workflow of the same push, started in the same second.
+	upsertTestRun(t, st, project.ID, completedRun(3, 2, "success", created))
+	byProject, err := st.LastRuns(ctx)
+	if err != nil || byProject[project.ID].RunID != 3 {
+		t.Errorf("LastRuns = %d, %v; want run 3", byProject[project.ID].RunID, err)
+	}
+
+	running := created.Add(time.Hour)
+	for _, id := range []int64{4, 5} {
+		upsertTestRun(t, st, project.ID, model.Metric{RunID: id, WorkflowID: id%2 + 1, Workflow: "CI", Status: "in_progress", CreatedAt: running, StartedAt: &running})
+	}
+	active, err := st.ListActiveRuns(ctx, created)
+	if err != nil || len(active) != 2 || active[0].RunID != 5 {
+		t.Errorf("ListActiveRuns = %+v, %v; want run 5 first", active, err)
+	}
+}
+
+func TestMigrationRereadsJobsReadMidRun(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	upsertTestRun(t, st, project.ID, completedRun(1, 42, "success", day))
+	upsertTestRun(t, st, project.ID, completedRun(2, 42, "success", day.Add(time.Minute)))
+	// Run 1's jobs were read while it was running, before the run's completion reset its fetch mark.
+	partial := []model.Job{{JobID: 10, RunID: 1, WorkflowID: 42, Name: "test (windows-latest)", Status: "in_progress", StartedAt: &day}}
+	_ = st.SaveJobs(ctx, project.ID, 1, 1, 0, nil, partial)
+	_ = st.SaveJobs(ctx, project.ID, 2, 0, 0, nil, nil)
+
+	if _, err := st.pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '0006_reread_partial_jobs.sql'`); err != nil {
+		t.Fatalf("forget migration: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	fetched, err := st.JobsFetched(ctx, project.ID, []int64{1, 2})
+	if err != nil || fetched[1] || !fetched[2] {
+		t.Errorf("JobsFetched = %v, %v; want only run 2 kept", fetched, err)
+	}
+	candidates, _ := st.JobCandidates(ctx, project.ID, 42, day.Add(-time.Hour), 10)
+	if fmt.Sprint(candidates) != "[1]" {
+		t.Errorf("JobCandidates = %v, want run 1 read again", candidates)
+	}
+}

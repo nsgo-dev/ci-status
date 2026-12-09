@@ -1751,8 +1751,25 @@ func TestTelemetryFinishesAfterTimeout(t *testing.T) {
 	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err == nil {
 		t.Fatal("discovery error = nil")
 	}
-	if got := fmt.Sprint(st.syncStatuses()); got != "[discovery:failed workflows:failed]" {
-		t.Errorf("sync rows = %s, want both finished as failed", got)
+	if got := fmt.Sprint(st.syncStatuses()); got != "[discovery:failed project:failed workflows:failed]" {
+		t.Errorf("sync rows = %s, want every row finished as failed", got)
+	}
+}
+
+func TestProjectSyncRowKeepsAnEarlierWorkflowFailure(t *testing.T) {
+	gh := &fakeGitHub{
+		pages:    map[int64][][]github.RunPayload{42: {pageRuns(1100, 10)}, 43: {pageRuns(2100, 10)}},
+		failPage: map[int64]int{43: 1},
+	}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow, checkWorkflow)
+
+	// Check syncs first and fails; Test syncs after it and succeeds.
+	if _, err := svc.SyncProject(context.Background(), project, 3); err == nil {
+		t.Fatal("sync error = nil, want the Check failure")
+	}
+	if got := fmt.Sprint(st.syncStatuses()); got != "[project:failed workflow:done workflow:failed]" {
+		t.Errorf("sync rows = %s, want a failed project row beside both workflow rows", got)
 	}
 }
 

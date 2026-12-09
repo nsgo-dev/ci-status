@@ -30,7 +30,7 @@ when a default branch stays red.
 | `ci_jobs` | sampled job names, conclusions, and durations per run |
 | `ci_logs` | raw GitHub API payload for each run (jobs for failed runs) |
 | `ci_metrics` | one derived row per run: status, conclusion, duration, and counters |
-| `sync_runs` | one row per pull attempt: pages, requests, rows seen/inserted/updated, duration |
+| `sync_runs` | one row per pull attempt (a `project` row for each project pass plus one per workflow): pages, requests, rows seen/inserted/updated, duration; a project's `last_sync` is its latest finished `project` row |
 
 ## Ingestion
 
@@ -54,7 +54,7 @@ Every sync tick discovers the configured org, keyed by GitHub's repository id so
   `last_synced_at` even when it fails, so one bad project cannot starve the
   others.
 
-Jobs are sampled separately so the page can show a run's parts without one request per run: each workflow contributes the two newest runs per day over the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT` per sync. A run's jobs are stored once and marked in `ci_metrics.jobs_fetched_at`; a re-run is read again. Once a run's jobs are stored, its start and duration are taken from its first job start, which leaves out the time it waited for a runner.
+Jobs are sampled separately so the page can show a run's parts without one request per run: each workflow contributes the two newest runs per day over the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT` per sync. A run is read only once it has completed, so its jobs are final. A run's jobs are stored once and marked in `ci_metrics.jobs_fetched_at`; a re-run is read again. Once a run's jobs are stored, its start and duration are taken from its first job start, which leaves out the time it waited for a runner.
 
 The observatory uses selected workflows only. Workflow-scoped paging also keeps the newest 1,000 runs of a CI workflow instead of sharing the repository-wide limit with triage and deployment workflows. The selection is stored in `project_workflows.selected`; update it there to add or remove a workflow. A selection changed there is kept when the workflows are read again.
 
