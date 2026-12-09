@@ -1163,3 +1163,50 @@ Out: the scene drawing, the HUD, the API and the drag rotation.
 ### Milestones
 
 - Entrance spin: implemented; in review.
+
+## CI-021 — Prepare the repository for open source
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+Publish the repository under the same Apache License 2.0 as NSGo, with the
+documents a contributor and a security reporter need.
+
+### Scope
+
+In: `LICENSE`, `NOTICE`, README license and contribution sections,
+`CONTRIBUTING.md`, `SECURITY.md`, `.editorconfig` and the GitHub issue and
+pull request templates.
+
+Out: module paths, CI workflows, repository visibility, and code behavior.
+
+### Acceptance criteria
+
+1. `LICENSE` is the Apache License 2.0 with the NSGo copyright, and GitHub
+   detects it as Apache-2.0.
+2. `NOTICE` names NSGo and its license; the README links the license,
+   contributing and security documents.
+3. A new contributor can set up, run the checks and open a pull request from
+   `CONTRIBUTING.md` without internal context.
+4. `SECURITY.md` sends reports to GitHub's private advisory form.
+5. No code, module path, workflow, secret or machine-specific path changes;
+   `git diff --check` passes.
+6. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014; this task changes
+  documents only.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- License and community files: implemented; in review.

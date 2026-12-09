@@ -105,7 +105,7 @@ heat grid. The page computes no statistics of its own; it renders this block.
 
 ## Frontend
 
-`web` is an NSGo app module. Its `go.mod` requires NSGo v0.5.0 and pins
+`web` is an NSGo app module. Its `go.mod` requires the NSGo module and pins
 `github.com/nsgo-dev/nsgo/cmd/nsgo` as a tool, so `go tool nsgo` builds the
 project's exact version without a global install. The app fetches the API
 from its own origin and refreshes every 30 seconds.
@@ -186,3 +186,14 @@ scope; the sample gives recent parts and a trend without one request per run.
 
 The token is read from the environment only. It is never written to the
 database, logs, or the page. PostgreSQL binds to `127.0.0.1` only.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities through
+[SECURITY.md](SECURITY.md), never in a public issue.
+
+## License
+
+[Apache License 2.0](LICENSE), following NSGo. The web build includes NSGo;
+see [NOTICE](NOTICE) and NSGo's own NOTICE for the third-party works it
+lists.
