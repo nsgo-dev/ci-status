@@ -49,9 +49,29 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
-// Migrate applies embedded migrations once each.
+// migrateLockClass and migrateLockID are the advisory lock key pair that serializes Migrate. The two-key form keeps it apart from the single-key project locks.
+const migrateLockClass, migrateLockID = 0x63690001, 1
+
+// Migrate applies embedded migrations once each. Concurrent callers, such as the server and the sync CLI starting together, take turns on an advisory lock.
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1, $2)`, migrateLockClass, migrateLockID); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, $2)`, migrateLockClass, migrateLockID); err != nil {
+			// A pooled connection must not keep the lock; closing it ends the session and releases it.
+			_ = conn.Conn().Close(unlockCtx)
+		}
+	}()
+
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version text PRIMARY KEY,
 		applied_at timestamptz NOT NULL DEFAULT now()
 	)`); err != nil {
@@ -72,7 +92,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	for _, name := range names {
 		var applied bool
-		if err := s.pool.QueryRow(ctx,
+		if err := conn.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, name,
 		).Scan(&applied); err != nil {
 			return fmt.Errorf("check migration %s: %w", name, err)
@@ -84,7 +104,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		tx, err := s.pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return err
 		}
@@ -410,26 +430,28 @@ func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, fai
 	return tx.Commit(ctx)
 }
 
-// JobCandidates returns runs that need job data: the two newest runs per day
-// and failed runs, newest first.
+// JobCandidates returns completed runs that need job data: the two newest runs per day, failed runs, and runs whose stored jobs belong to an earlier attempt, newest first.
 func (s *Store) JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error) {
+	// The rank covers every run of the day, fetched or not, so the slots stay with the two newest runs instead of moving down once those are fetched. A run still in progress keeps its slot but is read only once it completes, so its jobs are final.
 	rows, err := s.pool.Query(ctx,
 		`SELECT run_id FROM (
-		    SELECT m.run_id, m.run_created_at, m.conclusion,
+		    SELECT m.run_id, m.run_created_at, m.conclusion, m.status, m.jobs_fetched_at,
+		           -- jobs_total survives a new attempt resetting jobs_fetched_at, so it marks jobs read from an earlier attempt.
+		           (m.jobs_total IS NOT NULL) AS reread,
 		           row_number() OVER (
 		               PARTITION BY date_trunc('day', m.run_created_at)
-		               ORDER BY m.run_created_at DESC
+		               ORDER BY m.run_created_at DESC, m.run_id DESC
 		           ) AS day_rank
 		    FROM ci_metrics m
 		    WHERE m.project_id = $1 AND m.workflow_id = $2
-		      AND m.jobs_fetched_at IS NULL
 		      AND m.run_created_at >= $3
 		 ) ranked
-		 WHERE day_rank <= 2
-		    OR conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')
-		 ORDER BY (day_rank <= 2) DESC,
+		 WHERE jobs_fetched_at IS NULL AND status = 'completed'
+		   AND (day_rank <= 2 OR reread
+		        OR conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required'))
+		 ORDER BY (day_rank <= 2 OR reread) DESC,
 		          (conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')) DESC,
-		          run_created_at DESC
+		          run_created_at DESC, run_id DESC
 		 LIMIT $4`, projectID, workflowID, since, limit)
 	if err != nil {
 		return nil, err
@@ -541,7 +563,7 @@ func (s *Store) AllLatestJobs(ctx context.Context) (map[int64]map[int64][]model.
 		     JOIN project_workflows w ON w.project_id = m.project_id
 		          AND w.workflow_id = m.workflow_id AND w.selected
 		     WHERE m.status = 'completed' AND m.jobs_fetched_at IS NOT NULL
-		     ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC
+		     ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC, m.run_id DESC
 		 ) latest ON latest.project_id = j.project_id
 		          AND latest.workflow_id = j.workflow_id
 		          AND latest.run_id = j.run_id
@@ -830,7 +852,7 @@ func (s *Store) ListRuns(ctx context.Context, projectID int64, limit, offset int
 		 JOIN project_workflows w ON w.project_id = m.project_id
 		      AND w.workflow_id = m.workflow_id AND w.selected
 		 WHERE m.project_id = $1
-		 ORDER BY m.run_created_at DESC
+		 ORDER BY m.run_created_at DESC, m.run_id DESC
 		 LIMIT $2 OFFSET $3`, projectID, limit, offset)
 	if err != nil {
 		return nil, err
@@ -869,7 +891,7 @@ const runRowsSQL = `SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m
 func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, error) {
 	return s.queryRunRows(ctx, runRowsSQL+`
 	 WHERE m.status = 'completed'
-	 ORDER BY m.run_created_at DESC
+	 ORDER BY m.run_created_at DESC, m.run_id DESC
 	 LIMIT $1`, limit)
 }
 
@@ -877,7 +899,7 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 func (s *Store) ListActiveRuns(ctx context.Context, since time.Time) ([]model.RunRow, error) {
 	return s.queryRunRows(ctx, runRowsSQL+`
 	 WHERE m.status <> 'completed' AND m.run_created_at >= $1
-	 ORDER BY m.run_created_at DESC`, since)
+	 ORDER BY m.run_created_at DESC, m.run_id DESC`, since)
 }
 
 func (s *Store) queryRunRows(ctx context.Context, query string, args ...any) ([]model.RunRow, error) {
@@ -930,7 +952,7 @@ func (s *Store) ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, erro
 	return syncs, rows.Err()
 }
 
-// LatestSyncs returns the most recent sync per project.
+// LatestSyncs returns the most recent finished project sync per project: its "project" row carries the outcome of every workflow in the pass. A project without one, such as one synced only before those rows were written or still in its first pass, falls back to its most recent row of any kind.
 func (s *Store) LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT DISTINCT ON (s.project_id)
@@ -939,7 +961,8 @@ func (s *Store) LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error
 		        s.runs_seen, s.runs_inserted, s.runs_updated, s.duration_ms, s.error
 		 FROM sync_runs s LEFT JOIN projects p ON p.id = s.project_id
 		 WHERE s.project_id IS NOT NULL
-		 ORDER BY s.project_id, s.started_at DESC`)
+		 ORDER BY s.project_id, (s.kind = 'project' AND s.status <> 'running') DESC,
+		          s.started_at DESC, s.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -972,7 +995,7 @@ func (s *Store) LastRuns(ctx context.Context) (map[int64]model.RunRow, error) {
 		 JOIN projects p ON p.id = m.project_id
 		 JOIN project_workflows w ON w.project_id = m.project_id
 		      AND w.workflow_id = m.workflow_id AND w.selected
-		 ORDER BY m.project_id, m.run_created_at DESC`)
+		 ORDER BY m.project_id, m.run_created_at DESC, m.run_id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1003,7 +1026,7 @@ func (s *Store) LastRunsByWorkflow(ctx context.Context) (map[int64]map[int64]mod
 		 JOIN projects p ON p.id = m.project_id
 		 JOIN project_workflows w ON w.project_id = m.project_id
 		      AND w.workflow_id = m.workflow_id AND w.selected
-		 ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC`)
+		 ORDER BY m.project_id, m.workflow_id, m.run_created_at DESC, m.run_id DESC`)
 	if err != nil {
 		return nil, err
 	}

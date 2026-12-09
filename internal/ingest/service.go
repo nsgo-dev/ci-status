@@ -285,11 +285,11 @@ func (s *Service) SyncProject(ctx context.Context, project model.Project, maxPag
 	return s.syncProject(ctx, project, maxPages, true)
 }
 
-func (s *Service) syncProject(ctx context.Context, project model.Project, maxPages int, sampleJobs bool) (model.SyncResult, error) {
+func (s *Service) syncProject(ctx context.Context, project model.Project, maxPages int, sampleJobs bool) (result model.SyncResult, err error) {
 	if maxPages <= 0 {
 		maxPages = s.opt.MaxPages
 	}
-	result := model.SyncResult{ProjectFullName: project.FullName, Status: "done"}
+	result = model.SyncResult{ProjectFullName: project.FullName, Status: "done"}
 
 	acquired, release, err := s.st.AcquireProjectLock(ctx, project.ID)
 	if err != nil {
@@ -303,6 +303,19 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 		return result, nil
 	}
 	defer release()
+
+	// One "project" row records the outcome of the whole pass, so a failed workflow is not hidden by the one synced after it.
+	if syncID, startErr := s.st.StartSyncRun(ctx, &project.ID, "project", ""); startErr != nil {
+		s.opt.Logf("start project telemetry %s: %v", project.FullName, startErr)
+	} else {
+		defer func() {
+			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := s.st.FinishSyncRun(finishCtx, syncID, result); err != nil {
+				s.opt.Logf("finish project telemetry %d: %v", syncID, err)
+			}
+		}()
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, s.opt.ProjectTimeout)
 	defer cancel()
