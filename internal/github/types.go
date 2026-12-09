@@ -17,6 +17,9 @@ type Repo struct {
 
 // RepoInfo is the repository fields ingestion needs.
 type RepoInfo struct {
+	ID            int64  `json:"id"`
+	FullName      string `json:"full_name"`
+	Archived      bool   `json:"archived"`
 	DefaultBranch string `json:"default_branch"`
 }
 

@@ -5,6 +5,7 @@ package ingest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"path"
 	"sort"
@@ -186,6 +187,13 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	result.Requests = result.Pages
 	result.RunsSeen = len(repos)
 
+	// GitHub matches the org name in any letter case; store its own spelling so a differently typed login does not create a second org and move every project onto it.
+	for _, repo := range repos {
+		if owner, _, ok := strings.Cut(repo.FullName, "/"); ok && strings.EqualFold(owner, login) {
+			login = owner
+			break
+		}
+	}
 	orgID, err := s.st.UpsertOrg(ctx, login)
 	if err != nil {
 		result.Status = "failed"
@@ -200,6 +208,58 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 		}
 	}
 	return len(repos), nil
+}
+
+// ResolveProject looks up an owner/repo name on GitHub and stores the repository under GitHub's spelling, id and archived state, so a name typed in another letter case finds the existing project instead of creating a duplicate, and an archived repository stays archived. A malformed name is rejected before anything is stored.
+func (s *Service) ResolveProject(ctx context.Context, fullName string) (model.Project, error) {
+	owner, repo, ok := splitProjectName(fullName)
+	if !ok {
+		return model.Project{}, fmt.Errorf("invalid project %q; want owner/repo", fullName)
+	}
+	info, err := s.gh.GetRepo(ctx, owner, repo)
+	if err != nil {
+		s.noteErr(nil, err)
+		return model.Project{}, fmt.Errorf("look up %s: %w", fullName, err)
+	}
+	canonical := info.FullName
+	if canonical == "" {
+		canonical = owner + "/" + repo
+	}
+	owner, _, ok = splitProjectName(canonical)
+	if !ok {
+		return model.Project{}, fmt.Errorf("github returned invalid repository name %q for %s", canonical, fullName)
+	}
+	orgID, err := s.st.UpsertOrg(ctx, owner)
+	if err != nil {
+		return model.Project{}, err
+	}
+	project, err := s.st.UpsertProject(ctx, orgID, info.ID, canonical, info.Archived)
+	if err != nil {
+		return model.Project{}, err
+	}
+	project.OrgLogin = owner
+	return project, nil
+}
+
+// splitProjectName splits owner/repo, accepting only the characters GitHub allows in account and repository names.
+func splitProjectName(fullName string) (owner, repo string, ok bool) {
+	owner, repo, ok = strings.Cut(fullName, "/")
+	if !ok || !validNamePart(owner) || !validNamePart(repo) || repo == "." || repo == ".." {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func validNamePart(part string) bool {
+	if part == "" {
+		return false
+	}
+	for _, r := range part {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 // MaxProjectsPerTick is the most projects one RunOnce call syncs: the regular round robin plus the first-sync slots.
