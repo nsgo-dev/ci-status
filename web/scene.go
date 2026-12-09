@@ -39,9 +39,11 @@ type cityHit struct {
 }
 
 type cityScene struct {
-	mu      sync.Mutex
-	hits    []cityHit
-	effects []cityEffect
+	mu       sync.Mutex
+	hits     []cityHit
+	effects  []cityEffect
+	bossKey  string
+	bossSeen float32
 }
 
 const (
@@ -94,7 +96,8 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 		Draw: func(d *core.Drawing, size core.Size) {
 			game := gameData(ui)
 			effects := scene.effectsSnapshot()
-			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(), effects, embedded, ui.hud.Get())
+			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(),
+				bossScaleFor(scene, game, ui.anim.Get()), effects, embedded, ui.hud.Get())
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -158,7 +161,7 @@ func cityViewport(w, h float32, embedded, hud bool) (x, y, vw, vh float32) {
 	return 20 + sideL + 14, 135, w - 40 - sideL - sideR - 28, h - 315 - 40
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, effects []cityEffect, embedded, hud bool) []cityHit {
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud bool) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -229,14 +232,24 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 			tags = append(tags, cityTag{x: tagPoint(p, 0, 6.62, 0), kind: tagHQ, name: game.Org})
 		case item.building != nil:
 			b := item.building
+			bossHere := game.Boss != nil && matchesBoss(game.Boss, b.repo)
+			pose := bossPoseOf(*b, t)
+			bugDepth := pose.x*p.cosAz + pose.z*p.sinAz
+			if bossHere && bugDepth < b.depth {
+				drawBoss(d, p, pose, t, reduced, bossScale)
+			}
 			drawBuilding(d, p, *b, game, selected == b.repo.ID, t, reduced)
+			if bossHere && bugDepth >= b.depth {
+				drawBoss(d, p, pose, t, reduced, bossScale)
+			}
+			if bossHere {
+				drawBossBeam(d, p, *b, t, reduced)
+				bossHP, _, _ := bossState(game, time.Now())
+				tags = append(tags, cityTag{x: tagPoint(p, pose.x, pose.y+2.2*bossScale, pose.z),
+					kind: tagBoss, name: game.Boss.Name, hp: bossHP})
+			}
 			tags = append(tags, cityTag{x: tagPoint(p, b.bx, b.height+1.92, b.bz), kind: tagRepo, repo: b.repo, name: b.repo.Name, level: b.floors})
 			hits = append(hits, buildingHit(p, *b))
-			if game.Boss != nil && matchesBoss(game.Boss, b.repo) {
-				drawBoss(d, p, *b, game.Boss, t, reduced)
-				bossHP, _, _ := bossState(game, time.Now())
-				tags = append(tags, cityTag{x: tagPoint(p, b.bx, 0.22+b.height+4.2, b.bz), kind: tagBoss, name: game.Boss.Name, hp: bossHP})
-			}
 		case item.worker != nil:
 			drawWorker(d, p, *item.worker, t, reduced)
 		}
@@ -1093,86 +1106,276 @@ func drawWorker(d *core.Drawing, p iso, w workerSpot, t float32, reduced bool) {
 
 /* ---------- BOSS ---------- */
 
-func drawBoss(d *core.Drawing, p iso, b cityBuilding, boss *GameBoss, t float32, reduced bool) {
-	base := float32(0.22)
-	ang := 0.55 + float32(math.Sin(float64(t*0.42)))*1.1
-	cx, cy := p.point(b.bx+float32(math.Cos(float64(ang)))*2.4, base+0.6,
-		b.bz+float32(math.Sin(float64(ang)))*2.4)
+// bossScaleFor grows a new boss from a point to its full size in 0.6 s.
+func bossScaleFor(scene *cityScene, game Game, anim int) float32 {
+	if game.Boss == nil {
+		scene.bossKey = ""
+		return 1.15
+	}
+	key := game.Boss.Repo + "/" + game.Boss.Workflow
+	t := float32(anim) / sceneFPS
+	if scene.bossKey != key {
+		scene.bossKey = key
+		scene.bossSeen = t
+	}
+	e := (t - scene.bossSeen) / 0.6
+	if e < 0 {
+		e = 0
+	}
+	if e > 1 {
+		e = 1
+	}
+	scale := 1.15 * (1 - (1-e)*(1-e)*(1-e))
+	if scale < 0.01 {
+		scale = 0.01
+	}
+	return scale
+}
+
+// bossPose puts the bug on its 2.4-unit orbit around the site. It faces the
+// direction it walks and bobs with the design's seven-cycle rhythm.
+type bossPose struct {
+	x, y, z, yaw float32
+}
+
+func bossPoseOf(b cityBuilding, t float32) bossPose {
+	ang := 0.8 + t*0.42
+	return bossPose{
+		x:   b.bx + float32(math.Cos(float64(ang)))*2.4,
+		z:   b.bz + float32(math.Sin(float64(ang)))*2.4,
+		y:   0.22 + float32(math.Abs(math.Sin(float64(t*7))))*0.05,
+		yaw: -ang,
+	}
+}
+
+func (p bossPose) world(lx, ly, lz float32) (x, y, z float32) {
+	c, s := float32(math.Cos(float64(p.yaw))), float32(math.Sin(float64(p.yaw)))
+	return p.x + lx*c + lz*s, p.y + ly, p.z - lx*s + lz*c
+}
+
+func drawBossBeam(d *core.Drawing, p iso, b cityBuilding, t float32, reduced bool) {
 	topX, topY := p.point(b.bx, 8.2, b.bz)
-	botX, botY := p.point(b.bx, base+0.5, b.bz)
+	botX, botY := p.point(b.bx, 0.5, b.bz)
 	halfTop := 0.8 * isoA * p.s
 	halfBot := 1.6 * isoA * p.s
-	beamAlpha := float32(0.22)
+	alpha := float32(0.22)
 	if !reduced {
-		beamAlpha += 0.06 * float32(math.Sin(float64(t*4)))
+		alpha += 0.06 * float32(math.Sin(float64(t*4)))
 	}
-	beam := core.RGBA(0xF85149, beamAlpha)
 	poly(d, [][2]float32{
 		{topX - halfTop, topY}, {topX + halfTop, topY}, {botX + halfBot, botY}, {botX - halfBot, botY},
-	}, beam)
+	}, core.RGBA(0xF85149, alpha))
+}
 
-	r := p.s * 1.35
-	drawGlow(d, cx, cy, r*2.4, core.RGB(0xF85149), 0.28)
-	// Legs.
-	d.SetStrokeColor(core.RGB(0x5C0E10))
-	d.SetLineWidth(2.4)
-	for i := -1; i <= 1; i++ {
-		off := float32(i) * r * 0.32
-		wiggle := float32(0)
-		if !reduced {
-			wiggle = float32(math.Sin(float64(t*12+float32(i)*2.1))) * r * 0.08
-		}
-		d.BeginPath()
-		d.MoveTo(cx-r*0.42, cy-off*0.3)
-		d.LineTo(cx-r*0.95+wiggle, cy+off+r*0.12)
-		d.LineTo(cx-r*0.8, cy+off+r*0.5)
-		d.MoveTo(cx+r*0.42, cy-off*0.3)
-		d.LineTo(cx+r*0.95-wiggle, cy+off+r*0.12)
-		d.LineTo(cx+r*0.8, cy+off+r*0.5)
-		d.Stroke()
+// drawBoss paints the boss bug from the design's model: a red shell with a
+// seam and five spots, a dark head with eyes, two antennae and six walking
+// legs, all on the site's orbit.
+func drawBoss(d *core.Drawing, p iso, pose bossPose, t float32, reduced bool, scale float32) {
+	cosY, sinY := float32(math.Cos(float64(pose.yaw))), float32(math.Sin(float64(pose.yaw)))
+	camX, camY, camZ := p.cosAz*isoC, float32(isoE), p.sinAz*isoC
+	lightX, lightY, lightZ := float32(0.44), float32(0.82), float32(0.36)
+	rot := func(lx, ly, lz float32) (float32, float32, float32) {
+		return lx*cosY + lz*sinY, ly, -lx*sinY + lz*cosY
 	}
-	// Shell.
-	d.SetFillColor(core.RGB(0xB62324))
+	point3 := func(lx, ly, lz float32) (float32, float32, float32) {
+		wx, wy, wz := rot(lx, ly, lz)
+		sx, sy := p.point(pose.x+wx, pose.y+wy, pose.z+wz)
+		return sx, sy, (pose.x+wx)*p.cosAz + (pose.z+wz)*p.sinAz
+	}
+
+	// Ground shadow.
+	sx, sy := p.point(pose.x, 0.24, pose.z)
+	d.SetFillColor(core.RGBA(0x010409, 0.32))
 	d.BeginPath()
-	d.Ellipse(cx, cy-r*0.12, r*0.8, r*0.52)
+	d.Ellipse(sx, sy, 1.3*scale*isoA*p.s, 1.3*scale*isoB*p.s)
 	d.Fill()
-	d.SetFillColor(core.RGB(0xDA3633))
+
+	// Six legs, the far side darker, stepping with the design's rhythm.
+	camLocalX := isoC * (p.cosAz*cosY - p.sinAz*sinY)
+	for side := float32(-1); side <= 1; side += 2 {
+		for k := 0; k < 3; k++ {
+			z0 := []float32{-0.5, 0.05, 0.6}[k] * scale
+			swing, lift := float32(0), float32(0)
+			if !reduced {
+				s := float32(math.Sin(float64(t*12 + float32(k)*2.1)))
+				swing = s * 0.12 * scale
+				if s > 0 {
+					lift = s * 0.05 * scale
+				}
+			}
+			hx, hy, _ := point3(side*0.62*scale, 0.55*scale, z0)
+			kx, ky, _ := point3(side*1.02*scale, 0.28*scale, z0+swing*0.6)
+			fx, fy, _ := point3(side*1.16*scale, 0.02*scale+lift, z0+swing)
+			col := shade(core.RGB(0x5C0E10), 0.7)
+			if side*camLocalX > 0 {
+				col = core.RGB(0x5C0E10)
+			}
+			d.SetStrokeColor(col)
+			d.SetLineWidth(3.4)
+			d.BeginPath()
+			d.MoveTo(hx, hy)
+			d.LineTo(kx, ky)
+			d.Stroke()
+			d.SetLineWidth(2.6)
+			d.BeginPath()
+			d.MoveTo(kx, ky)
+			d.LineTo(fx, fy)
+			d.Stroke()
+			d.SetFillColor(col)
+			d.BeginPath()
+			d.Arc(fx, fy, 1.4, 0, 6.2832, false)
+			d.Fill()
+		}
+	}
+
+	headFront := func() bool {
+		wx, wy, wz := rot(0, 0, 1)
+		return wx*camX+wy*camY+wz*camZ > 0
+	}()
+	if !headFront {
+		drawBossHead(d, p, pose, scale, t, reduced, false)
+	}
+
+	// Shell: visible quads of the scaled sphere, far to near.
+	rx, ry, rz := 0.78*scale, 0.5*scale, 1.05*scale
+	cy := 0.62 * scale
+	type shellQuad struct {
+		pts   [4][2]float32
+		depth float32
+		col   core.Color
+	}
+	quads := make([]shellQuad, 0, 84)
+	const latN, lonN = 6, 14
+	for i := 0; i < latN; i++ {
+		lat0 := -math.Pi/2 + math.Pi*float64(i)/latN
+		lat1 := -math.Pi/2 + math.Pi*float64(i+1)/latN
+		midLat := (lat0 + lat1) / 2
+		for j := 0; j < lonN; j++ {
+			lon0 := 2 * math.Pi * float64(j) / lonN
+			lon1 := 2 * math.Pi * float64(j+1) / lonN
+			midLon := (lon0 + lon1) / 2
+			nx := math.Cos(midLat) * math.Cos(midLon) / 0.78
+			ny := math.Sin(midLat) / 0.5
+			nz := math.Cos(midLat) * math.Sin(midLon) / 1.05
+			norm := math.Sqrt(nx*nx + ny*ny + nz*nz)
+			if norm == 0 {
+				continue
+			}
+			wnx, wny, wnz := rot(float32(nx/norm), float32(ny/norm), float32(nz/norm))
+			if wnx*camX+wny*camY+wnz*camZ <= 0 {
+				continue
+			}
+			corner := func(lat, lon float64) ([2]float32, float32) {
+				lx := rx * float32(math.Cos(lat)*math.Cos(lon))
+				ly := cy + ry*float32(math.Sin(lat))
+				lz := rz * float32(math.Cos(lat)*math.Sin(lon))
+				sx, sy, depth := point3(lx, ly, lz)
+				return [2]float32{sx, sy}, depth
+			}
+			c00, d00 := corner(lat0, lon0)
+			c10, d10 := corner(lat0, lon1)
+			c11, d11 := corner(lat1, lon1)
+			c01, d01 := corner(lat1, lon0)
+			lit := wnx*lightX + wny*lightY + wnz*lightZ
+			if lit < 0 {
+				lit = 0
+			}
+			quads = append(quads, shellQuad{
+				pts:   [4][2]float32{c00, c10, c11, c01},
+				depth: (d00 + d10 + d11 + d01) / 4,
+				col:   shade(core.RGB(0xDA3633), 0.65+0.55*lit),
+			})
+		}
+	}
+	sort.SliceStable(quads, func(i, j int) bool { return quads[i].depth < quads[j].depth })
+	for _, q := range quads {
+		poly(d, [][2]float32{q.pts[0], q.pts[1], q.pts[2], q.pts[3]}, q.col)
+	}
+
+	// Seam along the shell's spine.
+	d.SetStrokeColor(core.RGB(0x5C0E10))
+	d.SetLineWidth(2.2)
 	d.BeginPath()
-	d.Ellipse(cx-r*0.06, cy-r*0.28, r*0.62, r*0.36)
-	d.Fill()
-	d.SetFillColor(core.RGB(0x5C0E10))
-	d.FillRect(cx-r*0.02, cy-r*0.62, r*0.05, r*0.5)
-	// Spots.
-	for _, spot := range [][2]float32{{0.32, -0.18}, {-0.34, -0.14}, {0.1, 0.12}, {-0.12, -0.42}} {
+	for k := 0; k <= 8; k++ {
+		lz := (-0.85 + 1.7*float64(k)/8) * float64(scale)
+		ly := cy + ry*float32(math.Sqrt(math.Max(0, 1-(lz/float64(rz))*(lz/float64(rz)))))
+		sx, sy, _ := point3(0, ly+0.015*scale, float32(lz))
+		if k == 0 {
+			d.MoveTo(sx, sy)
+		} else {
+			d.LineTo(sx, sy)
+		}
+	}
+	d.Stroke()
+
+	// Five shell spots.
+	for _, spot := range [][2]float32{{0.35, -0.3}, {-0.35, -0.3}, {0.32, 0.3}, {-0.32, 0.3}, {0, -0.7}} {
+		lx, lz := spot[0]*scale, spot[1]*scale
+		q := 1 - (lx/rx)*(lx/rx) - (lz/rz)*(lz/rz)
+		if q < 0 {
+			continue
+		}
+		ly := cy + ry*float32(math.Sqrt(float64(q))) + 0.02*scale
+		sx, sy, _ := point3(lx, ly, lz)
 		d.SetFillColor(core.RGB(0x2D0A0B))
 		d.BeginPath()
-		d.Arc(cx+spot[0]*r, cy+spot[1]*r, r*0.1, 0, 6.2832, false)
+		d.Ellipse(sx, sy, 0.16*scale*p.s, 0.12*scale*p.s)
 		d.Fill()
 	}
-	// Head, eyes, antennae.
-	headX, headY := cx+r*0.55, cy-r*0.05
+
+	if headFront {
+		drawBossHead(d, p, pose, scale, t, reduced, true)
+	}
+}
+
+// drawBossHead paints the head, and its eyes and antennae when the head
+// faces the camera.
+func drawBossHead(d *core.Drawing, p iso, pose bossPose, scale, t float32, reduced, face bool) {
+	hx, hy, _ := func() (float32, float32, float32) {
+		wx, wy, wz := pose.world(0, 0.62*scale, 1.0*scale)
+		sx, sy := p.point(wx, wy, wz)
+		return sx, sy, 0
+	}()
+	r := 0.44 * scale * p.s
+	d.SetFillColor(core.RGB(0x7A1114))
+	d.BeginPath()
+	d.Arc(hx, hy, r, 0, 6.2832, false)
+	d.Fill()
 	d.SetFillColor(core.RGB(0x8E1519))
 	d.BeginPath()
-	d.Arc(headX, headY, r*0.34, 0, 6.2832, false)
+	d.Arc(hx-r*0.1, hy-r*0.1, r*0.78, 0, 6.2832, false)
 	d.Fill()
+	if !face {
+		return
+	}
 	for _, side := range []float32{-1, 1} {
+		wx, wy, wz := pose.world(side*0.2*scale, 0.8*scale, 1.3*scale)
+		ex, ey := p.point(wx, wy, wz)
 		d.SetFillColor(core.RGB(0xFFE0DC))
 		d.BeginPath()
-		d.Arc(headX+r*0.1, headY+side*r*0.14, r*0.11, 0, 6.2832, false)
+		d.Arc(ex, ey, 0.14*scale*p.s, 0, 6.2832, false)
 		d.Fill()
+		pxw, pyw, pzw := pose.world(side*0.21*scale, 0.82*scale, 1.43*scale)
+		sx, sy := p.point(pxw, pyw, pzw)
 		d.SetFillColor(core.RGB(0x0D1117))
 		d.BeginPath()
-		d.Arc(headX+r*0.14, headY+side*r*0.14, r*0.05, 0, 6.2832, false)
+		d.Arc(sx, sy, 0.07*scale*p.s, 0, 6.2832, false)
 		d.Fill()
+		// Antenna.
+		bxw, byw, bzw := pose.world(side*0.55*scale, 0.98*scale, 1.12*scale)
+		tipX := side*1.05*scale + 0.04*scale*float32(math.Sin(float64(t*3+side)))
+		txw, tyw, tzw := pose.world(tipX, 1.35*scale, 1.4*scale)
+		ax, ay := p.point(bxw, byw, bzw)
+		cx, cy := p.point(txw, tyw, tzw)
 		d.SetStrokeColor(core.RGB(0x5C0E10))
-		d.SetLineWidth(2)
+		d.SetLineWidth(2.2)
 		d.BeginPath()
-		d.MoveTo(headX-r*0.05, headY+side*r*0.16)
-		d.LineTo(headX+r*0.15, headY+side*r*0.6)
+		d.MoveTo(ax, ay)
+		d.LineTo(cx, cy)
 		d.Stroke()
 		d.SetFillColor(core.RGB(0xFF7B72))
 		d.BeginPath()
-		d.Arc(headX+r*0.15, headY+side*r*0.6, r*0.05, 0, 6.2832, false)
+		d.Arc(cx, cy, 0.07*scale*p.s, 0, 6.2832, false)
 		d.Fill()
 	}
 }

@@ -182,3 +182,27 @@ func TestSiteDepthFollowsRotation(t *testing.T) {
 		t.Fatalf("at 225 degrees a=%g b=%g, want a in front of b", a, b)
 	}
 }
+
+func TestBossPoseFollowsTheDesignOrbit(t *testing.T) {
+	b := cityBuilding{bx: 2, bz: -3}
+	pose := bossPoseOf(b, 0)
+	wantX := float32(2) + 2.4*float32(math.Cos(0.8))
+	wantZ := float32(-3) + 2.4*float32(math.Sin(0.8))
+	if math.Abs(float64(pose.x-wantX)) > 1e-4 || math.Abs(float64(pose.z-wantZ)) > 1e-4 {
+		t.Fatalf("pose = (%g,%g), want (%g,%g)", pose.x, pose.z, wantX, wantZ)
+	}
+	if math.Abs(float64(pose.yaw+0.8)) > 1e-4 {
+		t.Fatalf("yaw = %g, want %g", pose.yaw, -0.8)
+	}
+}
+
+func TestBossScaleGrowsFromAPoint(t *testing.T) {
+	scene := &cityScene{}
+	game := Game{Boss: &GameBoss{Repo: "repo", Workflow: "CI"}}
+	if got := bossScaleFor(scene, game, 0); got > 0.02 {
+		t.Fatalf("first frame scale = %g, want about 0.01", got)
+	}
+	if got := bossScaleFor(scene, game, sceneFPS); math.Abs(float64(got-1.15)) > 1e-4 {
+		t.Fatalf("after a second scale = %g, want 1.15", got)
+	}
+}
