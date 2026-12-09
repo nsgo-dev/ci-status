@@ -1118,3 +1118,48 @@ Out: boss data, the banner, the API and the other scene objects.
 ### Milestones
 
 - Design boss bug: implemented; in review.
+
+## CI-020 — Spin the city in on entry
+
+- Status: In Progress
+- Risk: Low
+- Owner: Bob
+- Created: 2026-12-09
+
+### Goal
+
+On the first snapshot, turn the city one full turn from the design angle,
+fast to slow, and settle at 45° as the entrance animation.
+
+### Scope
+
+In: the first-snapshot hook, the rotation tick and the intro easing in
+`web/game.go`, a test, and this record.
+
+Out: the scene drawing, the HUD, the API and the drag rotation.
+
+### Acceptance criteria
+
+1. The first snapshot starts a 2.6 s entrance from one full turn back to
+   the design angle, easing out to rest.
+2. The entrance runs once per load; later snapshots do not restart it, and
+   a drag cancels it.
+3. Reduced motion shows the city at rest without the entrance.
+4. The city ends at the 45° design angle; the 1440×920 geometry is
+   unchanged.
+5. `make check`, `gofmt -l` and `go vet` pass in both modules; no API
+   change.
+6. No tokens, connection strings or local absolute paths in the diff,
+   commits or pull request text.
+
+### Environment
+
+- Eva status: Environment Ready, inherited from CI-014.
+
+### Rounds
+
+- Not started.
+
+### Milestones
+
+- Entrance spin: implemented; in review.
