@@ -59,11 +59,18 @@ type Server struct {
 	st     Store
 	webDir string
 	now    func() time.Time
+	org    string
 }
 
 // New returns a server for the given store and web build directory.
 func New(st Store, webDir string) *Server {
 	return &Server{st: st, webDir: webDir, now: time.Now}
+}
+
+// WithOrg sets the org the observatory and game report; without it the first stored project's org is used.
+func (s *Server) WithOrg(org string) *Server {
+	s.org = org
+	return s
 }
 
 // Handler returns the HTTP routes.

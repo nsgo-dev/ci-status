@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -608,6 +609,35 @@ func TestObservatoryAggregates(t *testing.T) {
 	}
 	if len(response.Ledger) < 3 {
 		t.Errorf("ledger = %+v", response.Ledger)
+	}
+}
+
+func TestObservatoryPulseSeesRunsCreatedBeforeOneDayWindow(t *testing.T) {
+	now := time.Now()
+	started := now.Add(-25 * time.Hour)
+	completed := now.Add(-22 * time.Hour)
+	store := &fakeStore{
+		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo"}},
+		rows: []model.MetricRow{{ProjectID: 1, WorkflowID: 42, Workflow: "Test", Conclusion: "success", Status: "completed",
+			DurationSec: 3 * 3600, CreatedAt: started, StartedAt: &started, CompletedAt: &completed}},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	average := func(days string) float64 {
+		var response struct {
+			Readouts struct {
+				Average float64 `json:"average_concurrency"`
+			} `json:"readouts"`
+		}
+		if code := getJSON(t, server, "/api/observatory?days="+days, &response); code != http.StatusOK {
+			t.Fatalf("status = %d", code)
+		}
+		return response.Readouts.Average
+	}
+	one, seven := average("1"), average("7")
+	if one <= 0 || math.Abs(one-seven) > 0.001 {
+		t.Errorf("average concurrency days=1 %.4f, days=7 %.4f", one, seven)
 	}
 }
 

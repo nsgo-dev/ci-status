@@ -218,7 +218,7 @@ type gameCandidate struct {
 
 // buildGame derives the single-screen game view from completed runs in order,
 // the runs in progress and the most recent completed runs.
-func buildGame(now time.Time, days int, projects []model.Project, all []model.MetricRow,
+func buildGame(now time.Time, days int, org string, projects []model.Project, all []model.MetricRow,
 	active []model.RunRow, recent []model.RunRow) observatoryGame {
 	projectByID := map[int64]model.Project{}
 	for _, project := range projects {
@@ -379,9 +379,7 @@ func buildGame(now time.Time, days int, projects []model.Project, all []model.Me
 		Kills:         ledger.kills,
 		Heat:          buildHeat(now, all),
 	}
-	if len(projects) > 0 {
-		game.Org = projects[0].OrgLogin
-	}
+	game.Org = org
 	game.Initials = initials(game.Org)
 	if ledger.boss == nil {
 		since := ledger.lastKill

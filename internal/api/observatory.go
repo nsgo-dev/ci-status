@@ -31,6 +31,9 @@ type observatoryEntry struct {
 	SuccessRate    *float64 `json:"success_rate"`
 	ShareHours     float64  `json:"share_hours"`
 	ShareRuns      *float64 `json:"share_runs"`
+
+	// agg is the aggregation behind a repo or flow entry; it is not serialized.
+	agg *aggregation
 }
 
 type laneRun struct {
@@ -109,11 +112,25 @@ type aggregation struct {
 	other      int
 }
 
+// pulseLookback is how long before the 24h pulse window a run may have been created and still overlap it.
+const pulseLookback = 24 * time.Hour
+
+// maxLaneRuns caps the runs drawn per pulse lane.
+const maxLaneRuns = 60
+
+// minPeakFinding is the smallest peak concurrency worth a peak-to-average finding.
+const minPeakFinding = 3
+
 func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 	days := queryInt(r, "days", 7, 1, 30)
 	now := s.now()
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
-	rows, err := s.st.ListMetricRows(r.Context(), nil, since)
+	// The pulse also needs runs created before a short window that still overlap its 24 hours.
+	rowsSince := since
+	if early := now.Add(-24*time.Hour - pulseLookback); early.Before(rowsSince) {
+		rowsSince = early
+	}
+	rows, err := s.st.ListMetricRows(r.Context(), nil, rowsSince)
 	if err != nil {
 		s.serverError(w, "observatory metric rows", err)
 		return
@@ -143,21 +160,29 @@ func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "observatory active runs", err)
 		return
 	}
-	response := buildObservatory(now, days, projects, rows, jobs, recent, all, active)
+	response := buildObservatory(now, days, s.org, projects, rows, jobs, recent, all, active)
 	writeJSON(w, http.StatusOK, response)
 }
 
-func buildObservatory(now time.Time, days int, projects []model.Project, rows []model.MetricRow,
+// buildObservatory aggregates rows created inside the window; rows created earlier only feed the 24h pulse and peak.
+func buildObservatory(now time.Time, days int, org string, projects []model.Project, rows []model.MetricRow,
 	jobs []model.JobPlatformRow, recent []model.RunRow, all []model.MetricRow,
 	activeRuns []model.RunRow) observatory {
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
+	org = observatoryOrg(org, projects)
+	windowRows := make([]model.MetricRow, 0, len(rows))
+	for _, row := range rows {
+		if !row.CreatedAt.Before(since) {
+			windowRows = append(windowRows, row)
+		}
+	}
 
 	repoAggs := map[int64]*aggregation{}
 	flowAggs := map[string]*aggregation{}
 	active := map[int64]bool{}
 	var totalSeconds int64
 	totalRuns := 0
-	for _, row := range rows {
+	for _, row := range windowRows {
 		if row.Status != "completed" {
 			continue
 		}
@@ -200,37 +225,35 @@ func buildObservatory(now time.Time, days int, projects []model.Project, rows []
 
 	totalHours := float64(totalSeconds) / 3600
 	hoursPerDay := totalHours / float64(days)
-	pulse := buildPulse(rows, flowAggs, now, days)
-	average24 := 0.0
-	for _, point := range pulse.Points {
-		average24 += point
-	}
-	if len(pulse.Points) > 0 {
-		average24 /= float64(len(pulse.Points))
-	}
-	peak24 := int(math.Round(pulse.Max))
+	pulse, average24 := buildPulse(rows, flowAggs, now, days)
+	peak24 := peakConcurrency(rows, now.Add(-24*time.Hour), now)
 
 	repos := make([]observatoryEntry, 0, len(repoAggs))
 	for _, agg := range repoAggs {
 		repos = append(repos, entryFromAgg(agg, days, totalHours, totalRuns))
 	}
 	flows := make([]observatoryEntry, 0, len(flowAggs))
+	idCount := map[string]int{}
 	for _, agg := range flowAggs {
-		flows = append(flows, entryFromAgg(agg, days, totalHours, totalRuns))
+		entry := entryFromAgg(agg, days, totalHours, totalRuns)
+		idCount[entry.ID]++
+		flows = append(flows, entry)
+	}
+	// Workflows sharing a name inside one repository get the workflow ID appended so entry IDs stay unique.
+	for i := range flows {
+		if idCount[flows[i].ID] > 1 {
+			flows[i].ID += fmt.Sprintf("#%d", flows[i].agg.workflowID)
+		}
 	}
 	sortEntries(repos)
 	sortEntries(flows)
 
-	platforms := platformEntries(jobs, days, totalHours)
+	platforms := platformEntries(jobs, days)
 	ledger := append(append(append([]observatoryEntry{}, repos...), flows...), platforms...)
 	sortEntries(ledger)
 
 	whatIf := buildWhatIf(flows, hoursPerDay)
-	findings := buildFindings(repoAggs, flowAggs, flows, rows, now, days, peak24, average24)
-	org := ""
-	if len(projects) > 0 {
-		org = projects[0].OrgLogin
-	}
+	findings := buildFindings(repos, flowAggs, flows, windowRows, now, days, peak24, average24)
 
 	return observatory{
 		WindowDays:  days,
@@ -250,11 +273,19 @@ func buildObservatory(now time.Time, days int, projects []model.Project, rows []
 		Findings: findings,
 		WhatIf:   whatIf,
 		Ledger:   ledger,
-		Game:     buildGame(now, days, projects, all, activeRuns, recent),
+		Game:     buildGame(now, days, org, projects, all, activeRuns, recent),
 		Notes: "窗口内 run 时长来自已同步的 GitHub Actions 运行；" +
 			"job 平台占比由 job 名称与 runner 名称推断，未标注平台的 job 归入 Linux；" +
 			"TA 与排序基于已完成 run。已读取 job 的 run 时长从首个 job 开始计、不含排队，其余 run 从 run 开始计、含排队；artifact 存储与日志流量未计入。",
 	}
+}
+
+// observatoryOrg returns the configured org, or the first project's org when none is configured.
+func observatoryOrg(org string, projects []model.Project) string {
+	if org == "" && len(projects) > 0 {
+		return projects[0].OrgLogin
+	}
+	return org
 }
 
 func entryFromAgg(agg *aggregation, days int, totalHours float64, totalRuns int) observatoryEntry {
@@ -284,14 +315,18 @@ func entryFromAgg(agg *aggregation, days int, totalHours float64, totalRuns int)
 	return observatoryEntry{
 		ID: id, Kind: kind, Name: name, Project: agg.project,
 		RunsPerDay: float64(agg.runs) / float64(days), HoursPerDay: hours,
-		AverageMinutes: avg, SuccessRate: rate, ShareHours: shareHours, ShareRuns: &shareRuns,
+		AverageMinutes: avg, SuccessRate: rate, ShareHours: shareHours, ShareRuns: &shareRuns, agg: agg,
 	}
 }
 
-func platformEntries(jobs []model.JobPlatformRow, days int, totalHours float64) []observatoryEntry {
+// platformEntries splits sampled job time by platform; shares are of the sampled job time, not of all run time.
+func platformEntries(jobs []model.JobPlatformRow, days int) []observatoryEntry {
 	hours := map[string]float64{}
+	totalHours := 0.0
 	for _, job := range jobs {
-		hours[platformOf(job.Name, job.RunnerName)] += float64(job.DurationSec) / 3600
+		value := float64(job.DurationSec) / 3600
+		hours[platformOf(job.Name, job.RunnerName)] += value
+		totalHours += value
 	}
 	entries := make([]observatoryEntry, 0, len(hours))
 	for name, value := range hours {
@@ -301,7 +336,7 @@ func platformEntries(jobs []model.JobPlatformRow, days int, totalHours float64) 
 			share = value / totalHours * 100
 		}
 		entries = append(entries, observatoryEntry{
-			ID: "plat:" + name, Kind: "plat", Name: name, Sub: "job 时长",
+			ID: "plat:" + name, Kind: "plat", Name: name, Sub: "抽样 job 时长",
 			HoursPerDay: hoursPerDay, ShareHours: share,
 		})
 	}
@@ -337,7 +372,10 @@ func sortEntries(entries []observatoryEntry) {
 		if entries[i].HoursPerDay != entries[j].HoursPerDay {
 			return entries[i].HoursPerDay > entries[j].HoursPerDay
 		}
-		return entries[i].Name < entries[j].Name
+		if entries[i].Name != entries[j].Name {
+			return entries[i].Name < entries[j].Name
+		}
+		return entries[i].ID < entries[j].ID
 	})
 }
 
@@ -357,6 +395,20 @@ func shortRepo(fullName string) string {
 	return fullName
 }
 
+// runSpan returns when a run occupied runners: completed runs end at completion, in-progress runs are still running at now.
+func runSpan(row model.MetricRow, now time.Time) (time.Time, time.Time, bool) {
+	if row.StartedAt == nil {
+		return time.Time{}, time.Time{}, false
+	}
+	switch {
+	case row.Status == "completed" && row.CompletedAt != nil:
+		return *row.StartedAt, *row.CompletedAt, true
+	case row.Status == "in_progress":
+		return *row.StartedAt, now, true
+	}
+	return time.Time{}, time.Time{}, false
+}
+
 func peakConcurrency(rows []model.MetricRow, since, until time.Time) int {
 	type event struct {
 		at    time.Time
@@ -364,10 +416,10 @@ func peakConcurrency(rows []model.MetricRow, since, until time.Time) int {
 	}
 	var events []event
 	for _, row := range rows {
-		if row.Status != "completed" || row.StartedAt == nil || row.CompletedAt == nil {
+		start, end, ok := runSpan(row, until)
+		if !ok {
 			continue
 		}
-		start, end := *row.StartedAt, *row.CompletedAt
 		if start.Before(since) {
 			start = since
 		}
@@ -395,16 +447,17 @@ func peakConcurrency(rows []model.MetricRow, since, until time.Time) int {
 	return peak
 }
 
-func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now time.Time, days int) observatoryPulse {
+// buildPulse returns the 24h pulse and the unrounded average concurrency over those 24 hours.
+func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now time.Time, days int) (observatoryPulse, float64) {
 	const buckets = 144
 	start := now.Add(-24 * time.Hour)
 	bucketSeconds := 24 * 3600.0 / buckets
 	active := make([]float64, buckets)
 	for _, row := range rows {
-		if row.Status != "completed" || row.StartedAt == nil || row.CompletedAt == nil {
+		s, e, ok := runSpan(row, now)
+		if !ok {
 			continue
 		}
-		s, e := *row.StartedAt, *row.CompletedAt
 		if s.Before(start) {
 			s = start
 		}
@@ -433,7 +486,9 @@ func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now ti
 	}
 	points := make([]float64, buckets)
 	maxPoint := 0.0
+	activeSeconds := 0.0
 	for i := range active {
+		activeSeconds += active[i]
 		points[i] = math.Round(active[i]/bucketSeconds*10) / 10
 		if points[i] > maxPoint {
 			maxPoint = points[i]
@@ -444,7 +499,15 @@ func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now ti
 	for _, agg := range flowAggs {
 		flowList = append(flowList, agg)
 	}
-	sort.Slice(flowList, func(i, j int) bool { return flowList[i].seconds > flowList[j].seconds })
+	sort.Slice(flowList, func(i, j int) bool {
+		if flowList[i].seconds != flowList[j].seconds {
+			return flowList[i].seconds > flowList[j].seconds
+		}
+		if flowList[i].projectID != flowList[j].projectID {
+			return flowList[i].projectID < flowList[j].projectID
+		}
+		return flowList[i].workflowID < flowList[j].workflowID
+	})
 	lanes := make([]observatoryLane, 0, 4)
 	for _, agg := range flowList {
 		if len(lanes) >= 4 {
@@ -469,14 +532,11 @@ func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now ti
 				Conclusion: row.Conclusion,
 			})
 		}
-		if len(runs) > 60 {
-			step := len(runs) / 60
-			var sampled []laneRun
-			for i := 0; i < len(runs); i += step {
-				sampled = append(sampled, runs[i])
-				if len(sampled) >= 60 {
-					break
-				}
+		if len(runs) > maxLaneRuns {
+			// Spread the samples from the oldest to the newest run so the lane covers the whole day.
+			sampled := make([]laneRun, maxLaneRuns)
+			for i := range sampled {
+				sampled[i] = runs[i*(len(runs)-1)/(maxLaneRuns-1)]
 			}
 			runs = sampled
 		}
@@ -486,7 +546,7 @@ func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now ti
 			Fail: agg.success == 0 && agg.failure > 0, Runs: runs,
 		})
 	}
-	return observatoryPulse{Points: points, Max: maxPoint, Lanes: lanes}
+	return observatoryPulse{Points: points, Max: maxPoint, Lanes: lanes}, activeSeconds / (24 * 3600)
 }
 
 func buildWhatIf(flows []observatoryEntry, hoursPerDay float64) observatoryWhatIf {
@@ -507,7 +567,7 @@ func buildWhatIf(flows []observatoryEntry, hoursPerDay float64) observatoryWhatI
 	return observatoryWhatIf{TotalHoursPerDay: hoursPerDay, Levers: levers}
 }
 
-func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggregation,
+func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 	flows []observatoryEntry, rows []model.MetricRow, now time.Time, days int,
 	peak int, average float64) []observatoryFinding {
 	var findings []observatoryFinding
@@ -531,7 +591,8 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 		})
 	}
 
-	for _, agg := range flowAggs {
+	for _, flow := range flows {
+		agg := flow.agg
 		if agg.success == 0 && agg.failure > 0 && agg.runs >= 3 {
 			findings = append(findings, observatoryFinding{
 				Severity: "crit",
@@ -539,13 +600,14 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 				Body: fmt.Sprintf("%s：%d 次失败、%d 次取消、0 次成功。",
 					agg.project, agg.failure, agg.cancelled),
 				Evidence: fmt.Sprintf("0 / %d", agg.failure), EvidenceCaption: "成功 / 失败",
-				Check: "→ 先查失败原因：配置、权限还是代码", Target: "flow:" + agg.fullName + "/" + agg.workflow,
+				Check: "→ 先查失败原因：配置、权限还是代码", Target: flow.ID,
 			})
 			break
 		}
 	}
 
-	if len(flows) >= 3 {
+	// With three or fewer workflows the top three are everything, so concentration says nothing.
+	if len(flows) > 3 {
 		sum := flows[0].HoursPerDay + flows[1].HoursPerDay + flows[2].HoursPerDay
 		total := float64(totalSeconds) / 3600 / float64(days)
 		if total > 0 {
@@ -589,20 +651,7 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 		if len(findings) >= 5 || flow.HoursPerDay <= 0 {
 			continue
 		}
-		key := strings.TrimPrefix(flow.ID, "flow:")
-		if index := strings.LastIndex(key, "/"); index >= 0 {
-			// ID is project/workflow; flowAggs keys are internal. Skip lookup by ID.
-			_ = index
-		}
-		// Match by name and project instead, since flowAggs keys are numeric.
-		var aggKey string
-		for candidateKey, agg := range flowAggs {
-			if agg.workflow == flow.Name && agg.project == flow.Project {
-				aggKey = candidateKey
-				break
-			}
-		}
-		daysMap := perFlowDays[aggKey]
+		daysMap := perFlowDays[fmt.Sprintf("%d/%d", flow.agg.projectID, flow.agg.workflowID)]
 		recentSeconds, recentRuns, earlySeconds, earlyRuns := int64(0), 0, int64(0), 0
 		today := now.UTC()
 		for date, value := range daysMap {
@@ -635,18 +684,19 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 		}
 	}
 
-	if average > 0 && float64(peak)/average >= 2.5 {
+	if average > 0 && peak >= minPeakFinding && float64(peak)/average >= 2.5 && len(repos) > 0 {
 		findings = append(findings, observatoryFinding{
 			Severity: "med",
 			Title:    "峰值并发显著高于平均",
 			Body: fmt.Sprintf("平均并发约 %.1f，峰值 %d（%.1f 倍）。按均值估容量会在高峰排队。",
 				average, peak, float64(peak)/average),
 			Evidence: fmt.Sprintf("%d", peak), EvidenceCaption: "峰值并发",
-			Check: "→ 查峰值时刻的触发来源是否扎堆", Target: "repo:" + firstRepoID(repoAggs),
+			Check: "→ 查峰值时刻的触发来源是否扎堆", Target: repos[0].ID,
 		})
 	}
 
-	for _, agg := range flowAggs {
+	for _, flow := range flows {
+		agg := flow.agg
 		if agg.runs >= 10 && float64(agg.cancelled)/float64(agg.runs) >= 0.4 {
 			findings = append(findings, observatoryFinding{
 				Severity:        "low",
@@ -655,7 +705,7 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 				Evidence:        fmt.Sprintf("%.0f%%", float64(agg.cancelled)/float64(agg.runs)*100),
 				EvidenceCaption: "取消占比",
 				Check:           "→ 查 concurrency 设置与触发频率",
-				Target:          "flow:" + agg.fullName + "/" + agg.workflow,
+				Target:          flow.ID,
 			})
 			break
 		}
@@ -667,11 +717,4 @@ func buildFindings(repoAggs map[int64]*aggregation, flowAggs map[string]*aggrega
 		findings = findings[:6]
 	}
 	return findings
-}
-
-func firstRepoID(repoAggs map[int64]*aggregation) string {
-	for _, agg := range repoAggs {
-		return agg.fullName
-	}
-	return ""
 }
