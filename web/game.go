@@ -38,23 +38,30 @@ var (
 const (
 	sceneFPS   = 33
 	sceneFrame = time.Second / sceneFPS
+
+	// The city spins in on the first snapshot: one turn, fast to rest.
+	introSeconds = 2.6
+	introFrom    = -2 * math.Pi
 )
 
 type gameUI struct {
-	cx       *core.Scope
-	state    *core.Signal[viewState]
-	selected *core.Signal[string]
-	left     *core.Signal[bool]
-	right    *core.Signal[bool]
-	bottom   *core.Signal[bool]
-	hud      *core.Signal[bool]
-	boss     *core.Signal[bool]
-	anim     *core.Signal[int]
-	rotation *core.Signal[float32]
-	clock    *core.Signal[int]
-	panStart float32
-	fling    float32
-	toasts   toastQueue
+	cx          *core.Scope
+	state       *core.Signal[viewState]
+	selected    *core.Signal[string]
+	left        *core.Signal[bool]
+	right       *core.Signal[bool]
+	bottom      *core.Signal[bool]
+	hud         *core.Signal[bool]
+	boss        *core.Signal[bool]
+	anim        *core.Signal[int]
+	rotation    *core.Signal[float32]
+	clock       *core.Signal[int]
+	panStart    float32
+	fling       float32
+	introActive bool
+	introStart  bool
+	introTime   float32
+	toasts      toastQueue
 
 	toastRev   *core.Signal[int]
 	scene      *cityScene
@@ -118,7 +125,14 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 		}
 		if !ui.Reduce() {
 			ui.anim.Set(ui.anim.Get() + 1)
-			if ui.fling != 0 {
+			if ui.introActive {
+				ui.introTime += 1 / float32(sceneFPS)
+				ui.rotation.Set(introAngle(ui.introTime))
+				if ui.introTime >= introSeconds {
+					ui.introActive = false
+					ui.rotation.Set(0)
+				}
+			} else if ui.fling != 0 {
 				ui.rotation.Set(ui.rotation.Get() + ui.fling/float32(sceneFPS))
 				ui.fling *= 0.92
 				if math.Abs(float64(ui.fling)) < 0.01 {
@@ -171,6 +185,7 @@ func (u *gameUI) absorb(snapshot Snapshot) {
 	u.doneQuests = quests
 	if !u.seeded {
 		u.seeded = true
+		u.beginIntro()
 		return
 	}
 	if u.scene != nil && !u.Reduce() {
@@ -193,11 +208,39 @@ func (u *gameUI) absorb(snapshot Snapshot) {
 // Reduce reports the platform's reduced-motion setting.
 func (u *gameUI) Reduce() bool { return uikit.ReduceMotion(u.cx) }
 
+// beginIntro starts the one-turn entrance on the first snapshot.
+func (u *gameUI) beginIntro() {
+	if u.introStart {
+		return
+	}
+	u.introStart = true
+	if u.Reduce() {
+		return
+	}
+	u.introActive = true
+	u.introTime = 0
+	u.rotation.Set(float32(introFrom))
+}
+
+// introAngle eases the entrance from one full turn back to the design angle.
+func introAngle(elapsed float32) float32 {
+	e := elapsed / introSeconds
+	if e < 0 {
+		e = 0
+	}
+	if e > 1 {
+		e = 1
+	}
+	eased := 1 - (1-e)*(1-e)*(1-e)
+	return float32(introFrom * (1 - eased))
+}
+
 // rotate turns the city with a horizontal drag and lets it coast after a
 // fling. A vertical drag stays with the page.
 func (u *gameUI) rotate(event core.PanEvent) {
 	switch event.Phase {
 	case core.GestureBegan:
+		u.introActive = false
 		u.panStart = u.rotation.Get()
 		u.fling = 0
 	case core.GestureChanged:
