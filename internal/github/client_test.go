@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -207,7 +208,7 @@ func TestListJobsKeepsRawPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListJobs error = %v", err)
 	}
-	if jobs.TotalCount != 2 || len(jobs.Jobs) != 2 {
+	if jobs.TotalCount != 2 || len(jobs.Jobs) != 2 || jobs.Requests != 1 {
 		t.Errorf("jobs = %+v", jobs)
 	}
 	raw, err := jobs.RawJSON()
@@ -256,5 +257,111 @@ func TestGetRepoAndListWorkflows(t *testing.T) {
 	}
 	if len(workflows) != 2 || workflows[0].ID != 42 || workflows[1].Path != ".github/workflows/check.yml" {
 		t.Errorf("workflows = %+v", workflows)
+	}
+}
+
+func TestSecondaryRateLimitIsRateLimited(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "4800")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`)
+	}))
+	defer server.Close()
+
+	client := New("token")
+	client.baseURL = server.URL
+	client.backoff = time.Millisecond
+
+	_, err := client.ListWorkflows(context.Background(), "owner", "repo")
+	if !IsRateLimited(err) {
+		t.Errorf("IsRateLimited(%v) = false, want true", err)
+	}
+}
+
+func TestRateLimitedResponseIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"message":"slow down"}`)
+	}))
+	defer server.Close()
+
+	client := New("token")
+	client.baseURL = server.URL
+	client.backoff = time.Millisecond
+
+	if _, err := client.ListWorkflows(context.Background(), "owner", "repo"); !IsRateLimited(err) {
+		t.Fatalf("error = %v, want rate limited", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls = %d, want 1: a rate-limited request must wait for Retry-After, not be retried", calls.Load())
+	}
+}
+
+func TestRateLimitRetryAfter(t *testing.T) {
+	reset := time.Now().Add(10 * time.Minute).Unix()
+	for _, tc := range []struct {
+		name    string
+		status  int
+		headers map[string]string
+		min     time.Duration
+		max     time.Duration
+	}{
+		{"retry-after", http.StatusTooManyRequests, map[string]string{"Retry-After": "30"}, 30 * time.Second, 30 * time.Second},
+		{"reset", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(reset)}, 9 * time.Minute, 10 * time.Minute},
+		{"secondary without header", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "10"}, time.Minute, time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for key, value := range tc.headers {
+					w.Header().Set(key, value)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"message":"You have exceeded a secondary rate limit"}`)
+			}))
+			defer server.Close()
+			client := New("token")
+			client.baseURL = server.URL
+
+			_, err := client.GetRun(context.Background(), "owner", "repo", 1)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || !apiErr.RateLimited {
+				t.Fatalf("error = %v, want rate limited", err)
+			}
+			if apiErr.RetryAfter < tc.min || apiErr.RetryAfter > tc.max {
+				t.Errorf("RetryAfter = %v, want between %v and %v", apiErr.RetryAfter, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+func TestGetRunAndRepoRunsByStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/actions/runs/11":
+			w.Write(runRaw(11))
+		case "/repos/owner/repo/actions/runs":
+			if r.URL.Query().Get("status") != "in_progress" {
+				t.Errorf("status = %q", r.URL.Query().Get("status"))
+			}
+			fmt.Fprintf(w, `{"total_count": 1, "workflow_runs": [%s]}`, runRaw(12))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := New("token")
+	client.baseURL = server.URL
+
+	run, err := client.GetRun(context.Background(), "owner", "repo", 11)
+	if err != nil || run.ID != 11 || len(run.Raw) == 0 {
+		t.Fatalf("GetRun = %+v, %v", run, err)
+	}
+	page, err := client.ListRepoRuns(context.Background(), "owner", "repo", ListRunsOptions{Page: 1, Status: "in_progress"})
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].ID != 12 {
+		t.Fatalf("ListRepoRuns = %+v, %v", page, err)
 	}
 }

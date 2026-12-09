@@ -253,7 +253,7 @@ func buildObservatory(now time.Time, days int, projects []model.Project, rows []
 		Game:     buildGame(now, days, projects, all, activeRuns, recent),
 		Notes: "窗口内 run 时长来自已同步的 GitHub Actions 运行；" +
 			"job 平台占比由 job 名称与 runner 名称推断，未标注平台的 job 归入 Linux；" +
-			"TA 与排序基于已完成 run。排队时间、artifact 存储与日志流量未计入。",
+			"TA 与排序基于已完成 run。已读取 job 的 run 时长从首个 job 开始计、不含排队，其余 run 从 run 开始计、含排队；artifact 存储与日志流量未计入。",
 	}
 }
 

@@ -54,8 +54,10 @@ type responseMeta struct {
 type APIError struct {
 	Status  int
 	Message string
-	// RateLimited is set for 429, and for 403 with no requests remaining.
+	// RateLimited is set for 429, for 403 with no requests remaining, and for GitHub's secondary rate limits.
 	RateLimited bool
+	// RetryAfter is how long GitHub asks clients to wait before the next request; set when RateLimited.
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -130,10 +132,34 @@ func (c *HTTPClient) ListWorkflowRuns(ctx context.Context, owner, repo string, w
 	return c.listRuns(ctx, path, opts)
 }
 
+// ListRepoRuns returns one page of runs across all workflows of a repository, newest first.
+func (c *HTTPClient) ListRepoRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error) {
+	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/actions/runs"
+	return c.listRuns(ctx, path, opts)
+}
+
+// GetRun returns one workflow run.
+func (c *HTTPClient) GetRun(ctx context.Context, owner, repo string, runID int64) (*RunPayload, error) {
+	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d", url.PathEscape(owner), url.PathEscape(repo), runID)
+	var raw json.RawMessage
+	if _, err := c.doJSON(ctx, path, nil, "", &raw); err != nil {
+		return nil, err
+	}
+	var run RunPayload
+	if err := json.Unmarshal(raw, &run); err != nil {
+		return nil, fmt.Errorf("decode workflow run: %w", err)
+	}
+	run.Raw = raw
+	return &run, nil
+}
+
 func (c *HTTPClient) listRuns(ctx context.Context, path string, opts ListRunsOptions) (*RunsPage, error) {
 	q := url.Values{
 		"per_page": {strconv.Itoa(perPage)},
 		"page":     {strconv.Itoa(opts.Page)},
+	}
+	if opts.Status != "" {
+		q.Set("status", opts.Status)
 	}
 	var payload struct {
 		TotalCount   int               `json:"total_count"`
@@ -180,6 +206,7 @@ func (c *HTTPClient) ListJobs(ctx context.Context, owner, repo string, runID int
 		if _, err := c.doJSON(ctx, path, q, "", &batch); err != nil {
 			return nil, err
 		}
+		jobs.Requests++
 		if page == 1 {
 			jobs.TotalCount = batch.TotalCount
 		}
@@ -265,9 +292,13 @@ func (c *HTTPClient) doJSON(ctx context.Context, path string, q url.Values, etag
 		}
 
 		apiErr := parseAPIError(resp.StatusCode, body)
-		apiErr.RateLimited = resp.StatusCode == http.StatusTooManyRequests ||
-			(resp.StatusCode == http.StatusForbidden && meta.Remaining != nil && *meta.Remaining == 0)
-		if apiErr.RateLimited || resp.StatusCode >= http.StatusInternalServerError {
+		if isRateLimit(resp, meta.Remaining, apiErr.Message) {
+			// GitHub asks clients to stop until the limit resets; an immediate retry only extends a secondary limit.
+			apiErr.RateLimited = true
+			apiErr.RetryAfter = retryAfter(resp.Header, meta.Remaining, time.Now())
+			return meta, apiErr
+		}
+		if resp.StatusCode >= http.StatusInternalServerError {
 			lastErr = apiErr
 			continue
 		}
@@ -277,6 +308,35 @@ func (c *HTTPClient) doJSON(ctx context.Context, path string, q url.Values, etag
 		lastErr = errors.New("github request failed")
 	}
 	return responseMeta{}, lastErr
+}
+
+// isRateLimit reports a primary limit (429, or 403 with no requests remaining) or a secondary limit (403 with Retry-After or GitHub's secondary rate limit message, sent while requests remain).
+func isRateLimit(resp *http.Response, remaining *int, message string) bool {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return true
+	case http.StatusForbidden:
+		return (remaining != nil && *remaining == 0) ||
+			resp.Header.Get("Retry-After") != "" ||
+			strings.Contains(strings.ToLower(message), "secondary rate limit")
+	}
+	return false
+}
+
+// retryAfter reads Retry-After, then X-RateLimit-Reset when no requests remain, and otherwise waits the one minute GitHub recommends for secondary limits.
+func retryAfter(header http.Header, remaining *int, now time.Time) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(header.Get("Retry-After"))); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if remaining != nil && *remaining == 0 {
+		if reset, err := strconv.ParseInt(strings.TrimSpace(header.Get("X-RateLimit-Reset")), 10, 64); err == nil {
+			if wait := time.Unix(reset, 0).Sub(now); wait > 0 {
+				return wait
+			}
+			return 0
+		}
+	}
+	return time.Minute
 }
 
 func parseAPIError(status int, body []byte) *APIError {

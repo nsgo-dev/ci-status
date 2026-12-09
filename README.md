@@ -34,7 +34,7 @@ when a default branch stays red.
 
 ## Ingestion
 
-Every sync tick discovers the configured org, then syncs a bounded set of enabled projects, least recently synced first. Already-synced projects always keep their `SYNC_PROJECT_LIMIT` round-robin slots. Projects that have never been synced get up to three times `SYNC_PROJECT_LIMIT` extra slots per tick, plus any round-robin slots left unused, so a fresh deployment or a newly discovered repository is synced in the tick it appears rather than waiting its turn. A first sync in the scheduler fetches runs only and leaves job samples to the project's next sync, which keeps the burst cheap. A sync that GitHub rate-limits keeps the project's place in the queue, so it is retried next tick. Each project sync:
+Every sync tick discovers the configured org, keyed by GitHub's repository id so a renamed repository stays one project, then syncs a bounded set of enabled projects, least recently synced first. Already-synced projects always keep their `SYNC_PROJECT_LIMIT` round-robin slots. Projects that have never been synced get up to three times `SYNC_PROJECT_LIMIT` extra slots per tick, plus any round-robin slots left unused, so a fresh deployment or a newly discovered repository is synced in the tick it appears rather than waiting its turn. A first sync in the scheduler fetches runs only and leaves job samples to the project's next sync, which keeps the burst cheap. A sync that GitHub rate-limits, primary or secondary limit, keeps the project's place in the queue, so it is retried next tick; no request is sent until GitHub's `Retry-After` or rate-limit reset has passed. Each project sync:
 
 - takes a PostgreSQL advisory lock, so the server and the CLI cannot sync the
   same project at the same time;
@@ -43,10 +43,9 @@ Every sync tick discovers the configured org, then syncs a bounded set of enable
   `check.yml`, `build.yml`, `lint.yml`) or by a name word (`ci`, `test`,
   `tests`, `check`, `build`, `lint`, `verify`); a project with no match
   selects none and the page says so;
-- syncs each selected workflow through its own runs endpoint, with its own
-  ETag and watermark;
-- pages through runs until a short page, a page entirely older than the
-  workflow watermark, or the page budget (default 3 pages per tick);
+- syncs each selected workflow through its own runs endpoint, with its own ETag and watermark, least recently synced workflow first;
+- pages through runs until a short page, a page that reaches the workflow watermark, the newest 1,000 runs, or the page budget (default 3 pages per project per tick, shared by its workflows; a `304 Not Modified` costs nothing);
+- re-reads stored runs that were still queued or running once newer runs have pushed them past the pages it reads, and stores the repository's running runs, so long-queued runs and re-runs get their final status;
 - upserts each run into `ci_logs` and `ci_metrics` under
   `(project_id, run_id)`, so repeated syncs do not duplicate rows;
 - fetches jobs only for failed runs, capped per sync, to keep request counts
@@ -55,24 +54,11 @@ Every sync tick discovers the configured org, then syncs a bounded set of enable
   `last_synced_at` even when it fails, so one bad project cannot starve the
   others.
 
-Jobs are sampled separately so the page can show a run's parts without one
-request per run: each workflow contributes the two newest runs per day over
-the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT`
-per sync. A run's jobs are stored once and marked in
-`ci_metrics.jobs_fetched_at`.
+Jobs are sampled separately so the page can show a run's parts without one request per run: each workflow contributes the two newest runs per day over the sample window (14 days) and failed runs, capped by `JOBS_PER_PROJECT` per sync. A run's jobs are stored once and marked in `ci_metrics.jobs_fetched_at`; a re-run is read again. Once a run's jobs are stored, its start and duration are taken from its first job start, which leaves out the time it waited for a runner.
 
-The observatory uses selected workflows only. Workflow-scoped paging also
-keeps the newest 1,000 runs of a CI workflow instead of sharing the
-repository-wide limit with triage and deployment workflows. The selection is
-stored in `project_workflows.selected`; update it there to add or remove a
-workflow.
+The observatory uses selected workflows only. Workflow-scoped paging also keeps the newest 1,000 runs of a CI workflow instead of sharing the repository-wide limit with triage and deployment workflows. The selection is stored in `project_workflows.selected`; update it there to add or remove a workflow. A selection changed there is kept when the workflows are read again.
 
-The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does
-not backfill further back than that; the watermark keeps new runs flowing.
-A project sync that fails or hits its time budget still stores the pages it
-finished and advances the watermark, so the next attempt resumes instead of
-re-reading the same pages. The server uses `SYNC_TIMEOUT` per project; the
-CLI defaults to a 5 minute budget for backfills.
+The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does not backfill further back than that; the watermark keeps new runs flowing. A project sync that fails or hits its time or page budget still stores the pages it finished and records where it stopped; the watermark only advances once the listing has been read down to it, and the next attempt resumes at the first unread page instead of re-reading the same pages. The server uses `SYNC_TIMEOUT` per project; the CLI defaults to a 5 minute budget for backfills.
 
 ## API
 
