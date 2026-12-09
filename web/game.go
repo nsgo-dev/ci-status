@@ -245,13 +245,13 @@ func (u *gameUI) rotate(event core.PanEvent) {
 		u.panStart = u.rotation.Get()
 		u.fling = 0
 	case core.GestureChanged:
-		u.rotation.Set(u.panStart - float32(event.Translation.X)*0.008)
+		u.rotation.Set(u.panStart + float32(event.Translation.X)*0.008)
 	case core.GestureEnded:
 		if u.Reduce() {
 			u.fling = 0
 			return
 		}
-		u.fling = -float32(event.Velocity.X) * 0.0015
+		u.fling = float32(event.Velocity.X) * 0.0015
 		r := float64(u.rotation.Get())
 		r = math.Mod(r+math.Pi, 2*math.Pi) - math.Pi
 		u.rotation.Set(float32(r))
