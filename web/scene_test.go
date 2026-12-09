@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
 )
 
 func TestHeatLevel(t *testing.T) {
@@ -204,5 +206,40 @@ func TestBossScaleGrowsFromAPoint(t *testing.T) {
 	}
 	if got := bossScaleFor(scene, game, sceneFPS); math.Abs(float64(got-1.15)) > 1e-4 {
 		t.Fatalf("after a second scale = %g, want 1.15", got)
+	}
+}
+
+func TestDragRotationFollowsPointer(t *testing.T) {
+	cx := core.NewRoot(core.RootOptions{})
+	defer cx.Dispose()
+	ui := &gameUI{cx: cx, rotation: core.NewSignal(cx, float32(0))}
+
+	// Front corner at the design angle sits directly below the origin (x == 0, depth > 0).
+	frontX := func(rot float32) float32 {
+		p := makeIso(23, 0, 0, float32(math.Pi/4)+rot)
+		sx, _ := p.point(10, 0, 10)
+		return sx
+	}
+	baseX := frontX(0)
+
+	ui.rotate(core.PanEvent{Phase: core.GestureBegan})
+	ui.rotate(core.PanEvent{Phase: core.GestureChanged, Translation: core.Point{X: 100}})
+	if got := frontX(ui.rotation.Get()); got <= baseX {
+		t.Fatalf("dragging right moved front corner to x=%g (base %g), want right", got, baseX)
+	}
+	ui.rotate(core.PanEvent{Phase: core.GestureEnded, Velocity: core.Point{X: 400}})
+	if ui.fling <= 0 {
+		t.Fatalf("flinging right set fling=%g, want > 0", ui.fling)
+	}
+
+	ui.rotation.Set(0)
+	ui.rotate(core.PanEvent{Phase: core.GestureBegan})
+	ui.rotate(core.PanEvent{Phase: core.GestureChanged, Translation: core.Point{X: -100}})
+	if got := frontX(ui.rotation.Get()); got >= baseX {
+		t.Fatalf("dragging left moved front corner to x=%g (base %g), want left", got, baseX)
+	}
+	ui.rotate(core.PanEvent{Phase: core.GestureEnded, Velocity: core.Point{X: -400}})
+	if ui.fling >= 0 {
+		t.Fatalf("flinging left set fling=%g, want < 0", ui.fling)
 	}
 }
