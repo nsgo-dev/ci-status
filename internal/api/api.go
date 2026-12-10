@@ -46,7 +46,7 @@ type Store interface {
 	ListMetricRows(ctx context.Context, projectID *int64, since time.Time) ([]model.MetricRow, error)
 	ListRuns(ctx context.Context, projectID int64, limit, offset int) ([]model.RunRow, error)
 	ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, error)
-	ListLatestCompletedRuns(ctx context.Context, limit int) ([]model.RunRow, error)
+	ListLatestCompletedRuns(ctx context.Context, org string, limit, perProject int) ([]model.RunRow, error)
 	ListSyncs(ctx context.Context, limit int) ([]model.SyncRun, error)
 	LatestSyncs(ctx context.Context) (map[int64]model.SyncRun, error)
 	LastRuns(ctx context.Context) (map[int64]model.RunRow, error)

@@ -142,8 +142,8 @@ func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "observatory projects", err)
 		return
 	}
-	// The game's feed follows completion, so a re-run of an old run that finishes now is in it.
-	recent, err := s.st.ListLatestCompletedRuns(r.Context(), 1200)
+	// The game's feed follows completion, so a re-run of an old run that finishes now is in it; the org is applied before the limit, and every repository card gets its own latest runs.
+	recent, err := s.st.ListLatestCompletedRuns(r.Context(), observatoryOrg(s.org, projects), 1200, gameRepoEvents)
 	if err != nil {
 		s.serverError(w, "observatory recent runs", err)
 		return
