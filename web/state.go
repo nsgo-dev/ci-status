@@ -75,6 +75,7 @@ type WhatIf struct {
 }
 
 type GameWorkflow struct {
+	ID          int64   `json:"id"`
 	Name        string  `json:"name"`
 	State       string  `json:"state"`
 	DurationSec int64   `json:"duration_sec"`
@@ -83,8 +84,12 @@ type GameWorkflow struct {
 
 type GameEvent struct {
 	ID          string    `json:"id"`
+	Attempt     int       `json:"attempt"`
 	Repo        string    `json:"repo"`
+	RepoID      string    `json:"repo_id"`
 	Workflow    string    `json:"workflow"`
+	WorkflowID  int64     `json:"workflow_id"`
+	ExpectedSec float64   `json:"expected_sec"`
 	Branch      string    `json:"branch"`
 	Title       string    `json:"title"`
 	RunNumber   int64     `json:"run_number"`
@@ -125,13 +130,15 @@ type GameRepo struct {
 }
 
 type GameBoss struct {
-	Repo     string    `json:"repo"`
-	Workflow string    `json:"workflow"`
-	Branch   string    `json:"branch"`
-	Name     string    `json:"name"`
-	Since    time.Time `json:"since"`
-	HP       int       `json:"hp"`
-	FixRun   int64     `json:"fix_run"`
+	Repo       string    `json:"repo"`
+	RepoID     string    `json:"repo_id"`
+	Workflow   string    `json:"workflow"`
+	WorkflowID int64     `json:"workflow_id"`
+	Branch     string    `json:"branch"`
+	Name       string    `json:"name"`
+	Since      time.Time `json:"since"`
+	HP         int       `json:"hp"`
+	FixRun     int64     `json:"fix_run"`
 }
 
 type GameQuest struct {
@@ -157,6 +164,7 @@ type Game struct {
 	Quests        []GameQuest `json:"quests"`
 	RunsToday     int         `json:"runs_today"`
 	SuccessRate   float64     `json:"success_rate"`
+	Decided       int         `json:"decided"`
 	MedianSeconds int64       `json:"median_seconds"`
 	Running       int         `json:"running"`
 	Queued        int         `json:"queued"`

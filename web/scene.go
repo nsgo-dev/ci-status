@@ -43,7 +43,7 @@ type cityScene struct {
 	hits     []cityHit
 	effects  []cityEffect
 	bossKey  string
-	bossSeen float32
+	bossSeen int
 }
 
 const (
@@ -60,8 +60,9 @@ const (
 )
 
 type cityEffect struct {
-	kind  int
-	at    float32
+	kind int
+	// at is the animation frame the effect started on.
+	at    int
 	x, y  float32
 	z     float32
 	color core.Color
@@ -97,7 +98,7 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 			game := gameData(ui)
 			effects := scene.effectsSnapshot()
 			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(),
-				bossScaleFor(scene, game, ui.anim.Get(), ui.Reduce()), effects, embedded, ui.hud.Get(), ui.bottom.Get())
+				bossScaleFor(scene, game, ui.anim.Get(), ui.Reduce()), effects, embedded, ui.hud.Get(), ui.bottom.Get(), ui.left.Get(), ui.right.Get(), ui.now())
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -144,8 +145,11 @@ func (p iso) point(x, y, z float32) (float32, float32) {
 		p.oy + (x*p.cosAz+z*p.sinAz)*isoE*p.s - y*isoC*p.s
 }
 
-// cityViewport returns the rectangle the site is fitted into.
-func cityViewport(w, h float32, embedded, hud, bottom bool) (x, y, vw, vh float32) {
+// foldedPanel is the width of a side panel folded to its strip.
+const foldedPanel = 46
+
+// cityViewport returns the rectangle the site is fitted into, between the side panels as they are, open or folded.
+func cityViewport(w, h float32, embedded, hud, bottom, left, right bool) (x, y, vw, vh float32) {
 	if embedded {
 		return 0, 0, w, h - 64
 	}
@@ -156,6 +160,12 @@ func cityViewport(w, h float32, embedded, hud, bottom bool) (x, y, vw, vh float3
 	sideL, sideR := float32(302), float32(352)
 	if w <= 1180 {
 		sideL, sideR = 252, 252
+	}
+	if !left {
+		sideL = foldedPanel
+	}
+	if !right {
+		sideR = foldedPanel
 	}
 	x, vw = 20+sideL+14, w-40-sideL-sideR-28
 	// The top bar ends at 135; the bottom bar with its gap and padding takes 220, or 66 when folded.
@@ -171,7 +181,15 @@ func cityViewport(w, h float32, embedded, hud, bottom bool) (x, y, vw, vh float3
 	return x, y, vw, vh
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud, bottom bool) []cityHit {
+// sceneWrap is the animation frames after which the scene's phase clock starts over: an hour, so a float32 still tells frames apart on a page open for weeks. The wrap is one jump an hour; effects and the boss's entrance count frames and never see it.
+const sceneWrap = sceneFPS * 3600
+
+// sceneSeconds is the phase clock the scene's looping animations run on.
+func sceneSeconds(anim int) float32 {
+	return float32(anim%sceneWrap) / sceneFPS
+}
+
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud, bottom, left, right bool, now time.Time) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -179,7 +197,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	d.SetFillColor(gBg)
 	d.FillRect(0, 0, w, h)
 
-	vx, vy, vw, vh := cityViewport(w, h, embedded, hud, bottom)
+	vx, vy, vw, vh := cityViewport(w, h, embedded, hud, bottom, left, right)
 	if vw <= 80 || vh <= 80 {
 		return nil
 	}
@@ -194,8 +212,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	if embedded {
 		centerY = vy + h*0.54
 	}
-	t := float32(anim) / sceneFPS
-	now := time.Now()
+	t := sceneSeconds(anim)
 	az := float32(math.Pi/4) + rotation
 	p := makeIso(s, vx+vw/2, centerY+isoC*0.6*s, az)
 	// A hidden HUD hides the detail card too, so the city shows whole.
@@ -213,6 +230,11 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 			p = makeIso(s, 0, 0, az)
 			sx, sy := p.point(bx, 1.6, bz)
 			p.ox, p.oy = tx-sx, ty-sy
+			// The site's tag is the highest thing drawn for it, 41 points above its anchor; it stays inside the clip, even where that leaves less room above the detail card.
+			_, tagY := p.point(bx, siteHeight(repo.Level)+1.92, bz)
+			if top := tagY - 41 - 4; top < vy {
+				p.oy += vy - top
+			}
 			break
 		}
 	}
@@ -250,7 +272,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 			if bossHere && bugDepth < b.depth {
 				drawBoss(d, p, pose, t, reduced, bossScale)
 			}
-			drawBuilding(d, p, *b, game, selected == b.repo.ID, t, reduced)
+			drawBuilding(d, p, *b, game, selected == b.repo.ID, t, reduced, now)
 			if bossHere && bugDepth >= b.depth {
 				drawBoss(d, p, pose, t, reduced, bossScale)
 			}
@@ -270,7 +292,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	if !reduced {
 		drawDust(d, p, t)
 	}
-	drawEffects(d, p, effects, t)
+	drawEffects(d, p, effects, anim)
 	drawVignette(d, w, h)
 	sort.SliceStable(tags, func(i, j int) bool { return tags[i].x.Y < tags[j].x.Y })
 	for _, tag := range tags {
@@ -343,13 +365,7 @@ func cityProps(game Game, selected string, sinAz, cosAz float32) []cityProp {
 	repos := sceneRepos(game, selected)
 	for i, repo := range repos {
 		pos := buildingPositions[i%len(buildingPositions)]
-		floors := repo.Level
-		if floors < 1 {
-			floors = 1
-		}
-		if floors > 6 {
-			floors = 6
-		}
+		floors := siteFloors(repo.Level)
 		accent := hexColor(repo.Accent)
 		if repo.Accent == "" {
 			accent = accentColors[i%len(accentColors)]
@@ -357,7 +373,7 @@ func cityProps(game Game, selected string, sinAz, cosAz float32) []cityProp {
 		status := repo.Status
 		b := &cityBuilding{
 			repo: repo, index: i, bx: float32(pos[0] - 12), bz: float32(pos[1] - 7), depth: depthOf(float32(pos[0]-12), float32(pos[1]-7)) + 0.1,
-			floors: floors, height: 0.3 + float32(floors)*0.85,
+			floors: floors, height: siteHeight(repo.Level),
 			accent: accent, flip: pos[1] > 7, running: status == "running", queued: status == "queued",
 			failed: status == "failure",
 		}
@@ -407,8 +423,18 @@ func cityProps(game Game, selected string, sinAz, cosAz float32) []cityProp {
 	return props
 }
 
+// siteFloors is the number of floors a site of a level has.
+func siteFloors(level int) int {
+	return min(6, max(1, level))
+}
+
+// siteHeight is the height of a site's building of a level, in world units.
+func siteHeight(level int) float32 {
+	return 0.3 + float32(siteFloors(level))*0.85
+}
+
 func matchesBoss(boss *GameBoss, repo GameRepo) bool {
-	return boss.Repo == repo.Name || boss.Repo == repo.ID || boss.Repo == repo.FullName
+	return inRepo(boss.RepoID, boss.Repo, repo)
 }
 
 // onSite reports whether a tile belongs to a site, the HQ block, a road or a
@@ -745,7 +771,7 @@ func drawHQ(d *core.Drawing, p iso, game Game, t float32, reduced bool) {
 
 /* ---------- construction sites ---------- */
 
-func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bool, t float32, reduced bool) {
+func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bool, t float32, reduced bool, now time.Time) {
 	base := float32(0.22)
 	accent := b.accent
 	if selected {
@@ -854,7 +880,7 @@ func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bo
 	}
 	if b.running {
 		drawScaffold(d, p, b, base, t)
-		drawGhost(d, p, b, base, game)
+		drawGhost(d, p, b, base, ghostProgress(game, b.repo, now))
 		drawCrane(d, p, b, base, t)
 	}
 	if b.failed {
@@ -989,11 +1015,16 @@ func drawScaffold(d *core.Drawing, p iso, b cityBuilding, base, t float32) {
 	}
 }
 
-func drawGhost(d *core.Drawing, p iso, b cityBuilding, base float32, game Game) {
-	progress := repoProgress(b.repo)
+// ghostProgress is how far the floor under construction has risen: the live progress the site's tag shows, or a third of a floor when it is unknown.
+func ghostProgress(game Game, repo GameRepo, now time.Time) float64 {
+	progress := repoLiveProgress(game, repo, now)
 	if progress <= 0 {
-		progress = 0.35
+		return 0.35
 	}
+	return progress
+}
+
+func drawGhost(d *core.Drawing, p iso, b cityBuilding, base float32, progress float64) {
 	y := base + b.height + 0.16
 	hgt := float32(0.8 * progress)
 	alpha := float32(0.22)
@@ -1158,13 +1189,12 @@ func bossScaleFor(scene *cityScene, game Game, anim int, reduced bool) float32 {
 		scene.bossKey = ""
 		return 1.15
 	}
-	key := game.Boss.Repo + "/" + game.Boss.Workflow
-	t := float32(anim) / sceneFPS
+	key := fmt.Sprintf("%s/%s/%d/%s", game.Boss.RepoID, game.Boss.Repo, game.Boss.WorkflowID, game.Boss.Workflow)
 	if scene.bossKey != key {
 		scene.bossKey = key
-		scene.bossSeen = t
+		scene.bossSeen = anim
 	}
-	e := (t - scene.bossSeen) / 0.6
+	e := float32(anim-scene.bossSeen) / sceneFPS / 0.6
 	if e < 0 {
 		e = 0
 	}
@@ -1563,6 +1593,13 @@ func drawTag(d *core.Drawing, p iso, tag cityTag) {
 	d.FillText(fmt.Sprintf("%d/%d", ok, len(history)), bx0+barW-5, barY+barH/2+0.5, core.Font{Size: 8.5, Weight: core.FontWeightSemibold})
 }
 
+// clearEffects drops the celebrations in flight.
+func (s *cityScene) clearEffects() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.effects = nil
+}
+
 func (s *cityScene) effectsSnapshot() []cityEffect {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1572,13 +1609,13 @@ func (s *cityScene) effectsSnapshot() []cityEffect {
 // addCelebrations turns fresh decisive runs into short scene effects. The
 // first snapshot is seeded by absorb, so it raises nothing.
 func (s *cityScene) addCelebrations(events []GameEvent, game Game, anim int) {
-	at := float32(anim) / sceneFPS
+	at := anim
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, event := range events {
 		index := -1
 		for j, repo := range game.Repos {
-			if repo.Name == event.Repo || repo.FullName == event.Repo || repo.ID == event.Repo {
+			if inRepo(event.RepoID, event.Repo, repo) {
 				index = j
 				break
 			}
@@ -1626,9 +1663,9 @@ func (s *cityScene) addCelebrations(events []GameEvent, game Game, anim int) {
 	}
 }
 
-func drawEffects(d *core.Drawing, p iso, effects []cityEffect, t float32) {
+func drawEffects(d *core.Drawing, p iso, effects []cityEffect, anim int) {
 	for _, effect := range effects {
-		elapsed := t - effect.at
+		elapsed := float32(anim-effect.at) / sceneFPS
 		if elapsed < 0 {
 			continue
 		}

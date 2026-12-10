@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -66,32 +67,54 @@ func questToast(quest GameQuest) toastItem {
 	return toastItem{kicker: "每日任务完成", title: quest.Title, sub: fmt.Sprintf("+%d 金币", quest.Reward), color: gYellow, glow: core.RGBA(0xE3B341, 0.18)}
 }
 
+// eventKey names one outcome of one attempt of a run, so a re-run that ends as an earlier attempt did is still news.
 func eventKey(e GameEvent) string {
-	return e.ID + "/" + e.Kind
+	return fmt.Sprintf("%s/%d/%s", e.ID, e.Attempt, e.Kind)
 }
 
 // seenEventLimit bounds how many event keys a long-lived page remembers.
 const seenEventLimit = 4096
 
-// freshEvents returns the events not seen before, oldest first, and the keys to remember for the next snapshot: every key seen so far, because the server's short event list can drop an event and bring it back later, and a returning event is not news.
-func freshEvents(events []GameEvent, seen map[string]bool) ([]GameEvent, map[string]bool) {
+// freshEvents returns the events not seen before, oldest first, and the keys to remember for the next snapshot with the snapshot each was last seen in: every key seen so far, because the server's short event list can drop an event and bring it back later, and a returning event is not news. Past seenEventLimit keys it forgets the ones seen longest ago, never the recent ones that may come back.
+func freshEvents(events []GameEvent, seen map[string]int) ([]GameEvent, map[string]int) {
 	var fresh []GameEvent
-	next := make(map[string]bool, len(seen)+len(events))
-	if len(seen) < seenEventLimit {
-		for key := range seen {
-			next[key] = true
-		}
+	snapshot := 0
+	for _, at := range seen {
+		snapshot = max(snapshot, at)
+	}
+	snapshot++
+	next := make(map[string]int, len(seen)+len(events))
+	for key, at := range seen {
+		next[key] = at
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		key := eventKey(events[i])
-		if !seen[key] {
+		if _, ok := seen[key]; !ok {
 			fresh = append(fresh, events[i])
 		}
 	}
 	for _, e := range events {
-		next[eventKey(e)] = true
+		next[eventKey(e)] = snapshot
+	}
+	if len(next) > seenEventLimit {
+		forgetOldest(next, len(next)-seenEventLimit*3/4)
 	}
 	return fresh, next
+}
+
+// forgetOldest drops at least n of the keys seen longest ago; keys last seen in the same snapshot go together.
+func forgetOldest(seen map[string]int, n int) {
+	ats := make([]int, 0, len(seen))
+	for _, at := range seen {
+		ats = append(ats, at)
+	}
+	slices.Sort(ats)
+	cutoff := ats[n-1]
+	for key, at := range seen {
+		if at <= cutoff {
+			delete(seen, key)
+		}
+	}
 }
 
 // newlyDone returns the quests that completed since the last snapshot and the set of quest keys done now. Quests reset at JST midnight, so a quest no longer done is forgotten and toasts again when it completes on a later day.

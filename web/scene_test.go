@@ -35,7 +35,7 @@ func TestCityViewport(t *testing.T) {
 		{"embedded", 760, 420, true, true, 0, 0, 760, 356},
 	}
 	for _, c := range cases {
-		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud, true)
+		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud, true, true, true)
 		if x != c.x || y != c.y || vw != c.vw || vh != c.vh {
 			t.Fatalf("%s: got (%g,%g,%g,%g), want (%g,%g,%g,%g)", c.name, x, y, vw, vh, c.x, c.y, c.vw, c.vh)
 		}
@@ -103,12 +103,15 @@ func TestFreshEventsKeepsFirstLoadQuiet(t *testing.T) {
 		{ID: "b", Kind: "success"},
 		{ID: "a", Kind: "failure"},
 	}
-	seen := map[string]bool{"a/failure": true, "b/success": true}
+	seen := map[string]int{"a/0/failure": 1, "b/0/success": 1}
 	fresh, next := freshEvents(events, seen)
 	if len(fresh) != 0 {
 		t.Fatalf("fresh = %d, want 0", len(fresh))
 	}
-	if !next["a/failure"] || !next["b/success"] {
+	if _, ok := next["a/0/failure"]; !ok {
+		t.Fatalf("next = %+v", next)
+	}
+	if _, ok := next["b/0/success"]; !ok {
 		t.Fatalf("next = %+v", next)
 	}
 }
