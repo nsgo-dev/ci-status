@@ -5,7 +5,16 @@ import (
 	"time"
 )
 
+// clearEnv blanks every variable Load reads, so values exported from a developer's .env (the Makefile exports it into go test) cannot leak into the tests.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"ADDR", "DATABASE_URL", "GITHUB_TOKEN", "DEMO_ORG", "SYNC_INTERVAL", "SYNC_PROJECT_LIMIT", "JOBS_PER_PROJECT", "SYNC_MAX_PAGES", "SYNC_TIMEOUT"} {
+		t.Setenv(key, "")
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
+	clearEnv(t)
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -25,6 +34,7 @@ func TestLoadDefaults(t *testing.T) {
 }
 
 func TestLoadOverrides(t *testing.T) {
+	clearEnv(t)
 	t.Setenv("ADDR", ":9000")
 	t.Setenv("SYNC_INTERVAL", "90s")
 	t.Setenv("SYNC_PROJECT_LIMIT", "2")
@@ -48,6 +58,7 @@ func TestLoadOverrides(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidValues(t *testing.T) {
+	clearEnv(t)
 	t.Setenv("SYNC_MAX_PAGES", "zero")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() error = nil, want parse error")

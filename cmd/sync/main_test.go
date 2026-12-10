@@ -261,7 +261,7 @@ func TestRunJSONOutputIsValid(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test")
 	newClient := func(string) github.Client { return &fakeGitHub{} }
 
-	for _, args := range [][]string{{"-json"}, {"-json", "-org", "nsgo-dev", "-all"}} {
+	for _, args := range [][]string{{"-json"}, {"-json", "-org", "nsgo-dev", "-all"}, {"-json", "-migrate-only"}} {
 		var stdout, stderr bytes.Buffer
 		if code := run(context.Background(), args, &stdout, &stderr, newClient); code != 0 {
 			t.Fatalf("run(%q) = %d, stderr %q", args, code, stderr.String())
@@ -269,6 +269,34 @@ func TestRunJSONOutputIsValid(t *testing.T) {
 		var results []model.SyncResult
 		if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
 			t.Errorf("run(%q) stdout is not JSON: %v\n%s", args, err, stdout.String())
+		}
+	}
+}
+
+func TestSyncTargetsFailsWhenSkipped(t *testing.T) {
+	syncer := &fakeSyncer{result: model.SyncResult{Status: "skipped", Error: "another sync holds the project lock"}}
+	_, failed := syncTargets(context.Background(), syncer, []model.Project{{FullName: "a/one"}}, 3, io.Discard)
+	if !failed {
+		t.Error("a sync skipped because another sync holds the lock reported success")
+	}
+}
+
+func TestRunRejectsMalformedProjectBeforeSideEffects(t *testing.T) {
+	// Without a database or token the bad argument must still be the error reported, which shows it is rejected before the database is opened and -org discovery runs.
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	for _, args := range [][]string{
+		{"-project", "nsgo-dev"},
+		{"-org", "nsgo-dev", "-project", "nsgo-dev"},
+		{"-project", "nsgo-dev/ci-status", "-project", "a/b/c"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), args, &stdout, &stderr, func(string) github.Client { return &fakeGitHub{} })
+		if code != 2 {
+			t.Errorf("run(%q) = %d, want 2; stderr %q", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "invalid project") {
+			t.Errorf("run(%q) stderr = %q, want the invalid project error", args, stderr.String())
 		}
 	}
 }
