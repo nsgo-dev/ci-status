@@ -162,15 +162,22 @@ func (s *Store) UpsertProject(ctx context.Context, orgID, githubID int64, fullNa
 		if err != nil && err != pgx.ErrNoRows {
 			return model.Project{}, err
 		}
-	}
-	if id != 0 {
 		var holder int64
-		err := tx.QueryRow(ctx, `SELECT id FROM projects WHERE full_name = $1`, fullName).Scan(&holder)
+		var holderGitHubID *int64
+		err = tx.QueryRow(ctx, `SELECT id, github_id FROM projects WHERE full_name = $1`, fullName).Scan(&holder, &holderGitHubID)
 		if err != nil && err != pgx.ErrNoRows {
 			return model.Project{}, err
 		}
-		if holder != 0 && holder != id {
-			// Another row still holds the new name, such as a duplicate created before ids were recorded; keep that row and let it take the id below.
+		switch {
+		case holder == 0 || holder == id:
+		case holderGitHubID != nil:
+			// The name belonged to another repository, which was renamed, deleted or moved away and whose history must not pass to this one. Move it aside to a name GitHub never answers: its own id renames it back once listed under its new name, and discovery deletes it when GitHub does not know the name.
+			if _, err := tx.Exec(ctx,
+				`UPDATE projects SET full_name = full_name || '#' || id WHERE id = $1`, holder); err != nil {
+				return model.Project{}, err
+			}
+		case id != 0:
+			// Another row still holds the new name without an id, such as a duplicate created before ids were recorded; keep that row and let it take the id below.
 			if _, err := tx.Exec(ctx, `UPDATE projects SET github_id = NULL WHERE id = $1`, id); err != nil {
 				return model.Project{}, err
 			}
@@ -461,7 +468,7 @@ func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, fai
 			return err
 		}
 	}
-	// The run's own start is when it was queued; its first job start leaves the runner queue time out.
+	// The run's own start is when it was queued; its first job start leaves the runner queue time out. The stored start is no earlier than the latest attempt's, and a re-run of failed jobs keeps the earlier attempt's passing jobs, so jobs that started before it do not count; otherwise the gap before the re-run would count as build time.
 	if _, err := tx.Exec(ctx,
 		`UPDATE ci_metrics m
 		 SET jobs_total = $3, jobs_failed = $4, jobs_fetched_at = now(),
@@ -469,8 +476,10 @@ func (s *Store) SaveJobs(ctx context.Context, projectID, runID int64, total, fai
 		     duration_s = CASE WHEN j.first_start IS NOT NULL AND m.run_completed_at > j.first_start
 		         THEN extract(epoch FROM m.run_completed_at - j.first_start)::bigint
 		         ELSE m.duration_s END
-		 FROM (SELECT min(started_at) AS first_start FROM ci_jobs
-		       WHERE project_id = $1 AND run_id = $2) j
+		 FROM (SELECT min(c.started_at) AS first_start
+		       FROM ci_jobs c JOIN ci_metrics r ON r.project_id = c.project_id AND r.run_id = c.run_id
+		       WHERE c.project_id = $1 AND c.run_id = $2
+		         AND (r.run_started_at IS NULL OR c.started_at >= r.run_started_at)) j
 		 WHERE m.project_id = $1 AND m.run_id = $2`,
 		projectID, runID, total, failed); err != nil {
 		return err
@@ -725,17 +734,18 @@ func (s *Store) SetProjectRepo(ctx context.Context, projectID int64, defaultBran
 	return err
 }
 
-// UpsertWorkflow stores a workflow and whether the heuristic counts it as CI. A selection changed by hand in project_workflows.selected is kept.
+// UpsertWorkflow stores a workflow and whether the heuristic counts it as CI. A selection changed by hand in project_workflows.selected is kept: auto_selected follows the heuristic only while the selection matches it, so it keeps the value the selection was changed away from and the change stays recognisable however often the heuristic flips. Setting selected back to auto_selected hands the workflow back to the heuristic.
 func (s *Store) UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, path string, selected bool) error {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO project_workflows (project_id, workflow_id, name, path, selected, auto_selected)
 		 VALUES ($1, $2, $3, $4, $5, $5)
 		 ON CONFLICT (project_id, workflow_id) DO UPDATE
 		 SET name = EXCLUDED.name, path = EXCLUDED.path,
-		     -- A selection that differs from the last heuristic one was changed by hand; keep it.
+		     -- A selection that differs from the last heuristic one was changed by hand; keep it, and keep the marker with it.
 		     selected = CASE WHEN project_workflows.selected = project_workflows.auto_selected
 		         THEN EXCLUDED.selected ELSE project_workflows.selected END,
-		     auto_selected = EXCLUDED.auto_selected`,
+		     auto_selected = CASE WHEN project_workflows.selected = project_workflows.auto_selected
+		         THEN EXCLUDED.auto_selected ELSE project_workflows.auto_selected END`,
 		projectID, workflowID, name, path, selected)
 	return err
 }

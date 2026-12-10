@@ -313,18 +313,29 @@ func (m *memStore) UpsertProject(_ context.Context, orgID, githubID int64, fullN
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if githubID != 0 {
-		for id, gid := range m.githubIDs {
-			if gid != githubID {
-				continue
+		var id int64
+		for pid, gid := range m.githubIDs {
+			if gid == githubID {
+				id = pid
+				break
 			}
+		}
+		// Mirror the SQL upsert: a row holding the name for another repository id is moved aside, and one without an id takes this id.
+		if holder, taken := m.byName[fullName]; taken && holder != id {
+			if _, identified := m.githubIDs[holder]; identified {
+				moved := m.projects[holder]
+				delete(m.byName, fullName)
+				moved.FullName = fmt.Sprintf("%s#%d", fullName, holder)
+				m.byName[moved.FullName] = holder
+			} else if id != 0 {
+				delete(m.githubIDs, id)
+				m.projects[id].GitHubID = 0
+				id = 0
+			}
+		}
+		if id != 0 {
 			project := m.projects[id]
 			if project.FullName != fullName {
-				if holder, taken := m.byName[fullName]; taken && holder != id {
-					// Mirror the SQL upsert: the row holding the new name takes the id.
-					delete(m.githubIDs, id)
-					project.GitHubID = 0
-					break
-				}
 				delete(m.byName, project.FullName)
 				project.FullName = fullName
 				m.byName[fullName] = id
@@ -2012,6 +2023,33 @@ func TestFailedRunDurationExcludesQueueTime(t *testing.T) {
 	}
 }
 
+func TestReRunDurationIgnoresJobsOfEarlierAttempts(t *testing.T) {
+	created := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	firstEnd := created.Add(10 * time.Minute)
+	rerunStart := created.Add(6 * time.Hour)
+	jobStart := rerunStart.Add(time.Minute)
+	jobEnd := jobStart.Add(8 * time.Minute)
+	run := makeRun(2, "failure", created)
+	// GitHub's run_started_at is the start of the latest attempt; "Re-run failed jobs" keeps the passing build job of attempt 1.
+	run.RunStartedAt, run.UpdatedAt = &rerunStart, jobEnd
+	gh := &fakeGitHub{
+		pages: map[int64][][]github.RunPayload{42: {{run}}},
+		jobs: map[int64]*github.JobsPage{2: {TotalCount: 2, Jobs: []github.JobPayload{
+			{ID: 1, Name: "build", Status: "completed", Conclusion: ptr("success"), StartedAt: &created, CompletedAt: &firstEnd},
+			{ID: 2, Name: "test", Status: "completed", Conclusion: ptr("failure"), StartedAt: &jobStart, CompletedAt: &jobEnd},
+		}}},
+	}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow)
+	if _, err := svc.SyncProject(context.Background(), project, 3); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	metric := st.metrics[fmt.Sprintf("%d/2", project.ID)].metric
+	if metric.DurationSec != 8*60 || metric.StartedAt == nil || !metric.StartedAt.Equal(jobStart) {
+		t.Errorf("duration = %ds from %v, want %ds from the re-run's first job start", metric.DurationSec, metric.StartedAt, 8*60)
+	}
+}
+
 func TestMultiPageJobListingIsCounted(t *testing.T) {
 	gh := &fakeGitHub{
 		pages: map[int64][][]github.RunPayload{42: {{makeRun(2, "failure", baseTime)}}},
@@ -2075,6 +2113,36 @@ func TestResolveProjectRejectsMalformedNames(t *testing.T) {
 		if len(st.projects) != 1 || len(st.organizations) != 1 {
 			t.Errorf("ResolveProject(%q) left %d projects and %d orgs, want the 1 and 1 newService made", name, len(st.projects), len(st.organizations))
 		}
+	}
+}
+
+func TestDiscoverOrgKeepsHistoryOfADeletedRepoFromItsSuccessor(t *testing.T) {
+	gh := &fakeGitHub{repos: []github.Repo{{ID: 1, FullName: "nsgo-dev/x"}}}
+	svc, st, _ := newService(t, gh)
+	ctx := context.Background()
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("DiscoverOrg: %v", err)
+	}
+	old := st.projectByName(t, "nsgo-dev/x")
+	if _, err := st.UpsertRun(ctx, old.ID, []byte(`{"id":9}`), nil, model.Metric{RunID: 9, CreatedAt: baseTime}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+
+	// nsgo-dev/x was deleted and a new repository took its name.
+	gh.repos = []github.Repo{{ID: 2, FullName: "nsgo-dev/x"}}
+	gh.repoErrs = map[string]error{"nsgo-dev/x#" + fmt.Sprint(old.ID): &github.APIError{Status: 404, Message: "Not Found"}}
+	if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+		t.Fatalf("second DiscoverOrg: %v", err)
+	}
+	successor := st.projectByName(t, "nsgo-dev/x")
+	if successor.ID == old.ID || successor.GitHubID != 2 {
+		t.Errorf("nsgo-dev/x = %+v; want a new project for github id 2, not project %d", successor, old.ID)
+	}
+	if _, kept := st.projects[old.ID]; kept {
+		t.Errorf("project %d of the deleted repository was kept", old.ID)
+	}
+	if _, kept := st.metrics[fmt.Sprintf("%d/9", successor.ID)]; kept {
+		t.Error("the new repository carries the deleted repository's run")
 	}
 }
 

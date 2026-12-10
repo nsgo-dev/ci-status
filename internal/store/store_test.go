@@ -649,3 +649,112 @@ func TestProjectsCarryTheirGitHubID(t *testing.T) {
 		t.Errorf("ListOrgProjects = %+v, %v; want github id 77", listed, err)
 	}
 }
+
+func TestUpsertProjectNameReusedByAnotherRepo(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+
+	old, err := st.UpsertProject(ctx, orgID, 100, "nsgo-dev/x", false)
+	if err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	// org/x was renamed to org/x-legacy and a new repository took the name; the listing returns the new one first.
+	reused, err := st.UpsertProject(ctx, orgID, 200, "nsgo-dev/x", false)
+	if err != nil {
+		t.Fatalf("reused name: %v", err)
+	}
+	if reused.ID == old.ID || reused.GitHubID != 200 {
+		t.Errorf("reused name = %+v; want a new project for github id 200, not project %d", reused, old.ID)
+	}
+	renamed, err := st.UpsertProject(ctx, orgID, 100, "nsgo-dev/x-legacy", false)
+	if err != nil {
+		t.Fatalf("renamed: %v", err)
+	}
+	if renamed.ID != old.ID || renamed.GitHubID != 100 {
+		t.Errorf("renamed = %+v; want project %d with github id 100", renamed, old.ID)
+	}
+}
+
+func TestUpsertProjectRenameOntoAnotherReposOldName(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+
+	a, _ := st.UpsertProject(ctx, orgID, 1, "nsgo-dev/x", false)
+	b, _ := st.UpsertProject(ctx, orgID, 2, "nsgo-dev/y", false)
+	// B was renamed to z, then A to y; discovery sees A first.
+	gotA, err := st.UpsertProject(ctx, orgID, 1, "nsgo-dev/y", false)
+	if err != nil {
+		t.Fatalf("rename A: %v", err)
+	}
+	gotB, err := st.UpsertProject(ctx, orgID, 2, "nsgo-dev/z", false)
+	if err != nil {
+		t.Fatalf("rename B: %v", err)
+	}
+	if gotA.ID != a.ID || gotA.GitHubID != 1 || gotA.FullName != "nsgo-dev/y" {
+		t.Errorf("A = %+v; want project %d renamed to nsgo-dev/y with github id 1", gotA, a.ID)
+	}
+	if gotB.ID != b.ID || gotB.GitHubID != 2 || gotB.FullName != "nsgo-dev/z" {
+		t.Errorf("B = %+v; want project %d renamed to nsgo-dev/z with github id 2", gotB, b.ID)
+	}
+	projects, _ := st.ListOrgProjects(ctx, orgID)
+	if len(projects) != 2 {
+		t.Errorf("projects = %+v; want 2", projects)
+	}
+}
+
+func TestUpsertWorkflowKeepsManualSelectionAcrossHeuristicFlips(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+	if _, err := st.pool.Exec(ctx, `UPDATE project_workflows SET selected = false WHERE project_id = $1`, project.ID); err != nil {
+		t.Fatalf("manual update: %v", err)
+	}
+	// The workflow is disabled, then enabled again.
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", false)
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+	selected, err := st.ListSelectedWorkflows(ctx, project.ID)
+	if err != nil || len(selected) != 0 {
+		t.Errorf("selected = %+v, %v; want the manual deselection kept", selected, err)
+	}
+}
+
+func TestJobTimingIgnoresJobsOfEarlierAttempts(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	created := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	firstEnd := created.Add(10 * time.Minute)
+	rerunStart := created.Add(6 * time.Hour)
+	rerunJobStart := rerunStart.Add(time.Minute)
+	completed := rerunJobStart.Add(8 * time.Minute)
+	// GitHub's run_started_at is the start of the latest attempt.
+	metric := model.Metric{
+		RunID: 7, WorkflowID: 42, Workflow: "CI", Status: "completed", Conclusion: "success",
+		CreatedAt: created, StartedAt: &rerunStart, CompletedAt: &completed,
+		DurationSec: int64(completed.Sub(rerunStart).Seconds()),
+	}
+	if _, err := st.UpsertRun(ctx, project.ID, []byte(`{"id":7}`), nil, metric); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	// "Re-run failed jobs" keeps the passing build job of attempt 1.
+	jobs := []model.Job{
+		{JobID: 1, RunID: 7, WorkflowID: 42, Name: "build", Status: "completed", Conclusion: "success", StartedAt: &created, CompletedAt: &firstEnd, DurationSec: 600},
+		{JobID: 2, RunID: 7, WorkflowID: 42, Name: "test", Status: "completed", Conclusion: "success", StartedAt: &rerunJobStart, CompletedAt: &completed, DurationSec: 480},
+	}
+	if err := st.SaveJobs(ctx, project.ID, 7, 2, 0, nil, jobs); err != nil {
+		t.Fatalf("SaveJobs: %v", err)
+	}
+	rows, err := st.ListAllMetricRows(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if rows[0].DurationSec != 8*60 || rows[0].StartedAt == nil || !rows[0].StartedAt.Equal(rerunJobStart) {
+		t.Errorf("row = start %v duration %ds; want start %v duration %ds", rows[0].StartedAt, rows[0].DurationSec, rerunJobStart, 8*60)
+	}
+}
