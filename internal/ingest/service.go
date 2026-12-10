@@ -61,10 +61,26 @@ func isNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == 404
 }
 
+// isRepoUnavailable reports whether GitHub's answer for a repository shows it is out of public sight for good: 404 for one deleted or made private, 451 for one blocked for legal reasons such as a DMCA takedown, and 403 "Repository access blocked" for one disabled for a terms-of-service violation. A rate limit or any other 403 is not.
+func isRepoUnavailable(err error) bool {
+	var apiErr *github.APIError
+	if !errors.As(err, &apiErr) || apiErr.RateLimited {
+		return false
+	}
+	switch apiErr.Status {
+	case 404, 451:
+		return true
+	case 403:
+		return strings.Contains(strings.ToLower(apiErr.Message), "access blocked")
+	}
+	return false
+}
+
 // Store is the write side needed by ingestion.
 type Store interface {
 	AcquireProjectLock(ctx context.Context, projectID int64) (acquired bool, release func(), err error)
 	UpsertOrg(ctx context.Context, login string) (int64, error)
+	FindOrgLogin(ctx context.Context, login string) (string, error)
 	UpsertProject(ctx context.Context, orgID, githubID int64, fullName string, archived bool) (model.Project, error)
 	ListOrgProjects(ctx context.Context, orgID int64) ([]model.Project, error)
 	DeleteProject(ctx context.Context, projectID int64) error
@@ -72,6 +88,7 @@ type Store interface {
 	ListProjectsForTick(ctx context.Context, neverSynced, synced int) ([]model.Project, error)
 	SetProjectRepo(ctx context.Context, projectID int64, defaultBranch string, syncedAt time.Time) error
 	UpsertWorkflow(ctx context.Context, projectID, workflowID int64, name, workflowPath string, selected bool) error
+	DeselectUnlistedWorkflows(ctx context.Context, projectID int64, listed []int64) error
 	ListSelectedWorkflows(ctx context.Context, projectID int64) ([]model.Workflow, error)
 	UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs []byte, m model.Metric) (bool, error)
 	JobCandidates(ctx context.Context, projectID, workflowID int64, since time.Time, limit int) ([]int64, error)
@@ -222,10 +239,23 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	result.RunsSeen = len(repos)
 
 	// GitHub matches the org name in any letter case; store its own spelling so a differently typed login does not create a second org and move every project onto it.
+	spelled := false
 	for _, repo := range repos {
 		if owner, _, ok := strings.Cut(repo.FullName, "/"); ok && strings.EqualFold(owner, login) {
-			login = owner
+			login, spelled = owner, true
 			break
+		}
+	}
+	if !spelled {
+		// A listing with no repositories does not show GitHub's spelling; an org already stored under another letter case is that org, whose projects the listing must be checked against.
+		stored, err := s.st.FindOrgLogin(ctx, login)
+		if err != nil {
+			result.Status = "failed"
+			result.Error = publicError(err)
+			return 0, err
+		}
+		if stored != "" {
+			login = stored
 		}
 	}
 	orgID, err := s.st.UpsertOrg(ctx, login)
@@ -271,7 +301,7 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 			continue
 		}
 		info, err := s.gh.GetRepo(ctx, owner, repo)
-		if err != nil && !isNotFound(err) {
+		if err != nil && !isRepoUnavailable(err) {
 			s.noteErr(nil, err)
 			s.opt.Logf("check visibility of %s: %v", project.FullName, err)
 			continue
@@ -296,6 +326,16 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 func (s *Service) followRename(ctx context.Context, project *model.Project, info *github.RepoInfo) (bool, error) {
 	if project.GitHubID != 0 && info.ID != 0 && info.ID != project.GitHubID {
 		return false, nil
+	}
+	if project.GitHubID == 0 && info.ID != 0 {
+		// A project stored before repository ids were recorded, or by name only, takes the id under its stored name first, so a later rename is followed instead of deleting it. GitHub answers a name with another name only through the redirect of a rename or transfer, so the answer is this repository. When another row already holds the new name, the rename below still hands it the id and this row is not the project.
+		identified, err := s.st.UpsertProject(ctx, project.OrgID, info.ID, project.FullName, info.Archived)
+		if err != nil {
+			return false, err
+		}
+		if identified.ID == project.ID {
+			project.GitHubID = identified.GitHubID
+		}
 	}
 	if info.FullName == "" || strings.EqualFold(info.FullName, project.FullName) {
 		return true, nil
@@ -339,6 +379,9 @@ func (s *Service) ResolveProject(ctx context.Context, fullName string) (model.Pr
 	owner, repo, ok := splitProjectName(fullName)
 	if !ok {
 		return model.Project{}, fmt.Errorf("invalid project %q; want owner/repo", fullName)
+	}
+	if s.paused() {
+		return model.Project{}, fmt.Errorf("look up %s: %w", fullName, errRateLimitPause)
 	}
 	info, err := s.gh.GetRepo(ctx, owner, repo)
 	if err != nil {
@@ -514,6 +557,16 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 		state.jobs, jobsPerWorkflow = 0, 0
 	}
 
+	// A rate limit met by another sync since this one was queued holds back the repository and workflow reads too; the project keeps its place in the queue.
+	if s.halted(runCtx, state) {
+		err := runCtx.Err()
+		if err == nil {
+			err = errRateLimitPause
+		}
+		result.Status = "failed"
+		result.Error = publicError(err)
+		return result, err
+	}
 	if s.workflowsStale(project) {
 		if err := s.refreshWorkflows(runCtx, &project); err != nil {
 			if errors.Is(err, errNotPublic) || errors.Is(err, errMoved) {
@@ -557,12 +610,20 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 		return a.Before(*b)
 	})
 
-	var syncErr error
+	var syncErr, lastErr error
 	for _, workflow := range workflows {
 		if err := runCtx.Err(); err != nil {
 			result.Status = "failed"
-			result.Error = publicError(err)
-			syncErr = err
+			// Earlier workflows' errors stay in the row; the timeout is added unless the workflow it cut short already reported it.
+			if !errors.Is(lastErr, err) {
+				if result.Error != "" {
+					result.Error += "; "
+				}
+				result.Error += publicError(err)
+			}
+			if syncErr == nil {
+				syncErr = err
+			}
 			break
 		}
 		if s.halted(runCtx, state) {
@@ -584,6 +645,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 		}
 		jobRunBudget := jobsPerWorkflow
 		workflowResult, err := s.syncWorkflow(runCtx, project, workflow, state, &jobRunBudget)
+		lastErr = err
 		mergeResult(&result, workflowResult)
 		if err != nil {
 			s.noteErr(state, err)
@@ -677,7 +739,7 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	}()
 
 	repoInfo, err := s.gh.GetRepo(ctx, owner, repo)
-	if isNotFound(err) || err == nil && !repoInfo.Public() {
+	if isRepoUnavailable(err) || err == nil && !repoInfo.Public() {
 		result.Status = "failed"
 		result.Error = errNotPublic.Error()
 		return errNotPublic
@@ -710,10 +772,20 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	result.RunsSeen = len(workflows)
 
 	selections := SelectWorkflows(workflows)
+	listed := make([]int64, 0, len(workflows))
 	for i, workflow := range workflows {
 		active := strings.EqualFold(workflow.State, "active")
 		if err := s.st.UpsertWorkflow(ctx, project.ID, workflow.ID, workflow.Name,
 			workflow.Path, active && selections[i]); err != nil {
+			result.Status = "failed"
+			result.Error = publicError(err)
+			return err
+		}
+		listed = append(listed, workflow.ID)
+	}
+	// A workflow GitHub no longer lists has no runs to read: every request for it would answer 404. A listing as long as the client reads may be cut short, so it cannot show which workflows left.
+	if len(workflows) < github.MaxWorkflows {
+		if err := s.st.DeselectUnlistedWorkflows(ctx, project.ID, listed); err != nil {
 			result.Status = "failed"
 			result.Error = publicError(err)
 			return err
@@ -785,7 +857,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		}
 	}()
 
-	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage; new runs only push older ones to later pages, so resuming at that page re-reads a few runs and skips none.
+	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage. New runs push older ones to later pages, but deleted runs pull them up to earlier ones, so the catch-up resumes one page above backfillPage: the page re-read overlaps the stored runs unless more than a page of runs above them were deleted.
 	watermark := workflow.WatermarkRunID
 	backfillTop, backfillPage := workflow.BackfillTopRunID, workflow.BackfillPage
 	storedTop := max(watermark, backfillTop)
@@ -796,7 +868,9 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 	resumePage := 0   // the next page to read once the head of the listing is stored
 	pageOneMax := int64(0)
 	pageOneETag := ""
+	// seenMin and seenMax span the pages read in one unbroken stretch from the first page read; a page after a jump is left out, since the skipped pages between lie inside its range.
 	seenMin, seenMax := int64(0), int64(0)
+	seenLast, seenBroken := 0, false
 
 	page := 1
 	for {
@@ -841,11 +915,15 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			}
 			inGap = true
 			resumePage = backfillPage
-			page = backfillPage
+			page = max(backfillPage-1, 2)
 			continue
 		}
 		state.pages--
 		if len(pageData.Runs) == 0 {
+			if page == 1 {
+				// An empty listing has nothing to store; its ETag is kept, so a workflow with no runs costs no page budget while it stays empty.
+				pageOneETag = pageData.ETag
+			}
 			complete = true
 			break
 		}
@@ -858,10 +936,15 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			syncErr = err
 			break
 		}
-		if seenMin == 0 || pageMin < seenMin {
-			seenMin = pageMin
+		if !seenBroken && (seenLast == 0 || page == seenLast+1) {
+			if seenMin == 0 || pageMin < seenMin {
+				seenMin = pageMin
+			}
+			seenMax = max(seenMax, pageMax)
+			seenLast = page
+		} else {
+			seenBroken = true
 		}
-		seenMax = max(seenMax, pageMax)
 		if page == 1 {
 			pageOneMax = pageMax
 			pageOneETag = pageData.ETag
@@ -879,9 +962,9 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 					complete = true
 					break
 				}
-				// The head reached the stored runs; continue the catch-up where it stopped.
+				// The head reached the stored runs; continue the catch-up where it stopped, one page above it.
 				inGap = true
-				page = max(backfillPage, page+1)
+				page = max(backfillPage-1, page+1)
 				resumePage = page
 				continue
 			}
@@ -1073,6 +1156,12 @@ func (s *Service) fetchJobs(ctx context.Context, project model.Project, workflow
 			result.Requests++
 			s.noteErr(state, err)
 			s.opt.Logf("jobs for %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+			// GitHub answers 404 for a run that was deleted or whose retention ended. Left stored, it would come back as a candidate every sync and take a slot, and still count in the metrics; it is dropped as refreshUnfinished drops one.
+			if isNotFound(err) {
+				if err := s.st.DeleteRun(ctx, project.ID, runID); err != nil {
+					s.opt.Logf("drop %s %s#%d: %v", project.FullName, workflow.Name, runID, err)
+				}
+			}
 			continue
 		}
 		result.Requests += max(jobs.Requests, 1)

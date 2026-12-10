@@ -148,6 +148,20 @@ func (s *Store) UpsertOrg(ctx context.Context, login string) (int64, error) {
 	return id, err
 }
 
+// FindOrgLogin returns the login of the stored org matching login in any letter case, as GitHub matches it, or "" when there is none. Of several spellings, the org that has projects wins, then the exact spelling, then the oldest.
+func (s *Store) FindOrgLogin(ctx context.Context, login string) (string, error) {
+	var stored string
+	err := s.pool.QueryRow(ctx,
+		`SELECT o.login FROM orgs o
+		 WHERE lower(o.login) = lower($1)
+		 ORDER BY EXISTS (SELECT 1 FROM projects p WHERE p.org_id = o.id) DESC, o.login = $1 DESC, o.id
+		 LIMIT 1`, login).Scan(&stored)
+	if err == pgx.ErrNoRows {
+		return "", nil
+	}
+	return stored, err
+}
+
 // UpsertProject returns the project, creating or refreshing it. A non-zero githubID is GitHub's repository id: a project already holding it is renamed to fullName instead of a second project being created. Zero matches by name only.
 func (s *Store) UpsertProject(ctx context.Context, orgID, githubID int64, fullName string, archived bool) (model.Project, error) {
 	tx, err := s.pool.Begin(ctx)
@@ -747,6 +761,18 @@ func (s *Store) UpsertWorkflow(ctx context.Context, projectID, workflowID int64,
 		     auto_selected = CASE WHEN project_workflows.selected = project_workflows.auto_selected
 		         THEN EXCLUDED.auto_selected ELSE project_workflows.auto_selected END`,
 		projectID, workflowID, name, path, selected)
+	return err
+}
+
+// DeselectUnlistedWorkflows deselects the workflows of a project that are not in listed, the ids GitHub lists now, including ones selected by hand: GitHub has no runs left for them. The heuristic takes such a workflow back if it is listed again.
+func (s *Store) DeselectUnlistedWorkflows(ctx context.Context, projectID int64, listed []int64) error {
+	if listed == nil {
+		listed = []int64{}
+	}
+	_, err := s.pool.Exec(ctx,
+		`UPDATE project_workflows SET selected = false, auto_selected = false
+		 WHERE project_id = $1 AND NOT (workflow_id = ANY($2)) AND (selected OR auto_selected)`,
+		projectID, listed)
 	return err
 }
 

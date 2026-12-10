@@ -758,3 +758,52 @@ func TestJobTimingIgnoresJobsOfEarlierAttempts(t *testing.T) {
 		t.Errorf("row = start %v duration %ds; want start %v duration %ds", rows[0].StartedAt, rows[0].DurationSec, rerunJobStart, 8*60)
 	}
 }
+
+func TestFindOrgLoginMatchesAnyLetterCase(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	testProject(t, st, "nsgo-dev/nsgo")
+	// A stray spelling left by an earlier discovery has no projects.
+	if _, err := st.UpsertOrg(ctx, "NSGO-Dev"); err != nil {
+		t.Fatalf("UpsertOrg: %v", err)
+	}
+	for _, typed := range []string{"NSGO-Dev", "Nsgo-DEV", "nsgo-dev"} {
+		if got, err := st.FindOrgLogin(ctx, typed); err != nil || got != "nsgo-dev" {
+			t.Errorf("FindOrgLogin(%q) = %q, %v; want nsgo-dev, the org with projects", typed, got, err)
+		}
+	}
+	if got, err := st.FindOrgLogin(ctx, "other"); err != nil || got != "" {
+		t.Errorf("FindOrgLogin(other) = %q, %v; want none", got, err)
+	}
+}
+
+func TestDeselectUnlistedWorkflows(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 1, "CI", "ci.yml", true)
+	_ = st.UpsertWorkflow(ctx, project.ID, 2, "Build", "build.yml", true)
+	_ = st.UpsertWorkflow(ctx, project.ID, 3, "Release", "release.yml", false)
+	// Release was selected by hand.
+	if _, err := st.pool.Exec(ctx, `UPDATE project_workflows SET selected = true WHERE project_id = $1 AND workflow_id = 3`, project.ID); err != nil {
+		t.Fatalf("manual update: %v", err)
+	}
+	if err := st.DeselectUnlistedWorkflows(ctx, project.ID, []int64{1}); err != nil {
+		t.Fatalf("DeselectUnlistedWorkflows: %v", err)
+	}
+	selected, _ := st.ListSelectedWorkflows(ctx, project.ID)
+	if len(selected) != 1 || selected[0].WorkflowID != 1 {
+		t.Errorf("selected = %+v, want only the listed CI", selected)
+	}
+	// Build is listed again and the heuristic takes it back.
+	_ = st.UpsertWorkflow(ctx, project.ID, 2, "Build", "build.yml", true)
+	if selected, _ := st.ListSelectedWorkflows(ctx, project.ID); len(selected) != 2 {
+		t.Errorf("selected after Build returned = %+v, want CI and Build", selected)
+	}
+	if err := st.DeselectUnlistedWorkflows(ctx, project.ID, nil); err != nil {
+		t.Fatalf("DeselectUnlistedWorkflows with no workflows: %v", err)
+	}
+	if selected, _ := st.ListSelectedWorkflows(ctx, project.ID); len(selected) != 0 {
+		t.Errorf("selected with no workflows listed = %+v", selected)
+	}
+}
