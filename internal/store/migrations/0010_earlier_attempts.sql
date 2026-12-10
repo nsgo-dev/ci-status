@@ -1,0 +1,2 @@
+-- prior_conclusion holds only the attempt before the stored one, so a third attempt would drop the first. earlier_attempts keeps the results of the attempts before the prior one, oldest first, as {"conclusion", "completed_at"} objects, so the game still replays the first attempt's failure and the second's kill.
+ALTER TABLE ci_metrics ADD COLUMN earlier_attempts jsonb NOT NULL DEFAULT '[]'::jsonb;

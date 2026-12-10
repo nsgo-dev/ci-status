@@ -415,7 +415,12 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		     prior_attempt_wanted = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1)
 		         THEN CASE WHEN ci_metrics.status = 'completed' THEN 0 ELSE EXCLUDED.run_attempt - 1 END
 		         ELSE ci_metrics.prior_attempt_wanted END,
-		     -- A completed attempt replaced by a re-run, seen running or with a higher attempt number than a known stored one, becomes the prior result.
+		     -- A completed attempt replaced by a re-run, seen running or with a higher attempt number than a known stored one, becomes the prior result, and the prior result it displaces joins the earlier attempts.
+		     earlier_attempts = CASE WHEN ci_metrics.status = 'completed' AND ci_metrics.prior_conclusion <> ''
+		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
+		         THEN ci_metrics.earlier_attempts || jsonb_build_array(jsonb_build_object(
+		              'conclusion', ci_metrics.prior_conclusion, 'completed_at', ci_metrics.prior_completed_at))
+		         ELSE ci_metrics.earlier_attempts END,
 		     prior_conclusion = CASE WHEN ci_metrics.status = 'completed'
 		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
 		         THEN ci_metrics.conclusion ELSE ci_metrics.prior_conclusion END,
@@ -486,11 +491,15 @@ func (s *Store) PriorAttemptsWanted(ctx context.Context, projectID int64, limit 
 	return wanted, rows.Err()
 }
 
-// SetPriorAttempt stores the result of a wanted earlier attempt of a run as its prior result and stops wanting it. An empty conclusion, for an attempt GitHub cannot give, only stops wanting it. Nothing changes when the run now wants another attempt.
+// SetPriorAttempt stores the result of a wanted earlier attempt of a run as its prior result, moving any prior result it displaces to the earlier attempts, and stops wanting it. An empty conclusion, for an attempt GitHub cannot give, only stops wanting it. Nothing changes when the run now wants another attempt.
 func (s *Store) SetPriorAttempt(ctx context.Context, projectID, runID int64, attempt int, conclusion string, completedAt *time.Time) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE ci_metrics
-		 SET prior_conclusion = CASE WHEN $4 = '' THEN prior_conclusion ELSE $4 END,
+		 SET earlier_attempts = CASE WHEN $4 <> '' AND prior_conclusion <> ''
+		         THEN earlier_attempts || jsonb_build_array(jsonb_build_object(
+		              'conclusion', prior_conclusion, 'completed_at', prior_completed_at))
+		         ELSE earlier_attempts END,
+		     prior_conclusion = CASE WHEN $4 = '' THEN prior_conclusion ELSE $4 END,
 		     prior_completed_at = CASE WHEN $4 = '' THEN prior_completed_at ELSE $5 END,
 		     prior_attempt_wanted = 0
 		 WHERE project_id = $1 AND run_id = $2 AND prior_attempt_wanted = $3`,
@@ -951,7 +960,7 @@ func (s *Store) ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error
 func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *time.Time) ([]model.MetricRow, error) {
 	query := `SELECT m.project_id, m.run_id, m.workflow_id, m.workflow, m.event, m.branch, m.conclusion,
 	                 m.status, m.duration_s, m.run_created_at, m.run_started_at,
-	                 m.run_completed_at, m.prior_conclusion, m.prior_completed_at
+	                 m.run_completed_at, m.prior_conclusion, m.prior_completed_at, m.earlier_attempts
 	          FROM ci_metrics m
 	          JOIN project_workflows w ON w.project_id = m.project_id
 	               AND w.workflow_id = m.workflow_id AND w.selected
@@ -977,7 +986,7 @@ func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *ti
 		var row model.MetricRow
 		if err := rows.Scan(&row.ProjectID, &row.RunID, &row.WorkflowID, &row.Workflow, &row.Event,
 			&row.Branch, &row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
-			&row.StartedAt, &row.CompletedAt, &row.PriorConclusion, &row.PriorCompletedAt); err != nil {
+			&row.StartedAt, &row.CompletedAt, &row.PriorConclusion, &row.PriorCompletedAt, &row.EarlierAttempts); err != nil {
 			return nil, err
 		}
 		result = append(result, row)

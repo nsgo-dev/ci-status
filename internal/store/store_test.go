@@ -1128,3 +1128,66 @@ func TestRunListingsCarryTheAttempt(t *testing.T) {
 		}
 	}
 }
+
+// S3-B02: each further re-run keeps the results of every attempt before it, not only the last one.
+func TestReRunsKeepEveryEarlierAttempt(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	created := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	first := completedRun(1, 42, "failure", created)
+	first.RunAttempt = 1
+	upsertTestRun(t, st, project.ID, first)
+	second := first
+	secondEnd := created.Add(time.Hour)
+	second.RunAttempt, second.Conclusion, second.CompletedAt = 2, "success", &secondEnd
+	upsertTestRun(t, st, project.ID, second)
+	third := second
+	thirdEnd := created.Add(2 * time.Hour)
+	third.RunAttempt, third.CompletedAt = 3, &thirdEnd
+	upsertTestRun(t, st, project.ID, third)
+
+	rows, err := st.ListAllMetricRows(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	row := rows[0]
+	if row.PriorConclusion != "success" || !row.PriorCompletedAt.Equal(secondEnd) {
+		t.Errorf("prior = %q %v, want attempt 2's success", row.PriorConclusion, row.PriorCompletedAt)
+	}
+	if len(row.EarlierAttempts) != 1 || row.EarlierAttempts[0].Conclusion != "failure" ||
+		row.EarlierAttempts[0].CompletedAt == nil || !row.EarlierAttempts[0].CompletedAt.Equal(*first.CompletedAt) {
+		t.Errorf("earlier attempts = %+v, want attempt 1's failure", row.EarlierAttempts)
+	}
+
+	// Attempt 4 is seen running, then attempt 5 after attempt 4 finished unseen; the result read for attempt 4 pushes attempt 3 back too.
+	fourth := third
+	fourth.RunAttempt, fourth.Status, fourth.Conclusion, fourth.CompletedAt = 4, "in_progress", "", nil
+	upsertTestRun(t, st, project.ID, fourth)
+	fifth := fourth
+	fifth.RunAttempt = 5
+	upsertTestRun(t, st, project.ID, fifth)
+	fourthEnd := created.Add(150 * time.Minute)
+	if err := st.SetPriorAttempt(ctx, project.ID, 1, 4, "failure", &fourthEnd); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = st.ListAllMetricRows(ctx)
+	row = rows[0]
+	if row.PriorConclusion != "failure" || !row.PriorCompletedAt.Equal(fourthEnd) {
+		t.Errorf("prior = %q %v, want attempt 4's failure", row.PriorConclusion, row.PriorCompletedAt)
+	}
+	var got []string
+	for _, attempt := range row.EarlierAttempts {
+		got = append(got, fmt.Sprintf("%s@%s", attempt.Conclusion, attempt.CompletedAt.UTC().Format(time.RFC3339)))
+	}
+	want := []string{
+		"failure@" + first.CompletedAt.UTC().Format(time.RFC3339),
+		"success@" + secondEnd.UTC().Format(time.RFC3339),
+		"success@" + thirdEnd.UTC().Format(time.RFC3339),
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("earlier attempts = %v, want %v", got, want)
+	}
+}

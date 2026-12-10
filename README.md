@@ -86,8 +86,8 @@ no platform token default to Linux; their shares are of sampled job time. Job sa
 labeled as sampled where they are partial.
 
 `game` adds the page view of the same window: per-repository level, streak,
-last 14 conclusions, current workflows, running and queued counts, a
-repository BUG boss, with the branch it sits on, from the latest default-branch failure that no default-branch success of the same or a newer run has fixed yet (a workflow that has not failed again for seven days stops counting; pull request runs never count, even from a branch named like the default branch; a re-run keeps the result of the attempt it replaced, read from GitHub when that attempt finished between two syncs, so re-running the failed run keeps the boss while it runs and kills it when it passes), the peace banner's start (the last time a boss was killed, cleared or expired), today's runs,
+last 14 conclusions, current workflows, running and queued counts (archived and disabled repositories, no longer synced, never count as running), a
+repository BUG boss, with the branch it sits on, from the latest default-branch failure that no default-branch success of the same or a newer run has fixed yet (a workflow that has not failed again for seven days stops counting; pull request runs never count, even from a branch named like the default branch; a re-run keeps the results of every attempt it replaced, read from GitHub when an attempt finished between two syncs, so re-running the failed run keeps the boss while it runs and kills it when it passes, and a later re-run keeps that kill), the peace banner's start (the last time a boss was killed, cleared or expired), today's runs,
 success rate and median duration, quest progress, the best combo, and a 7×24
 heat grid. The page computes no statistics of its own; it renders this block.
 

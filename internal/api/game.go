@@ -461,13 +461,19 @@ func playGame(now time.Time, projects map[int64]model.Project, rows []model.Metr
 			ledger.names[key] = row.Workflow
 			nameOrders[key] = order
 		}
-		// A re-run replaced the stored result; the attempt before it is replayed first, so the failure a re-run is fixing stays a boss while it runs and its success is a fix.
-		if row.PriorConclusion != "" && row.PriorCompletedAt != nil {
+		// A re-run replaced the stored result; the attempts before it are replayed first, so the failure a re-run is fixing stays a boss while it runs and its success is a fix, and a further re-run does not erase what the earlier attempts did.
+		attempts := append(append([]model.AttemptResult{}, row.EarlierAttempts...),
+			model.AttemptResult{Conclusion: row.PriorConclusion, CompletedAt: row.PriorCompletedAt})
+		for _, attempt := range attempts {
+			if attempt.Conclusion == "" || attempt.CompletedAt == nil {
+				continue
+			}
 			prior := row
 			prior.Status = "completed"
-			prior.Conclusion = row.PriorConclusion
-			prior.CompletedAt = row.PriorCompletedAt
+			prior.Conclusion = attempt.Conclusion
+			prior.CompletedAt = attempt.CompletedAt
 			prior.DurationSec = 0
+			prior.EarlierAttempts = nil
 			completed = append(completed, prior)
 		}
 		if row.Status == "completed" {
@@ -784,7 +790,11 @@ func (l *gameLedger) workflowsOf(project int64, starts map[gameFlowKey]gameEvent
 		}
 		if event, ok := starts[key]; ok {
 			entry.item.ID = key.workflow
-			entry.item.Name = event.Workflow
+			// The run in progress may be a re-run carrying the name from before a rename; the card shows the workflow's current name.
+			entry.item.Name = l.names[key]
+			if entry.item.Name == "" {
+				entry.item.Name = event.Workflow
+			}
 			entry.item.State = "running"
 			entry.item.Progress = event.Progress
 			entry.rank = 0

@@ -76,6 +76,14 @@ type MetricRow struct {
 	// PriorConclusion and PriorCompletedAt are the result of the run's attempt before the stored one, kept when a re-run replaced a completed attempt; empty and nil otherwise.
 	PriorConclusion  string
 	PriorCompletedAt *time.Time
+	// EarlierAttempts are the results of the attempts before the prior one, oldest first, kept when another re-run replaced a run that already held a prior result.
+	EarlierAttempts []AttemptResult
+}
+
+// AttemptResult is the result of one earlier attempt of a run.
+type AttemptResult struct {
+	Conclusion  string     `json:"conclusion"`
+	CompletedAt *time.Time `json:"completed_at"`
 }
 
 // PriorAttempt names an earlier attempt of a stored run whose result is still to be read from GitHub.
