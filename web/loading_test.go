@@ -53,7 +53,7 @@ func TestPanelsWaitForTheFirstSnapshot(t *testing.T) {
 			t.Errorf("%s shows placeholder data before the first snapshot", panel)
 		}
 	}
-	if !app.Exists("text:正在读取 CI 数据…") {
+	if !app.Exists("text:正在读取 CI 数据") {
 		t.Error("loading card does not say what it is waiting for")
 	}
 
