@@ -170,6 +170,7 @@ func buildObservatory(now time.Time, days int, org string, projects []model.Proj
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
 	org = observatoryOrg(org, projects)
 	projects, rows, jobs, recent, all, activeRuns = scopeToOrg(org, projects, rows, jobs, recent, all, activeRuns)
+	activeRuns = runningRuns(activeRuns, projects)
 	windowRows := make([]model.MetricRow, 0, len(rows))
 	for _, row := range rows {
 		if !row.CreatedAt.Before(since) {
@@ -336,6 +337,23 @@ func runningRows(rows []model.MetricRow, projects []model.Project) []model.Metri
 			continue
 		}
 		out = append(out, row)
+	}
+	return out
+}
+
+// runningRuns drops the runs in progress of archived and disabled projects, which are no longer synced and so never finish; the game then agrees with the pulse and peak.
+func runningRuns(runs []model.RunRow, projects []model.Project) []model.RunRow {
+	stale := map[int64]bool{}
+	for _, project := range projects {
+		if project.Archived || !project.Enabled {
+			stale[project.ID] = true
+		}
+	}
+	out := make([]model.RunRow, 0, len(runs))
+	for _, run := range runs {
+		if !stale[run.ProjectID] {
+			out = append(out, run)
+		}
 	}
 	return out
 }

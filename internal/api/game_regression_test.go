@@ -283,3 +283,84 @@ func TestGameBossCarriesItsBranch(t *testing.T) {
 		t.Fatalf("boss = %+v, want it on master", game.Boss)
 	}
 }
+
+// S3-B02: a third attempt keeps the results of the first two, so the failure, kill, XP and coins of the first re-run stay in the ledger.
+func TestGameThirdAttemptKeepsEveryEarlierAttempt(t *testing.T) {
+	created := gameTestNow.Add(-3 * time.Hour)
+	failedAt := created.Add(10 * time.Minute)
+	passedAt := created.Add(30 * time.Minute)
+	second := gameTestDone(gameTestRun(50, 10, "Test", "main", "success", 0, created), passedAt)
+	second.PriorConclusion, second.PriorCompletedAt = "failure", &failedAt
+	before := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{second})
+	if before.kills != 1 {
+		t.Fatalf("kills = %d after the second attempt, want 1", before.kills)
+	}
+	beforeCoins := before.coins + before.questRewards()
+
+	// Attempt 3 passes again: attempt 2 becomes the prior result and attempt 1 moves to the earlier attempts.
+	third := gameTestDone(second, gameTestNow.Add(-time.Hour))
+	third.PriorConclusion, third.PriorCompletedAt = "success", &passedAt
+	third.EarlierAttempts = []model.AttemptResult{{Conclusion: "failure", CompletedAt: &failedAt}}
+	after := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{third})
+	if after.kills != 1 || after.xp < before.xp {
+		t.Errorf("kills = %d, xp = %d after the third attempt; want the first re-run's kill and at least %d xp", after.kills, after.xp, before.xp)
+	}
+	if coins := after.coins + after.questRewards(); coins < beforeCoins {
+		t.Errorf("coins = %d after the third attempt, want at least %d", coins, beforeCoins)
+	}
+	if !after.bossEnd.Equal(passedAt) {
+		t.Errorf("boss end = %v, want the kill at %v", after.bossEnd, passedAt)
+	}
+}
+
+// S3-B06: a run left in progress in an archived or disabled project is not building in the game.
+func TestGameIgnoresRunsOfUnsyncedProjects(t *testing.T) {
+	started := gameTestNow.Add(-30 * time.Minute)
+	projects := []model.Project{
+		{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/app", DefaultBranch: "main", Enabled: true},
+		{ID: 2, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/old", DefaultBranch: "main", Enabled: true, Archived: true},
+		{ID: 3, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/off", DefaultBranch: "main", Enabled: false},
+	}
+	var rows []model.MetricRow
+	var active []model.RunRow
+	for _, project := range projects {
+		rows = append(rows, model.MetricRow{ProjectID: project.ID, RunID: project.ID, WorkflowID: 10, Workflow: "CI",
+			Branch: "main", Status: "in_progress", CreatedAt: started, StartedAt: &started})
+		run := gameActive(project.ID, project.ID, 10, project.FullName, "CI", "main", project.ID, started)
+		run.StartedAt = &started
+		active = append(active, run)
+	}
+	result := buildObservatory(gameTestNow, 7, "nsgo-dev", projects, rows, nil, nil, rows, active)
+	if result.Game.Running != result.Readouts.PeakConcurrency || result.Game.Running != 1 {
+		t.Errorf("game running = %d, peak = %d; want only the enabled project's run", result.Game.Running, result.Readouts.PeakConcurrency)
+	}
+	for _, repo := range result.Game.Repos {
+		if repo.FullName != "nsgo-dev/app" && (repo.Running != 0 || repo.Status == "running") {
+			t.Errorf("repo %s running = %d, status %q; want it not building", repo.FullName, repo.Running, repo.Status)
+		}
+	}
+	for _, event := range result.Game.Events {
+		if event.RepoID != "nsgo-dev/app" {
+			t.Errorf("event %+v from an unsynced project", event)
+		}
+	}
+}
+
+// S3-B16: a re-run of a run created before a rename shows the workflow under its current name while it runs.
+func TestGameRunningWorkflowUsesTheCurrentName(t *testing.T) {
+	old := gameTestRun(1, 10, "Build", "main", "success", 100, gameTestNow.Add(-5*time.Hour))
+	renamed := gameTestRun(2, 10, "CI", "main", "success", 100, gameTestNow.Add(-3*time.Hour))
+	rerun := old
+	rerun.Status, rerun.Conclusion = "in_progress", ""
+	completed := old.CreatedAt.Add(100 * time.Second)
+	rerun.PriorConclusion, rerun.PriorCompletedAt = "success", &completed
+	project := gameTestProjects()[1]
+	started := gameTestNow.Add(-5 * time.Minute)
+	run := gameActive(1, 1, 10, project.FullName, "Build", "main", 1, old.CreatedAt)
+	run.StartedAt = &started
+	game := buildGame(gameTestNow, 7, "nsgo-dev", []model.Project{project}, []model.MetricRow{rerun, renamed}, []model.RunRow{run}, nil)
+	repo := findGameRepo(game, "nsgo")
+	if repo == nil || len(repo.Workflows) != 1 || repo.Workflows[0].Name != "CI" || repo.Workflows[0].State != "running" {
+		t.Errorf("repo = %+v, want workflow 10 running under its current name CI", repo)
+	}
+}

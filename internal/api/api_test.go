@@ -684,7 +684,7 @@ func TestObservatoryPulseSeesRunsCreatedBeforeOneDayWindow(t *testing.T) {
 
 func TestObservatoryGameAggregates(t *testing.T) {
 	now := time.Now()
-	project := model.Project{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", DefaultBranch: "main"}
+	project := model.Project{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", DefaultBranch: "main", Enabled: true}
 	rows := []model.MetricRow{
 		{RunID: 1, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Conclusion: "failure", Status: "completed",
 			DurationSec: 600, CreatedAt: now.Add(-3 * time.Hour)},
