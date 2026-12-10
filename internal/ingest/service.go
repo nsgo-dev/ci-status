@@ -840,6 +840,14 @@ func isCIWorkflow(workflow github.Workflow) bool {
 	return false
 }
 
+// catchUpStepBack is how many pages above backfillPage a resumed catch-up starts: one when the page budget also covers backfillPage, so the re-read never takes the place of progress.
+func catchUpStepBack(state *projectSync) int {
+	if state.pages >= 2 {
+		return 1
+	}
+	return 0
+}
+
 func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workflow model.Workflow, state *projectSync, jobRunBudget *int) (model.SyncResult, error) {
 	result := model.SyncResult{ProjectFullName: project.FullName, Workflow: workflow.Name, Status: "done"}
 	owner, repo, ok := splitFullName(project.FullName)
@@ -863,7 +871,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		}
 	}()
 
-	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage. New runs push older ones to later pages, but deleted runs pull them up to earlier ones, so the catch-up resumes one page above backfillPage: the page re-read overlaps the stored runs unless more than a page of runs above them were deleted.
+	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage. New runs push older ones to later pages, but deleted runs pull them up to earlier ones, so the catch-up resumes one page above backfillPage: the page re-read overlaps the stored runs unless more than a page of runs above them were deleted. That step back is taken only when the budget also covers backfillPage itself, since a re-read page alone moves the catch-up no further and a workflow left one page per sync would re-read it forever.
 	watermark := workflow.WatermarkRunID
 	backfillTop, backfillPage := workflow.BackfillTopRunID, workflow.BackfillPage
 	storedTop := max(watermark, backfillTop)
@@ -921,7 +929,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			}
 			inGap = true
 			resumePage = backfillPage
-			page = max(backfillPage-1, 2)
+			page = max(backfillPage-catchUpStepBack(state), 2)
 			continue
 		}
 		state.pages--
@@ -970,7 +978,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 				}
 				// The head reached the stored runs; continue the catch-up where it stopped, one page above it.
 				inGap = true
-				page = max(backfillPage-1, page+1)
+				page = max(backfillPage-catchUpStepBack(state), page+1)
 				resumePage = page
 				continue
 			}
