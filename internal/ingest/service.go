@@ -26,6 +26,8 @@ const (
 	maxRunPages = 10
 	// unfinishedRunsPerWorkflow caps how many stored queued or running runs outside the listed pages are re-read per sync.
 	unfinishedRunsPerWorkflow = 5
+	// priorAttemptsPerSync caps how many earlier attempts of re-run runs, finished before any sync saw them, are read per project sync.
+	priorAttemptsPerSync = 5
 )
 
 var (
@@ -96,6 +98,8 @@ type Store interface {
 	UnfinishedRuns(ctx context.Context, projectID, workflowID, skipFrom, skipTo int64, limit int) ([]int64, error)
 	DeleteRun(ctx context.Context, projectID, runID int64) error
 	TouchRun(ctx context.Context, projectID, runID int64) error
+	PriorAttemptsWanted(ctx context.Context, projectID int64, limit int) ([]model.PriorAttempt, error)
+	SetPriorAttempt(ctx context.Context, projectID, runID int64, attempt int, conclusion string, completedAt *time.Time) error
 	SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
 	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
@@ -678,9 +682,49 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	}
 	if project.LastSyncedAt != nil {
 		s.probeRunning(runCtx, project, workflows, state, &result)
+		s.readPriorAttempts(runCtx, project, state, &result)
 	}
 	s.touchProject(ctx, project.ID, state.rateLimited)
 	return result, syncErr
+}
+
+// readPriorAttempts reads the result of attempts that finished before any sync saw them completed: a run last seen running, or first seen, on a later attempt. A re-run within the gap between two syncs of a project is common, and without the earlier attempt's failure the game would show no boss and credit no fix.
+func (s *Service) readPriorAttempts(ctx context.Context, project model.Project, state *projectSync, result *model.SyncResult) {
+	owner, repo, ok := splitFullName(project.FullName)
+	if !ok || s.halted(ctx, state) {
+		return
+	}
+	wanted, err := s.st.PriorAttemptsWanted(ctx, project.ID, priorAttemptsPerSync)
+	if err != nil {
+		s.opt.Logf("prior attempts for %s: %v", project.FullName, err)
+		return
+	}
+	for _, want := range wanted {
+		if s.halted(ctx, state) {
+			return
+		}
+		run, err := s.gh.GetRunAttempt(ctx, owner, repo, want.RunID, want.Attempt)
+		result.Requests++
+		conclusion := ""
+		var completedAt *time.Time
+		switch {
+		case err == nil:
+			// The attempt's own completion is its updated_at, as for a run.
+			if metric := buildMetric(*run); metric.Status == "completed" && metric.Conclusion != "" {
+				conclusion, completedAt = metric.Conclusion, metric.CompletedAt
+			}
+		case isNotFound(err):
+			// The run was deleted or its retention ended; the attempt will never be readable.
+		default:
+			s.noteErr(state, err)
+			s.opt.Logf("attempt %d of %s#%d: %v", want.Attempt, project.FullName, want.RunID, err)
+			continue
+		}
+		if err := s.st.SetPriorAttempt(ctx, project.ID, want.RunID, want.Attempt, conclusion, completedAt); err != nil {
+			s.opt.Logf("store attempt %d of %s#%d: %v", want.Attempt, project.FullName, want.RunID, err)
+			return
+		}
+	}
 }
 
 // probeRunning stores the repository's queued and running runs of selected workflows. A re-run keeps its id and creation time, so it can sit below the pages a sync reads; seen queued or running here, it is then refreshed until it completes. A re-run that starts and finishes between two syncs of the project is not seen.

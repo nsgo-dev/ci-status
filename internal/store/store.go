@@ -406,11 +406,15 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		    project_id, run_id, workflow_id, workflow_path, workflow, display_title,
 		    head_sha, event, branch, status, conclusion, run_created_at,
 		    run_started_at, run_completed_at, duration_s, jobs_total, jobs_failed,
-		    pr_number, html_url, run_attempt)
+		    pr_number, html_url, run_attempt, prior_attempt_wanted)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-		         $15, $16, $17, $18, $19, $20)
+		         $15, $16, $17, $18, $19, $20, GREATEST($20::integer - 1, 0))
 		 ON CONFLICT (project_id, run_id) DO UPDATE
 		 SET workflow_id = EXCLUDED.workflow_id,
+		     -- A later attempt replacing one that was not stored completed means the attempt before it finished unseen; its result has to be read from GitHub. One replacing a stored completed attempt takes that attempt as its prior below.
+		     prior_attempt_wanted = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1)
+		         THEN CASE WHEN ci_metrics.status = 'completed' THEN 0 ELSE EXCLUDED.run_attempt - 1 END
+		         ELSE ci_metrics.prior_attempt_wanted END,
 		     -- A completed attempt replaced by a re-run, seen running or with a higher attempt number than a known stored one, becomes the prior result.
 		     prior_conclusion = CASE WHEN ci_metrics.status = 'completed'
 		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
@@ -458,6 +462,40 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		return false, err
 	}
 	return inserted, nil
+}
+
+// PriorAttemptsWanted returns up to limit runs of a project, newest first, whose earlier attempt finished before any sync saw it completed, with the attempt to read.
+func (s *Store) PriorAttemptsWanted(ctx context.Context, projectID int64, limit int) ([]model.PriorAttempt, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT run_id, prior_attempt_wanted FROM ci_metrics
+		 WHERE project_id = $1 AND prior_attempt_wanted > 0
+		 ORDER BY run_created_at DESC, run_id DESC
+		 LIMIT $2`, projectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var wanted []model.PriorAttempt
+	for rows.Next() {
+		var attempt model.PriorAttempt
+		if err := rows.Scan(&attempt.RunID, &attempt.Attempt); err != nil {
+			return nil, err
+		}
+		wanted = append(wanted, attempt)
+	}
+	return wanted, rows.Err()
+}
+
+// SetPriorAttempt stores the result of a wanted earlier attempt of a run as its prior result and stops wanting it. An empty conclusion, for an attempt GitHub cannot give, only stops wanting it. Nothing changes when the run now wants another attempt.
+func (s *Store) SetPriorAttempt(ctx context.Context, projectID, runID int64, attempt int, conclusion string, completedAt *time.Time) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE ci_metrics
+		 SET prior_conclusion = CASE WHEN $4 = '' THEN prior_conclusion ELSE $4 END,
+		     prior_completed_at = CASE WHEN $4 = '' THEN prior_completed_at ELSE $5 END,
+		     prior_attempt_wanted = 0
+		 WHERE project_id = $1 AND run_id = $2 AND prior_attempt_wanted = $3`,
+		projectID, runID, attempt, conclusion, completedAt)
+	return err
 }
 
 // SaveJobs replaces one run's jobs, updates its counters, and marks it
@@ -1025,7 +1063,7 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 	 LIMIT $1`, limit)
 }
 
-// ListLatestCompletedRuns returns, newest completion first, the limit most recently completed runs of the projects of org (its login matched in any letter case) together with the perProject latest of each of those projects, so a re-run of an old run that finished just now is among them, another org's runs never take the place of this one's, and a quiet project still has its own latest runs. The ids are collected first, as an array, so both limits walk their indexes and the rows are then read by primary key instead of a scan of every run.
+// ListLatestCompletedRuns returns, newest completion first, the limit most recently completed runs of the projects of org (its login matched in any letter case) together with the perProject latest of each of those projects, so a re-run of an old run that finished just now is among them, another org's runs never take the place of this one's, and a quiet project still has its own latest passed or failed runs, which its card lists, even when its newest runs were cancelled or skipped. The ids are collected first, as an array, so both limits walk their indexes and the rows are then read by primary key instead of a scan of every run.
 func (s *Store) ListLatestCompletedRuns(ctx context.Context, org string, limit, perProject int) ([]model.RunRow, error) {
 	return s.queryRunRows(ctx, runRowsSQL+`
 	 WHERE m.id = ANY (ARRAY(
@@ -1045,6 +1083,7 @@ func (s *Store) ListLatestCompletedRuns(ctx context.Context, org string, limit, 
 	              JOIN project_workflows w ON w.project_id = m.project_id
 	                   AND w.workflow_id = m.workflow_id AND w.selected
 	              WHERE m.project_id = p.id AND m.status = 'completed'
+	                AND m.conclusion IN ('success', 'failure', 'timed_out', 'startup_failure', 'action_required')
 	              ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC
 	              LIMIT $3) latest
 	        WHERE lower(o.login) = lower($1))))

@@ -128,7 +128,7 @@ func (f *fakeStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow
 	return all, nil
 }
 
-// ListLatestCompletedRuns orders the org's completed runs by completion time, newest first, and keeps the limit newest plus the perProject newest of each project, as the store does.
+// ListLatestCompletedRuns orders the org's completed runs by completion time, newest first, and keeps the limit newest plus the perProject newest passed or failed runs of each project, as the store does.
 func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, org string, limit, perProject int) ([]model.RunRow, error) {
 	inOrg := map[int64]bool{}
 	for _, project := range f.projects {
@@ -154,8 +154,12 @@ func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, org string, limit
 	kept := make([]model.RunRow, 0, len(all))
 	perProjectSeen := map[int64]int{}
 	for i, run := range all {
-		perProjectSeen[run.ProjectID]++
-		if i < limit || perProjectSeen[run.ProjectID] <= perProject {
+		decided := run.Conclusion == "success" || run.Conclusion == "failure" || run.Conclusion == "timed_out" ||
+			run.Conclusion == "startup_failure" || run.Conclusion == "action_required"
+		if decided {
+			perProjectSeen[run.ProjectID]++
+		}
+		if i < limit || (decided && perProjectSeen[run.ProjectID] <= perProject) {
 			kept = append(kept, run)
 		}
 	}

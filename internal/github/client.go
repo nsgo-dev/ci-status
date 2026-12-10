@@ -155,7 +155,15 @@ func (c *HTTPClient) ListRepoRuns(ctx context.Context, owner, repo string, opts 
 
 // GetRun returns one workflow run.
 func (c *HTTPClient) GetRun(ctx context.Context, owner, repo string, runID int64) (*RunPayload, error) {
-	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d", url.PathEscape(owner), url.PathEscape(repo), runID)
+	return c.getRun(ctx, fmt.Sprintf("/repos/%s/%s/actions/runs/%d", url.PathEscape(owner), url.PathEscape(repo), runID))
+}
+
+// GetRunAttempt returns one attempt of a workflow run, as it was when that attempt ended.
+func (c *HTTPClient) GetRunAttempt(ctx context.Context, owner, repo string, runID int64, attempt int) (*RunPayload, error) {
+	return c.getRun(ctx, fmt.Sprintf("/repos/%s/%s/actions/runs/%d/attempts/%d", url.PathEscape(owner), url.PathEscape(repo), runID, attempt))
+}
+
+func (c *HTTPClient) getRun(ctx context.Context, path string) (*RunPayload, error) {
 	var raw json.RawMessage
 	if _, err := c.doJSON(ctx, path, nil, "", &raw); err != nil {
 		return nil, err
