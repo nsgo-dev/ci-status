@@ -292,6 +292,37 @@ func TestStatusHealthFollowsEveryProjectPassNotTheNewestRow(t *testing.T) {
 	}
 }
 
+func TestStatusHealthToleratesAFewFailingProjects(t *testing.T) {
+	now := time.Now()
+	latest := map[int64]model.SyncRun{}
+	for id := int64(1); id <= 4; id++ {
+		project := id
+		latest[id] = model.SyncRun{ID: id, ProjectID: &project, Kind: "project", Status: "done", StartedAt: now.Add(-time.Duration(id) * time.Minute)}
+	}
+	store := &fakeStore{latest: latest}
+	server := newServer(store, "")
+	defer server.Close()
+
+	run := latest[4]
+	run.Status, run.Error = "failed", "github: 404 Not Found"
+	latest[4] = run
+	if healthy, _ := statusHealth(t, server); !healthy {
+		t.Error("ingestion_healthy = false with one project of four failing")
+	}
+	// A failure older than the freshness span does not count.
+	run = latest[3]
+	run.Status, run.StartedAt = "failed", now.Add(-time.Hour)
+	latest[3] = run
+	if healthy, _ := statusHealth(t, server); !healthy {
+		t.Error("ingestion_healthy = false with one fresh failure among three fresh passes")
+	}
+	run.StartedAt = now.Add(-3 * time.Minute)
+	latest[3] = run
+	if healthy, _ := statusHealth(t, server); healthy {
+		t.Error("ingestion_healthy = true with half the projects failing")
+	}
+}
+
 func TestStatusFreshnessFollowsSyncInterval(t *testing.T) {
 	now := time.Now()
 	one := int64(1)

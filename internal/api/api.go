@@ -235,10 +235,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		workflowCount += len(list)
 	}
 
-	// Projects sync concurrently and each writes a project row plus per-workflow rows, so the newest row of any kind is an arbitrary one. Health is judged on every project's latest finished pass instead: the newest must be fresh and none of the fresh ones may have failed.
+	// Projects sync concurrently and each writes a project row plus per-workflow rows, so the newest row of any kind is an arbitrary one. Health is judged on every project's latest finished pass instead: the newest must be fresh, and fewer than half of the fresh ones may have failed. One repository GitHub keeps refusing fails only its own pass, while a broken token, database or rate limit fails most of them.
 	maxAge := s.maxSyncAge()
 	var newest *model.SyncRun
-	failed := false
+	fresh, freshFailed := 0, 0
 	for _, run := range latestSyncs {
 		if run.Status == "running" {
 			continue
@@ -246,10 +246,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if newest == nil || run.StartedAt.After(newest.StartedAt) || (run.StartedAt.Equal(newest.StartedAt) && run.ID > newest.ID) {
 			newest = &run
 		}
-		if run.Status == "failed" && now.Sub(run.StartedAt) <= maxAge {
-			failed = true
+		if now.Sub(run.StartedAt) <= maxAge {
+			fresh++
+			if run.Status == "failed" {
+				freshFailed++
+			}
 		}
 	}
+	failed := fresh > 0 && 2*freshFailed >= fresh
 	if newest == nil {
 		// No project pass has finished yet, for example before the first project sync: fall back to the newest finished row of any kind, such as discovery.
 		syncs, err := s.st.ListSyncs(r.Context(), maxSyncLimit)

@@ -65,7 +65,7 @@ The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does no
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/healthz` | database liveness |
-| `GET /api/status?days=1` | overall banner, window totals, sync freshness, stored counts; `last_sync` is the newest finished project pass, and `ingestion_healthy` holds when it started within three `SYNC_INTERVAL` ticks (at least 15 minutes) and no project pass in that span failed |
+| `GET /api/status?days=1` | overall banner, window totals, sync freshness, stored counts; `last_sync` is the newest finished project pass, and `ingestion_healthy` holds when it started within three `SYNC_INTERVAL` ticks (at least 15 minutes) and fewer than half of the projects whose latest pass started in that span failed it, so one repository GitHub keeps refusing does not mark ingestion unhealthy |
 | `GET /api/projects?days=1` | per-project window stats, 30-day buckets, CI workflows, job durations, last run |
 | `GET /api/projects/{id}/metrics?days=30` | daily buckets and stats for one project |
 | `GET /api/projects/{id}/runs?limit=20&offset=0` | recent runs for one project |
