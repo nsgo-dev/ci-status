@@ -26,6 +26,9 @@ const (
 // MaxOrgRepos is the most repositories ListOrgRepos returns; a listing this long may be cut short.
 const MaxOrgRepos = maxOrgPages * perPage
 
+// MaxWorkflows is the most workflows ListWorkflows returns; a listing this long may be cut short.
+const MaxWorkflows = maxOrgPages * perPage
+
 // HTTPClient calls the GitHub REST API.
 type HTTPClient struct {
 	baseURL    string
