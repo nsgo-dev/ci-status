@@ -356,7 +356,14 @@ func TestExistingFileWithTrailingSlashRedirects(t *testing.T) {
 	server := newServer(&fakeStore{}, dir)
 	defer server.Close()
 
-	for path, want := range map[string]string{"/index.html/": "/", "/assets/app.css/": "/assets/app.css"} {
+	for path, want := range map[string]string{
+		"/index.html/":                             "/",
+		"/assets/app.css/":                         "/assets/app.css",
+		"/%2Findex.html/":                          "/",
+		"/%2F%2Fassets/app.css/":                   "/assets/app.css",
+		"/%2Fevil.example%2F..%2Findex.html/":      "/",
+		"/%2F%2Fevil.example/..%2Fassets/app.css/": "/assets/app.css",
+	} {
 		resp, _ := doGet(t, server.URL+path, nil)
 		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != want {
 			t.Errorf("GET %s = %d Location %q, want 302 to %s", path, resp.StatusCode, resp.Header.Get("Location"), want)
