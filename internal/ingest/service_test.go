@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -100,6 +101,7 @@ type fakeGitHub struct {
 	getRuns []int64
 	// attempts answers GetRunAttempt by run id and attempt number; a missing one answers 404.
 	attempts    map[int64]map[int]github.RunPayload
+	attemptErrs map[int64]error
 	getAttempts []string
 	repoRunReqs int
 }
@@ -121,6 +123,9 @@ func (f *fakeGitHub) GetRunAttempt(_ context.Context, _, _ string, runID int64, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getAttempts = append(f.getAttempts, fmt.Sprintf("%d/%d", runID, attempt))
+	if err := f.attemptErrs[runID]; err != nil {
+		return nil, err
+	}
 	run, ok := f.attempts[runID][attempt]
 	if !ok {
 		return nil, &github.APIError{Status: 404, Message: "Not Found"}
@@ -264,10 +269,24 @@ func (f *fakeGitHub) ListJobs(_ context.Context, _, _ string, runID int64) (*git
 type memMetric struct {
 	projectID int64
 	metric    model.Metric
-	// priorWanted, priorConclusion and priorAt mirror prior_attempt_wanted, prior_conclusion and prior_completed_at.
-	priorWanted     int
+	// priorWanted, wantedSeq, failedSeq, priorConclusion, priorAt and earlier mirror attempts_wanted, attempts_wanted_at, attempts_failed_at, prior_conclusion, prior_completed_at and earlier_attempts; the sequences stand in for timestamps, 0 for NULL.
+	priorWanted     []int
+	wantedSeq       int
+	failedSeq       int
 	priorConclusion string
 	priorAt         *time.Time
+	earlier         []model.AttemptResult
+}
+
+// memAttemptsHorizon mirrors the store's attemptsHorizon.
+const memAttemptsHorizon = 7 * 24 * time.Hour
+
+func attemptRange(from, to int) []int {
+	var attempts []int
+	for attempt := from; attempt <= to; attempt++ {
+		attempts = append(attempts, attempt)
+	}
+	return attempts
 }
 
 type memStore struct {
@@ -639,7 +658,12 @@ func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byt
 	}
 	key := fmt.Sprintf("%d/%d", projectID, metric.RunID)
 	previous, exists := m.metrics[key]
-	entry := memMetric{projectID: projectID, metric: metric, priorWanted: max(metric.RunAttempt-1, 0)}
+	m.nextFetch++
+	recent := metric.StartedAt != nil && !metric.StartedAt.Before(time.Now().Add(-memAttemptsHorizon))
+	entry := memMetric{projectID: projectID, metric: metric}
+	if metric.RunAttempt > 1 && recent {
+		entry.priorWanted, entry.wantedSeq = attemptRange(1, metric.RunAttempt-1), m.nextFetch
+	}
 	if exists {
 		// Mirror the COALESCE in the SQL upsert.
 		if metric.JobsTotal == nil {
@@ -648,18 +672,42 @@ func (m *memStore) UpsertRun(_ context.Context, projectID int64, rawRun, _ []byt
 		if metric.JobsFailed == nil {
 			entry.metric.JobsFailed = previous.metric.JobsFailed
 		}
-		// Mirror the prior attempt columns.
-		entry.priorWanted, entry.priorConclusion, entry.priorAt = previous.priorWanted, previous.priorConclusion, previous.priorAt
-		if metric.RunAttempt > max(previous.metric.RunAttempt, 1) {
-			if previous.metric.Status == "completed" {
-				entry.priorWanted, entry.priorConclusion, entry.priorAt = 0, previous.metric.Conclusion, previous.metric.CompletedAt
-			} else {
-				entry.priorWanted = metric.RunAttempt - 1
+		// Mirror the attempt columns.
+		entry.priorWanted, entry.wantedSeq, entry.failedSeq = previous.priorWanted, previous.wantedSeq, previous.failedSeq
+		entry.priorConclusion, entry.priorAt, entry.earlier = previous.priorConclusion, previous.priorAt, previous.earlier
+		stored, storedDone := previous.metric.RunAttempt, previous.metric.Status == "completed"
+		if metric.RunAttempt > max(stored, 1) {
+			if storedDone {
+				if entry.priorConclusion != "" {
+					entry.earlier = append(append([]model.AttemptResult{}, entry.earlier...),
+						model.AttemptResult{Conclusion: entry.priorConclusion, CompletedAt: entry.priorAt})
+				}
+				entry.priorConclusion, entry.priorAt = previous.metric.Conclusion, previous.metric.CompletedAt
+			}
+			from := stored
+			switch {
+			case stored == 0 && storedDone:
+				from = metric.RunAttempt
+			case stored == 0:
+				from = metric.RunAttempt - 1
+			case storedDone:
+				from = stored + 1
+			}
+			if recent && from <= metric.RunAttempt-1 {
+				wanted := map[int]bool{}
+				for _, attempt := range append(append([]int{}, entry.priorWanted...), attemptRange(from, metric.RunAttempt-1)...) {
+					wanted[attempt] = true
+				}
+				entry.priorWanted = nil
+				for attempt := range wanted {
+					entry.priorWanted = append(entry.priorWanted, attempt)
+				}
+				sort.Ints(entry.priorWanted)
+				entry.wantedSeq, entry.failedSeq = m.nextFetch, 0
 			}
 		}
 	}
 	m.metrics[key] = entry
-	m.nextFetch++
 	m.fetchedSeq[key] = m.nextFetch
 	return !exists, nil
 }
@@ -669,23 +717,31 @@ func (m *memStore) PriorAttemptsWanted(_ context.Context, projectID int64, limit
 	defer m.mu.Unlock()
 	var entries []memMetric
 	for _, entry := range m.metrics {
-		if entry.projectID == projectID && entry.priorWanted > 0 {
+		if entry.projectID == projectID && len(entry.priorWanted) > 0 {
 			entries = append(entries, entry)
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		a, b := entries[i].metric, entries[j].metric
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			return a.CreatedAt.After(b.CreatedAt)
+		a, b := entries[i], entries[j]
+		if (a.failedSeq == 0) != (b.failedSeq == 0) {
+			return a.failedSeq == 0
 		}
-		return a.RunID > b.RunID
+		if a.failedSeq != b.failedSeq {
+			return a.failedSeq < b.failedSeq
+		}
+		if a.wantedSeq != b.wantedSeq {
+			return a.wantedSeq > b.wantedSeq
+		}
+		return a.metric.RunID > b.metric.RunID
 	})
 	var wanted []model.PriorAttempt
 	for _, entry := range entries {
-		if len(wanted) == limit {
-			break
+		for _, attempt := range entry.priorWanted {
+			if len(wanted) == limit {
+				return wanted, nil
+			}
+			wanted = append(wanted, model.PriorAttempt{RunID: entry.metric.RunID, Attempt: attempt})
 		}
-		wanted = append(wanted, model.PriorAttempt{RunID: entry.metric.RunID, Attempt: entry.priorWanted})
 	}
 	return wanted, nil
 }
@@ -695,13 +751,37 @@ func (m *memStore) SetPriorAttempt(_ context.Context, projectID, runID int64, at
 	defer m.mu.Unlock()
 	key := fmt.Sprintf("%d/%d", projectID, runID)
 	entry, ok := m.metrics[key]
-	if !ok || entry.priorWanted != attempt {
+	if !ok || !slices.Contains(entry.priorWanted, attempt) {
 		return nil
 	}
-	entry.priorWanted = 0
+	entry.priorWanted = slices.DeleteFunc(slices.Clone(entry.priorWanted), func(a int) bool { return a == attempt })
 	if conclusion != "" {
-		entry.priorConclusion, entry.priorAt = conclusion, completedAt
+		results := append([]model.AttemptResult{}, entry.earlier...)
+		if entry.priorConclusion != "" {
+			results = append(results, model.AttemptResult{Conclusion: entry.priorConclusion, CompletedAt: entry.priorAt})
+		}
+		results = append(results, model.AttemptResult{Conclusion: conclusion, CompletedAt: completedAt})
+		sort.SliceStable(results, func(i, j int) bool {
+			a, b := results[i].CompletedAt, results[j].CompletedAt
+			return b != nil && (a == nil || a.Before(*b))
+		})
+		last := results[len(results)-1]
+		entry.priorConclusion, entry.priorAt, entry.earlier = last.Conclusion, last.CompletedAt, results[:len(results)-1]
 	}
+	m.metrics[key] = entry
+	return nil
+}
+
+func (m *memStore) DeferPriorAttempts(_ context.Context, projectID, runID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", projectID, runID)
+	entry, ok := m.metrics[key]
+	if !ok || len(entry.priorWanted) == 0 {
+		return nil
+	}
+	m.nextFetch++
+	entry.failedSeq = m.nextFetch
 	m.metrics[key] = entry
 	return nil
 }
@@ -2141,7 +2221,9 @@ func TestRerunBelowTheStopPageIsRefreshed(t *testing.T) {
 }
 
 func TestReRunOfAnAttemptLastSeenRunningKeepsItsFailure(t *testing.T) {
-	running := makeRun(900, "", baseTime)
+	// Earlier attempts are read only for attempts started within the store's horizon, so the run is recent.
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	running := makeRun(900, "", start)
 	running.Status, running.Conclusion, running.RunAttempt = "in_progress", nil, 1
 	gh := &fakeGitHub{pages: map[int64][][]github.RunPayload{42: {{running}}}}
 	svc, st, project := newService(t, gh)
@@ -2152,11 +2234,11 @@ func TestReRunOfAnAttemptLastSeenRunningKeepsItsFailure(t *testing.T) {
 	}
 
 	// Attempt 1 fails and is re-run before the next sync, which sees attempt 2 passed.
-	failedAt := baseTime.Add(3 * time.Minute)
-	failed := makeRun(900, "failure", baseTime)
+	failedAt := start.Add(3 * time.Minute)
+	failed := makeRun(900, "failure", start)
 	failed.RunAttempt, failed.UpdatedAt = 1, failedAt
-	passed := makeRun(900, "success", baseTime)
-	passed.RunAttempt, passed.UpdatedAt = 2, baseTime.Add(20*time.Minute)
+	passed := makeRun(900, "success", start)
+	passed.RunAttempt, passed.UpdatedAt = 2, start.Add(20*time.Minute)
 	gh.mu.Lock()
 	gh.pages = map[int64][][]github.RunPayload{42: {{passed}}}
 	gh.attempts = map[int64]map[int]github.RunPayload{900: {1: failed}}
@@ -2165,8 +2247,8 @@ func TestReRunOfAnAttemptLastSeenRunningKeepsItsFailure(t *testing.T) {
 		t.Fatalf("second sync: %v", err)
 	}
 	entry := st.metrics[fmt.Sprintf("%d/900", project.ID)]
-	if entry.metric.Conclusion != "success" || entry.priorConclusion != "failure" || entry.priorAt == nil || !entry.priorAt.Equal(failedAt) || entry.priorWanted != 0 {
-		t.Errorf("run 900 = %s, prior %q at %v (wanted %d); want the passed re-run with attempt 1's failure as prior", entry.metric.Conclusion, entry.priorConclusion, entry.priorAt, entry.priorWanted)
+	if entry.metric.Conclusion != "success" || entry.priorConclusion != "failure" || entry.priorAt == nil || !entry.priorAt.Equal(failedAt) || len(entry.priorWanted) != 0 {
+		t.Errorf("run 900 = %s, prior %q at %v (wanted %v); want the passed re-run with attempt 1's failure as prior", entry.metric.Conclusion, entry.priorConclusion, entry.priorAt, entry.priorWanted)
 	}
 	if fmt.Sprint(gh.getAttempts) != "[900/1]" {
 		t.Errorf("attempt reads = %v, want attempt 1 of run 900 once", gh.getAttempts)
@@ -2178,6 +2260,59 @@ func TestReRunOfAnAttemptLastSeenRunningKeepsItsFailure(t *testing.T) {
 	}
 	if fmt.Sprint(gh.getAttempts) != "[900/1]" {
 		t.Errorf("attempt reads = %v, want no new read", gh.getAttempts)
+	}
+}
+
+func TestUnreadableEarlierAttemptWaitsBehindOthers(t *testing.T) {
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	gh := &fakeGitHub{pages: map[int64][][]github.RunPayload{42: {{}}}}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow)
+	ctx := context.Background()
+	if _, err := svc.SyncProject(ctx, project, 10); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+
+	// Run 901 is first seen on attempt 4, run 900 on attempt 2; GitHub fails to answer for run 901.
+	stuck := makeRun(901, "success", start)
+	stuck.RunAttempt = 4
+	fresh := makeRun(900, "success", start.Add(-time.Minute))
+	fresh.RunAttempt = 2
+	failed := makeRun(900, "failure", start.Add(-time.Minute))
+	failed.RunAttempt = 1
+	gh.mu.Lock()
+	gh.pages = map[int64][][]github.RunPayload{42: {{stuck, fresh}}}
+	gh.attempts = map[int64]map[int]github.RunPayload{900: {1: failed}}
+	gh.attemptErrs = map[int64]error{901: &github.APIError{Status: 502, Message: "Bad Gateway"}}
+	gh.mu.Unlock()
+	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 10); err != nil && !strings.Contains(err.Error(), "Bad Gateway") {
+		t.Fatalf("second sync: %v", err)
+	}
+	// One failed read of run 901 skips its other attempts in this sync, and run 900 is still read.
+	reads := append([]string{}, gh.getAttempts...)
+	sort.Strings(reads)
+	if fmt.Sprint(reads) != "[900/1 901/1]" {
+		t.Errorf("attempt reads = %v, want one try of run 901 and attempt 1 of run 900", gh.getAttempts)
+	}
+	if entry := st.metrics[fmt.Sprintf("%d/900", project.ID)]; entry.priorConclusion != "failure" {
+		t.Errorf("run 900 prior = %q, want attempt 1's failure", entry.priorConclusion)
+	}
+	if entry := st.metrics[fmt.Sprintf("%d/901", project.ID)]; fmt.Sprint(entry.priorWanted) != "[1 2 3]" || entry.failedSeq == 0 {
+		t.Errorf("run 901 wanted %v (failed %d), want attempts 1 to 3 still wanted and the run deferred", entry.priorWanted, entry.failedSeq)
+	}
+
+	// A re-run seen later goes ahead of the deferred run.
+	rerun := makeRun(902, "success", start.Add(-2*time.Hour))
+	rerun.RunAttempt = 2
+	gh.mu.Lock()
+	gh.pages = map[int64][][]github.RunPayload{42: {{stuck, fresh, rerun}}}
+	gh.getAttempts = nil
+	gh.mu.Unlock()
+	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 10); err != nil && !strings.Contains(err.Error(), "Bad Gateway") {
+		t.Fatalf("third sync: %v", err)
+	}
+	if len(gh.getAttempts) == 0 || gh.getAttempts[0] != "902/1" {
+		t.Errorf("attempt reads = %v, want run 902 read before the deferred run 901", gh.getAttempts)
 	}
 }
 
