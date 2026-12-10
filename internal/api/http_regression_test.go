@@ -3,12 +3,14 @@ package api_test
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nsgo-dev/ci-status/internal/api"
 	"github.com/nsgo-dev/ci-status/internal/model"
 )
 
@@ -238,5 +240,95 @@ func TestRevalidatedFilesUseContentETag(t *testing.T) {
 	}
 	if got := resp.Header.Get("ETag"); got == "" || got == etag {
 		t.Errorf("rolled back ETag = %q, previous %q", got, etag)
+	}
+}
+
+func statusHealth(t *testing.T, server *httptest.Server) (bool, string) {
+	t.Helper()
+	var response struct {
+		IngestionHealthy bool `json:"ingestion_healthy"`
+		LastSync         *struct {
+			Status string `json:"status"`
+		} `json:"last_sync"`
+	}
+	if code := getJSON(t, server, "/api/status", &response); code != http.StatusOK {
+		t.Fatalf("status code = %d", code)
+	}
+	if response.LastSync == nil {
+		return response.IngestionHealthy, ""
+	}
+	return response.IngestionHealthy, response.LastSync.Status
+}
+
+func TestStatusHealthFollowsEveryProjectPassNotTheNewestRow(t *testing.T) {
+	now := time.Now()
+	one, two := int64(1), int64(2)
+	// Project 1's pass failed; project 2 started a moment later and its newest row is a finished workflow row.
+	store := &fakeStore{
+		syncs: []model.SyncRun{
+			{ID: 9, ProjectID: &two, Kind: "workflow", Status: "running", StartedAt: now.Add(-10 * time.Second)},
+			{ID: 8, ProjectID: &two, Kind: "workflow", Status: "done", StartedAt: now.Add(-20 * time.Second)},
+		},
+		latest: map[int64]model.SyncRun{
+			1: {ID: 5, ProjectID: &one, Kind: "project", Status: "failed", StartedAt: now.Add(-2 * time.Minute), Error: "github: 502"},
+			2: {ID: 7, ProjectID: &two, Kind: "project", Status: "done", StartedAt: now.Add(-time.Minute)},
+		},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+	healthy, status := statusHealth(t, server)
+	if healthy {
+		t.Error("ingestion_healthy = true while a recent project pass failed")
+	}
+	if status != "done" {
+		t.Errorf("last_sync.status = %q, want the newest finished project pass (done)", status)
+	}
+
+	// Once project 1 passes again, ingestion is healthy even while a pass is in flight.
+	store.latest[1] = model.SyncRun{ID: 10, ProjectID: &one, Kind: "project", Status: "done", StartedAt: now.Add(-5 * time.Second)}
+	store.syncs = []model.SyncRun{{ID: 11, ProjectID: &two, Kind: "workflow", Status: "failed", StartedAt: now}}
+	if healthy, _ := statusHealth(t, server); !healthy {
+		t.Error("ingestion_healthy = false although every recent project pass succeeded")
+	}
+}
+
+func TestStatusFreshnessFollowsSyncInterval(t *testing.T) {
+	now := time.Now()
+	one := int64(1)
+	store := &fakeStore{latest: map[int64]model.SyncRun{
+		1: {ID: 1, ProjectID: &one, Kind: "project", Status: "done", StartedAt: now.Add(-25 * time.Minute)},
+	}}
+	server := httptest.NewServer(api.New(store, "").WithSyncInterval(30 * time.Minute).Handler())
+	defer server.Close()
+	if healthy, _ := statusHealth(t, server); !healthy {
+		t.Error("ingestion_healthy = false 25 minutes after a pass with SYNC_INTERVAL=30m")
+	}
+
+	store.latest[1] = model.SyncRun{ID: 2, ProjectID: &one, Kind: "project", Status: "done", StartedAt: now.Add(-100 * time.Minute)}
+	if healthy, _ := statusHealth(t, server); healthy {
+		t.Error("ingestion_healthy = true after more than three missed 30-minute ticks")
+	}
+
+	// The default keeps the 15-minute threshold.
+	store.latest[1] = model.SyncRun{ID: 3, ProjectID: &one, Kind: "project", Status: "done", StartedAt: now.Add(-20 * time.Minute)}
+	plain := newServer(store, "")
+	defer plain.Close()
+	if healthy, _ := statusHealth(t, plain); healthy {
+		t.Error("ingestion_healthy = true 20 minutes after the last pass with the default interval")
+	}
+}
+
+func TestExistingFileWithTrailingSlashRedirects(t *testing.T) {
+	dir := t.TempDir()
+	writeWebFile(t, dir, "index.html", "<html>status</html>")
+	writeWebFile(t, dir, "assets/app.css", "css")
+	server := newServer(&fakeStore{}, dir)
+	defer server.Close()
+
+	for path, want := range map[string]string{"/index.html/": "/", "/assets/app.css/": "/assets/app.css"} {
+		resp, _ := doGet(t, server.URL+path, nil)
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != want {
+			t.Errorf("GET %s = %d Location %q, want 302 to %s", path, resp.StatusCode, resp.Header.Get("Location"), want)
+		}
 	}
 }

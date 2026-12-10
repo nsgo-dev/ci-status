@@ -11,6 +11,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -65,6 +66,8 @@ type Server struct {
 	webDir string
 	now    func() time.Time
 	org    string
+	// syncInterval is the scheduler tick; zero means unknown, which keeps the plain maxSyncAge threshold.
+	syncInterval time.Duration
 }
 
 // New returns a server for the given store and web build directory.
@@ -76,6 +79,17 @@ func New(st Store, webDir string) *Server {
 func (s *Server) WithOrg(org string) *Server {
 	s.org = org
 	return s
+}
+
+// WithSyncInterval sets the scheduler tick, so /api/status judges sync freshness against the configured SYNC_INTERVAL.
+func (s *Server) WithSyncInterval(interval time.Duration) *Server {
+	s.syncInterval = interval
+	return s
+}
+
+// maxSyncAge is how old the newest finished pass may be before ingestion counts as stale: three scheduler ticks, and never less than the default maxSyncAge.
+func (s *Server) maxSyncAge() time.Duration {
+	return max(maxSyncAge, 3*s.syncInterval)
 }
 
 // Handler returns the HTTP routes.
@@ -196,9 +210,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "list metric rows", err)
 		return
 	}
-	syncs, err := s.st.ListSyncs(r.Context(), 1)
+	latestSyncs, err := s.st.LatestSyncs(r.Context())
 	if err != nil {
-		s.serverError(w, "list syncs", err)
+		s.serverError(w, "latest syncs", err)
 		return
 	}
 	projects, err := s.st.ListProjects(r.Context())
@@ -221,13 +235,43 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		workflowCount += len(list)
 	}
 
+	// Projects sync concurrently and each writes a project row plus per-workflow rows, so the newest row of any kind is an arbitrary one. Health is judged on every project's latest finished pass instead: the newest must be fresh and none of the fresh ones may have failed.
+	maxAge := s.maxSyncAge()
+	var newest *model.SyncRun
+	failed := false
+	for _, run := range latestSyncs {
+		if run.Status == "running" {
+			continue
+		}
+		if newest == nil || run.StartedAt.After(newest.StartedAt) || (run.StartedAt.Equal(newest.StartedAt) && run.ID > newest.ID) {
+			newest = &run
+		}
+		if run.Status == "failed" && now.Sub(run.StartedAt) <= maxAge {
+			failed = true
+		}
+	}
+	if newest == nil {
+		// No project pass has finished yet, for example before the first project sync: fall back to the newest finished row of any kind, such as discovery.
+		syncs, err := s.st.ListSyncs(r.Context(), maxSyncLimit)
+		if err != nil {
+			s.serverError(w, "list syncs", err)
+			return
+		}
+		for i := range syncs {
+			if syncs[i].Status != "running" {
+				newest = &syncs[i]
+				failed = syncs[i].Status == "failed"
+				break
+			}
+		}
+	}
 	var lastSync *syncInfo
-	if len(syncs) > 0 {
-		info := syncInfoFrom(syncs[0], now)
+	if newest != nil {
+		info := syncInfoFrom(*newest, now)
 		lastSync = &info
 	}
 
-	healthy := lastSync != nil && lastSync.Status != "failed" && lastSync.AgeSeconds <= int64(maxSyncAge.Seconds())
+	healthy := lastSync != nil && !failed && lastSync.AgeSeconds <= int64(maxAge.Seconds())
 	totals := metrics.Summarize(rows)
 	response := statusResponse{
 		Overall:          metrics.Overall(totals),
@@ -453,6 +497,15 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		// A file asked for with a trailing slash, such as /index.html/, would load its relative assets under a directory that does not hold them; send it to the file's own URL. Cleaning dropped the slash, so the raw path decides.
+		if strings.HasSuffix(r.URL.Path, "/") {
+			location := "/" + filepath.ToSlash(clean)
+			if clean == "index.html" {
+				location = "/"
+			}
+			http.Redirect(w, r, (&url.URL{Path: location}).EscapedPath(), http.StatusFound)
+			return
+		}
 		serveStatic(w, r, target)
 		return
 	}

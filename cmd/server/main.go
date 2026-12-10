@@ -56,7 +56,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(db, webDir).WithOrg(cfg.DemoOrg).Handler(),
+		Handler:           api.New(db, webDir).WithOrg(cfg.DemoOrg).WithSyncInterval(cfg.SyncInterval).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
