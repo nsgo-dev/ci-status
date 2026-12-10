@@ -2547,6 +2547,50 @@ func TestCatchUpDoesNotSkipRunsPulledUpByADeletion(t *testing.T) {
 	}
 }
 
+func TestCatchUpMovesForwardOnATightPageBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		budget    int
+		top       int64 // the newest run when the catch-up starts; the listing stays within GitHub's 1000-run window
+		newPerRun int64 // runs added on top before each later sync; 0 leaves page 1 unchanged (a 304)
+	}{
+		{name: "one page, page 1 unchanged", budget: 1, top: 1000},
+		{name: "two pages, page 1 changed", budget: 2, top: 600, newPerRun: 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			top := tc.top
+			gh := &fakeGitHub{honorETag: true, pages: map[int64][][]github.RunPayload{42: runsPages(idsDown(top, 1))}}
+			svc, st, project := newService(t, gh)
+			project = freshProject(t, st, project, testWorkflow)
+			ctx := context.Background()
+			if _, err := svc.SyncProject(ctx, project, tc.budget); err != nil {
+				t.Fatalf("first sync: %v", err)
+			}
+			last := st.workflow(t, project.ID, 42).BackfillPage
+			for i := 0; i < 30 && last != 0; i++ {
+				if tc.newPerRun > 0 {
+					top += tc.newPerRun
+					gh.pages[42] = runsPages(idsDown(top, 1))
+				}
+				if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), tc.budget); err != nil {
+					t.Fatalf("sync %d: %v", i+2, err)
+				}
+				page := st.workflow(t, project.ID, 42).BackfillPage
+				if page != 0 && page <= last {
+					t.Fatalf("sync %d left backfill_page at %d (was %d), want it to move forward", i+2, page, last)
+				}
+				last = page
+			}
+			if last != 0 {
+				t.Fatalf("catch-up unfinished after 30 syncs, backfill_page = %d", last)
+			}
+			if missing := st.missingRuns(project.ID, 1, top); missing != 0 {
+				t.Errorf("runs missing after the catch-up = %d, want 0", missing)
+			}
+		})
+	}
+}
+
 func TestSyncFollowsRenameOfAProjectStoredWithoutAnID(t *testing.T) {
 	gh := &fakeGitHub{
 		repoInfo:  github.RepoInfo{ID: 9, FullName: "someuser/tool2", Visibility: "public"},
@@ -2673,7 +2717,7 @@ func TestUnfinishedRunOnAPageSkippedByTheCatchUpIsRefreshed(t *testing.T) {
 	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 3); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
-	if got := fmt.Sprint(gh.runRequests[42]); got != "[1 2 3 4 1 2 4]" {
+	if got := fmt.Sprint(gh.runRequests[42]); got != "[1 2 3 4 1 2 5]" {
 		t.Errorf("pages read = %s, want the second sync to skip page 3", got)
 	}
 	if got := st.metrics[fmt.Sprintf("%d/850", project.ID)].metric; got.Status != "completed" {
