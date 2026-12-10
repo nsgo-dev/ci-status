@@ -55,6 +55,8 @@ type Metric struct {
 	JobsFailed   *int
 	PRNumber     *int
 	HTMLURL      string
+	// RunAttempt is GitHub's run_attempt, 1 for the first attempt and higher for each re-run; 0 when unknown.
+	RunAttempt int
 }
 
 // MetricRow is the read model used for aggregation.
@@ -63,6 +65,7 @@ type MetricRow struct {
 	RunID       int64
 	WorkflowID  int64
 	Workflow    string
+	Event       string
 	Branch      string
 	Conclusion  string
 	Status      string
@@ -70,6 +73,9 @@ type MetricRow struct {
 	CreatedAt   time.Time
 	StartedAt   *time.Time
 	CompletedAt *time.Time
+	// PriorConclusion and PriorCompletedAt are the result of the run's attempt before the stored one, kept when a re-run replaced a completed attempt; empty and nil otherwise.
+	PriorConclusion  string
+	PriorCompletedAt *time.Time
 }
 
 // JobPlatformRow is a job duration used to estimate platform shares.

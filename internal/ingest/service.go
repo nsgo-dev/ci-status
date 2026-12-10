@@ -1221,6 +1221,7 @@ func buildMetric(run github.RunPayload) model.Metric {
 		CompletedAt:  completed,
 		DurationSec:  duration,
 		HTMLURL:      run.HTMLURL,
+		RunAttempt:   run.RunAttempt,
 	}
 	if len(run.PullRequests) > 0 {
 		number := run.PullRequests[0].Number

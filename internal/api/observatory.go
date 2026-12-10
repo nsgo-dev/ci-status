@@ -142,7 +142,8 @@ func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "observatory projects", err)
 		return
 	}
-	recent, err := s.st.ListRecentRuns(r.Context(), 1200)
+	// The game's feed follows completion, so a re-run of an old run that finishes now is in it.
+	recent, err := s.st.ListLatestCompletedRuns(r.Context(), 1200)
 	if err != nil {
 		s.serverError(w, "observatory recent runs", err)
 		return

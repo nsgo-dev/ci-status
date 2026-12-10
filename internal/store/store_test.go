@@ -833,3 +833,129 @@ func TestJobPlatformRowsCarryTheProject(t *testing.T) {
 		t.Errorf("project = %d, want %d so the observatory can keep to its org", rows[0].ProjectID, project.ID)
 	}
 }
+
+func TestReRunKeepsTheEarlierAttemptsResult(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	created := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	failed := completedRun(1, 42, "failure", created)
+	failed.Event, failed.Branch, failed.RunAttempt = "push", "main", 1
+	upsertTestRun(t, st, project.ID, failed)
+
+	// "Re-run failed jobs": attempt 2 is running now.
+	rerunStart := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	running := failed
+	running.Status, running.Conclusion, running.RunAttempt = "in_progress", "", 2
+	running.StartedAt, running.CompletedAt, running.DurationSec = &rerunStart, nil, 0
+	upsertTestRun(t, st, project.ID, running)
+
+	rows, err := st.ListAllMetricRows(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	row := rows[0]
+	if row.Event != "push" || row.Status != "in_progress" || row.PriorConclusion != "failure" ||
+		row.PriorCompletedAt == nil || !row.PriorCompletedAt.Equal(*failed.CompletedAt) {
+		t.Errorf("row = %+v, want the running re-run with the failed attempt kept as prior", row)
+	}
+	active, err := st.ListActiveRuns(ctx, time.Now().Add(-2*time.Hour))
+	if err != nil || len(active) != 1 {
+		t.Errorf("active = %+v, %v; want the re-run of a run created three hours ago", active, err)
+	}
+
+	// The re-run passes; the failed attempt stays as the prior result.
+	rerunEnd := rerunStart.Add(4 * time.Minute)
+	passed := running
+	passed.Status, passed.Conclusion, passed.CompletedAt, passed.DurationSec = "completed", "success", &rerunEnd, 240
+	upsertTestRun(t, st, project.ID, passed)
+	// A later listing of the same attempt with a moved updated_at is not a new attempt.
+	later := rerunEnd.Add(time.Hour)
+	passed.CompletedAt = &later
+	upsertTestRun(t, st, project.ID, passed)
+	rows, _ = st.ListAllMetricRows(ctx)
+	if rows[0].Conclusion != "success" || rows[0].PriorConclusion != "failure" || !rows[0].PriorCompletedAt.Equal(*failed.CompletedAt) {
+		t.Errorf("row = %+v, want success with the failed attempt as prior", rows[0])
+	}
+
+	// A re-run that starts and finishes between two reads is recognised by its attempt number.
+	third := passed
+	third.RunAttempt, third.Conclusion = 3, "failure"
+	thirdEnd := later.Add(time.Hour)
+	third.CompletedAt = &thirdEnd
+	upsertTestRun(t, st, project.ID, third)
+	rows, _ = st.ListAllMetricRows(ctx)
+	if rows[0].PriorConclusion != "success" || !rows[0].PriorCompletedAt.Equal(later) {
+		t.Errorf("row = %+v, want attempt 2's success as prior", rows[0])
+	}
+}
+
+func TestLatestCompletedRunsFollowCompletionTime(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	now := time.Now().Truncate(time.Second)
+	upsertTestRun(t, st, project.ID, completedRun(1, 42, "success", now.Add(-2*time.Hour)))
+	upsertTestRun(t, st, project.ID, completedRun(2, 42, "success", now.Add(-time.Hour)))
+	// Run 3 was created two days ago and finished a minute ago.
+	old := completedRun(3, 42, "failure", now.Add(-48*time.Hour))
+	done := now.Add(-time.Minute)
+	old.CompletedAt = &done
+	upsertTestRun(t, st, project.ID, old)
+	running := completedRun(4, 42, "", now)
+	running.Status, running.CompletedAt = "in_progress", nil
+	upsertTestRun(t, st, project.ID, running)
+
+	runs, err := st.ListLatestCompletedRuns(ctx, 2)
+	if err != nil || len(runs) != 2 || runs[0].RunID != 3 || runs[1].RunID != 2 {
+		t.Errorf("runs = %+v, %v; want runs 3 and 2 by completion time", runs, err)
+	}
+}
+
+func TestMigrationBackfillsRunAttempts(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	day := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	if _, err := st.UpsertRun(ctx, project.ID, []byte(`{"id":1,"run_attempt":1}`), nil, completedRun(1, 42, "success", day)); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	upsertTestRun(t, st, project.ID, completedRun(2, 42, "success", day))
+	if _, err := st.pool.Exec(ctx, `UPDATE ci_metrics SET run_attempt = 0`); err != nil {
+		t.Fatalf("reset attempts: %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, `DROP INDEX ci_metrics_completed_idx;
+		ALTER TABLE ci_metrics DROP COLUMN run_attempt, DROP COLUMN prior_conclusion, DROP COLUMN prior_completed_at;
+		DELETE FROM schema_migrations WHERE version = '0008_run_attempts.sql'`); err != nil {
+		t.Fatalf("forget migration: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	// The next listing of the same attempt is no re-run, with or without a stored attempt number.
+	for _, id := range []int64{1, 2} {
+		metric := completedRun(id, 42, "success", day)
+		metric.RunAttempt = 1
+		upsertTestRun(t, st, project.ID, metric)
+	}
+	rows, err := st.ListAllMetricRows(ctx)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.PriorConclusion != "" || row.PriorCompletedAt != nil {
+			t.Errorf("run %d prior = %q %v, want none", row.RunID, row.PriorConclusion, row.PriorCompletedAt)
+		}
+	}
+	var attempt int
+	_ = st.pool.QueryRow(ctx, `SELECT run_attempt FROM ci_metrics WHERE run_id = 1`).Scan(&attempt)
+	if attempt != 1 {
+		t.Errorf("run 1 attempt = %d, want 1 from its stored payload", attempt)
+	}
+}

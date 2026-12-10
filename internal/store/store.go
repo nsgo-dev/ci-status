@@ -406,11 +406,19 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		    project_id, run_id, workflow_id, workflow_path, workflow, display_title,
 		    head_sha, event, branch, status, conclusion, run_created_at,
 		    run_started_at, run_completed_at, duration_s, jobs_total, jobs_failed,
-		    pr_number, html_url)
+		    pr_number, html_url, run_attempt)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-		         $15, $16, $17, $18, $19)
+		         $15, $16, $17, $18, $19, $20)
 		 ON CONFLICT (project_id, run_id) DO UPDATE
 		 SET workflow_id = EXCLUDED.workflow_id,
+		     -- A completed attempt replaced by a re-run, seen running or with a higher attempt number than a known stored one, becomes the prior result.
+		     prior_conclusion = CASE WHEN ci_metrics.status = 'completed'
+		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
+		         THEN ci_metrics.conclusion ELSE ci_metrics.prior_conclusion END,
+		     prior_completed_at = CASE WHEN ci_metrics.status = 'completed'
+		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
+		         THEN ci_metrics.run_completed_at ELSE ci_metrics.prior_completed_at END,
+		     run_attempt = GREATEST(EXCLUDED.run_attempt, ci_metrics.run_attempt),
 		     workflow_path = EXCLUDED.workflow_path,
 		     workflow = EXCLUDED.workflow,
 		     display_title = EXCLUDED.display_title,
@@ -441,7 +449,7 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		projectID, m.RunID, m.WorkflowID, m.WorkflowPath, m.Workflow,
 		m.DisplayTitle, m.HeadSHA, m.Event, m.Branch, m.Status, m.Conclusion,
 		m.CreatedAt, m.StartedAt, m.CompletedAt, m.DurationSec, m.JobsTotal,
-		m.JobsFailed, m.PRNumber, m.HTMLURL,
+		m.JobsFailed, m.PRNumber, m.HTMLURL, m.RunAttempt,
 	).Scan(&inserted); err != nil {
 		return false, err
 	}
@@ -903,9 +911,9 @@ func (s *Store) ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error
 }
 
 func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *time.Time) ([]model.MetricRow, error) {
-	query := `SELECT m.project_id, m.run_id, m.workflow_id, m.workflow, m.branch, m.conclusion,
+	query := `SELECT m.project_id, m.run_id, m.workflow_id, m.workflow, m.event, m.branch, m.conclusion,
 	                 m.status, m.duration_s, m.run_created_at, m.run_started_at,
-	                 m.run_completed_at
+	                 m.run_completed_at, m.prior_conclusion, m.prior_completed_at
 	          FROM ci_metrics m
 	          JOIN project_workflows w ON w.project_id = m.project_id
 	               AND w.workflow_id = m.workflow_id AND w.selected
@@ -929,9 +937,9 @@ func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *ti
 	var result []model.MetricRow
 	for rows.Next() {
 		var row model.MetricRow
-		if err := rows.Scan(&row.ProjectID, &row.RunID, &row.WorkflowID, &row.Workflow,
+		if err := rows.Scan(&row.ProjectID, &row.RunID, &row.WorkflowID, &row.Workflow, &row.Event,
 			&row.Branch, &row.Conclusion, &row.Status, &row.DurationSec, &row.CreatedAt,
-			&row.StartedAt, &row.CompletedAt); err != nil {
+			&row.StartedAt, &row.CompletedAt, &row.PriorConclusion, &row.PriorCompletedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -1017,10 +1025,18 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 	 LIMIT $1`, limit)
 }
 
-// ListActiveRuns returns runs that have not completed, created since the given time.
+// ListLatestCompletedRuns returns the most recently completed runs across all projects, so a re-run of an old run that finished just now is among them.
+func (s *Store) ListLatestCompletedRuns(ctx context.Context, limit int) ([]model.RunRow, error) {
+	return s.queryRunRows(ctx, runRowsSQL+`
+	 WHERE m.status = 'completed'
+	 ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC
+	 LIMIT $1`, limit)
+}
+
+// ListActiveRuns returns runs that have not completed, created or (re-)started since the given time, so a re-run of an older run counts.
 func (s *Store) ListActiveRuns(ctx context.Context, since time.Time) ([]model.RunRow, error) {
 	return s.queryRunRows(ctx, runRowsSQL+`
-	 WHERE m.status <> 'completed' AND m.run_created_at >= $1
+	 WHERE m.status <> 'completed' AND (m.run_created_at >= $1 OR m.run_started_at >= $1)
 	 ORDER BY m.run_created_at DESC, m.run_id DESC`, since)
 }
 
