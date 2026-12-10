@@ -62,6 +62,33 @@ func TestLaneSamplingSpansTheWholeDay(t *testing.T) {
 	}
 }
 
+// Rows arrive in creation order, so a re-run of a run created days ago sorts ahead of every run created today even though it started an hour ago; the lane must still be sampled in start order.
+func TestLaneSamplingOrdersReRunsByStart(t *testing.T) {
+	rerunStart := obsTestNow.Add(-time.Hour)
+	rerun := obsRun(1, 1, "CI", "success", rerunStart, time.Minute)
+	rerun.CreatedAt = obsTestNow.Add(-72 * time.Hour)
+	rows := []model.MetricRow{rerun}
+	const count = 121
+	spacing := 24 * time.Hour / count
+	for i := 0; i < count; i++ {
+		start := obsTestNow.Add(-24*time.Hour + time.Duration(i)*spacing + time.Second)
+		rows = append(rows, obsRun(1, 1, "CI", "success", start, time.Minute))
+	}
+	result := obsBuild(7, rows, nil)
+	if len(result.Pulse.Lanes) != 1 {
+		t.Fatalf("lanes = %d", len(result.Pulse.Lanes))
+	}
+	runs := result.Pulse.Lanes[0].Runs
+	if first := runs[0].Start; first > 0.01 {
+		t.Errorf("first sampled run starts at %.3f of the day, want the earliest-started run", first)
+	}
+	for i := 1; i < len(runs); i++ {
+		if runs[i].Start < runs[i-1].Start {
+			t.Fatalf("lane runs not in start order at %d: %.3f after %.3f", i, runs[i].Start, runs[i-1].Start)
+		}
+	}
+}
+
 func TestPeakConcurrencyIsTheRealPeak(t *testing.T) {
 	var rows []model.MetricRow
 	start := obsTestNow.Add(-time.Hour)
