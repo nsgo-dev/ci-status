@@ -195,13 +195,15 @@ type gameFlow struct {
 	lastDur   int64
 	lastAt    time.Time
 	durations []int64
-	// result is the latest success or failure, and resultOrder the place of the run that set it; cancelled and skipped runs leave it unchanged, and so does a success of an older run than the failure it would replace.
+	// result is the latest success or failure, and resultOrder the place of the run that set it; cancelled and skipped runs leave it unchanged, and so does a success or failure of an older run than the one that set it.
 	result      string
 	resultOrder gameOrder
 	// boss is the outstanding default-branch failure of this workflow, cleared by a default-branch success of the same or a newer run; bossLast is its latest failure and bossOrder the newest failing run.
 	boss      *gameBoss
 	bossLast  time.Time
 	bossOrder gameOrder
+	// cleanOrder is the place of the newest default-branch success; a default-branch failure of an older run finishing after it is already fixed and raises no boss.
+	cleanOrder gameOrder
 }
 
 type gameDay struct {
@@ -564,7 +566,7 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 	category := conclusionCategory(row.Conclusion)
 	run := gameRunKey{project: row.ProjectID, run: row.RunID}
 	order := orderOf(row.CreatedAt, row.RunID)
-	// A success of an older commit finishing late does not overturn the failure of a newer one.
+	// A success or failure of an older commit finishing late does not overturn the result of a newer one.
 	newer := !order.before(flow.resultOrder)
 	switch category {
 	case "success":
@@ -574,7 +576,7 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 	}
 	repo.history = appendCapped(repo.history, category, gameHistory)
 	flow.last = category
-	if category == "failure" || (category == "success" && newer) {
+	if (category == "failure" || category == "success") && newer {
 		flow.result = category
 		flow.resultOrder = order
 	}
@@ -618,6 +620,9 @@ func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gam
 			l.endBoss(end)
 			flow.boss = nil
 		}
+		if !order.before(flow.cleanOrder) {
+			flow.cleanOrder = order
+		}
 	}
 	if newLevel > oldLevel {
 		fact.levelUp = newLevel
@@ -654,7 +659,8 @@ func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFl
 	repo.streak = 0
 	l.orgRecent = appendCapped(l.orgRecent, "failure", gameRateWindow)
 	l.day(at).fail++
-	if defaultBranchRun(row.Branch, row.Event, repo.project) {
+	// A default-branch success of the same or a newer run has already fixed this failure, so it raises no boss.
+	if defaultBranchRun(row.Branch, row.Event, repo.project) && !order.before(flow.cleanOrder) {
 		if flow.boss == nil {
 			flow.boss = &gameBoss{
 				Repo:       shortRepo(repo.project.FullName),
