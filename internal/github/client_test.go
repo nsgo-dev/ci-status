@@ -88,6 +88,28 @@ func TestListRunsNotModified(t *testing.T) {
 	}
 }
 
+func TestGetRepoByIDAsksForTheRepositoryID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repositories/100" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":100,"full_name":"owner/renamed","visibility":"public"}`))
+	}))
+	defer server.Close()
+
+	client := New("token")
+	client.baseURL = server.URL
+
+	info, err := client.GetRepoByID(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("GetRepoByID error = %v", err)
+	}
+	if info.ID != 100 || info.FullName != "owner/renamed" {
+		t.Errorf("repo = %+v, want id 100 named owner/renamed", info)
+	}
+}
+
 func TestListRunsRetriesServerErrors(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

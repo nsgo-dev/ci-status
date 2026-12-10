@@ -108,6 +108,15 @@ func (c *HTTPClient) GetRepo(ctx context.Context, owner, repo string) (*RepoInfo
 	return &info, nil
 }
 
+// GetRepoByID returns the repository with GitHub's repository id, under whatever name it has now.
+func (c *HTTPClient) GetRepoByID(ctx context.Context, id int64) (*RepoInfo, error) {
+	var info RepoInfo
+	if _, err := c.doJSON(ctx, "/repositories/"+strconv.FormatInt(id, 10), nil, "", &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
 // ListWorkflows returns the workflows of a repository, up to ten pages.
 func (c *HTTPClient) ListWorkflows(ctx context.Context, owner, repo string) ([]Workflow, error) {
 	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/actions/workflows"

@@ -296,11 +296,10 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 		if listed[strings.ToLower(project.FullName)] {
 			continue
 		}
-		owner, repo, ok := splitFullName(project.FullName)
-		if !ok || s.paused() {
+		if _, _, ok := splitFullName(project.FullName); !ok || s.paused() {
 			continue
 		}
-		info, err := s.gh.GetRepo(ctx, owner, repo)
+		info, err := s.lookupRepo(ctx, project)
 		if err != nil && !isRepoUnavailable(err) {
 			s.noteErr(nil, err)
 			s.opt.Logf("check visibility of %s: %v", project.FullName, err)
@@ -320,6 +319,20 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 		}
 	}
 	return nil
+}
+
+// movedAside reports whether a stored name is one UpsertProject gave a project whose name another repository took: GitHub never answers it, so the project is found by its repository id instead.
+func movedAside(fullName string) bool {
+	return strings.Contains(fullName, "#")
+}
+
+// lookupRepo asks GitHub for a stored project's repository: by name, or by repository id for a project moved aside, so that one is renamed to its current name rather than deleted for the name GitHub cannot answer.
+func (s *Service) lookupRepo(ctx context.Context, project model.Project) (*github.RepoInfo, error) {
+	if movedAside(project.FullName) && project.GitHubID != 0 {
+		return s.gh.GetRepoByID(ctx, project.GitHubID)
+	}
+	owner, repo, _ := splitFullName(project.FullName)
+	return s.gh.GetRepo(ctx, owner, repo)
 }
 
 // followRename reports whether GetRepo's answer for a stored project's name is still that project. GitHub answers the old name of a renamed or transferred repository with the repository under its new name, and Go's client follows that redirect, so a public answer alone does not show the project is still there. An answer with another repository id, or with the repository under another owner, is not the project. A repository renamed within the same owner that the project's id identifies is renamed in place; when another row already holds the new name, such as a duplicate made by a rename before ids were stored, that row is the project and this one is not.
@@ -719,15 +732,15 @@ func countRun(result *model.SyncResult, inserted bool) {
 }
 
 func (s *Service) workflowsStale(project model.Project) bool {
-	if project.DefaultBranch == "" || project.WorkflowsSyncedAt == nil {
+	// A project moved aside is renamed back or deleted by the repository read before any of its runs are asked for under a name GitHub does not know.
+	if project.DefaultBranch == "" || project.WorkflowsSyncedAt == nil || movedAside(project.FullName) {
 		return true
 	}
 	return s.opt.Now().Sub(*project.WorkflowsSyncedAt) > s.opt.WorkflowRefresh
 }
 
 func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) error {
-	owner, repo, ok := splitFullName(project.FullName)
-	if !ok {
+	if _, _, ok := splitFullName(project.FullName); !ok {
 		return errInvalidProjectName
 	}
 	syncID, err := s.st.StartSyncRun(ctx, &project.ID, "workflows", "")
@@ -744,7 +757,7 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 		}
 	}()
 
-	repoInfo, err := s.gh.GetRepo(ctx, owner, repo)
+	repoInfo, err := s.lookupRepo(ctx, *project)
 	if isRepoUnavailable(err) || err == nil && !repoInfo.Public() {
 		result.Status = "failed"
 		result.Error = errNotPublic.Error()
@@ -767,7 +780,7 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 		result.Error = errMoved.Error()
 		return errMoved
 	}
-	owner, repo, _ = splitFullName(project.FullName)
+	owner, repo, _ := splitFullName(project.FullName)
 	workflows, err := s.gh.ListWorkflows(ctx, owner, repo)
 	if err != nil {
 		result.Status = "failed"
