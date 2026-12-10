@@ -302,6 +302,8 @@ func TestRunRejectsMalformedProjectBeforeSideEffects(t *testing.T) {
 		{"-project", "nsgo-dev"},
 		{"-org", "nsgo-dev", "-project", "nsgo-dev"},
 		{"-project", "nsgo-dev/ci-status", "-project", "a/b/c"},
+		{"-project", "../meta"},
+		{"-project", "./user"},
 	} {
 		var stdout, stderr bytes.Buffer
 		code := run(context.Background(), args, &stdout, &stderr, func(string) github.Client { return &fakeGitHub{} })
