@@ -102,16 +102,16 @@ func TestFocusCardRunningWorkflowWithUnknownProgress(t *testing.T) {
 
 // B34: a daily quest that resets and completes again on a later day toasts again.
 func TestNewlyDoneForgetsQuestsThatReset(t *testing.T) {
-	done := map[string]bool{}
-	fresh, done := newlyDone([]GameQuest{{Key: "ok", Done: true}}, done)
+	done := map[string]string{}
+	fresh, done := newlyDone([]GameQuest{{Key: "ok", Done: true}}, done, "2026-12-08")
 	if len(fresh) != 1 {
 		t.Fatalf("day 1: fresh = %d, want 1", len(fresh))
 	}
-	fresh, done = newlyDone([]GameQuest{{Key: "ok", Done: false}}, done)
+	fresh, done = newlyDone([]GameQuest{{Key: "ok", Done: false}}, done, "2026-12-08")
 	if len(fresh) != 0 {
 		t.Fatalf("after reset: fresh = %d, want 0", len(fresh))
 	}
-	fresh, _ = newlyDone([]GameQuest{{Key: "ok", Done: true}}, done)
+	fresh, _ = newlyDone([]GameQuest{{Key: "ok", Done: true}}, done, "2026-12-09")
 	if len(fresh) != 1 {
 		t.Fatalf("day 2: fresh = %d, want 1", len(fresh))
 	}
@@ -175,7 +175,7 @@ func sceneGame() Game {
 
 func sceneHits(game Game, w, h float32, selected string, hud, bottom bool) ([]cityHit, *core.Drawing) {
 	d := core.NewDrawing(nil)
-	hits := drawCity(d, core.Size{Width: core.Points(w), Height: core.Points(h)}, game, selected, 0, true, 0, 1.15, nil, false, hud, bottom, true, true, fixtureNow)
+	hits := drawCity(d, core.Size{Width: core.Points(w), Height: core.Points(h)}, game, selected, 0, true, 0, 1.15, nil, false, hud, bottom, true, true, 0, fixtureNow)
 	return hits, d
 }
 
@@ -187,7 +187,7 @@ func TestCityTapPicksTheFrontSite(t *testing.T) {
 	if len(hits) != 8 {
 		t.Fatalf("hits = %d, want 8", len(hits))
 	}
-	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true)
+	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true, 0)
 	s := min32(vw/31, vh/18.5)
 	p := makeIso(s, vx+vw/2, vy+vh/2+isoC*0.6*s, math.Pi/4)
 	index := map[string]int{}
@@ -371,7 +371,7 @@ func TestCityTagRunningProgress(t *testing.T) {
 func TestFocusModeHitsStayInTheViewport(t *testing.T) {
 	game := sceneGame()
 	w, h := float32(1440), float32(900)
-	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true)
+	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true, 0)
 	hits, _ := sceneHits(game, w, h, game.Repos[0].ID, true, true)
 	for _, hit := range hits {
 		if hit.x0 < vx || hit.y0 < vy || hit.x1 > vx+vw || hit.y1 > vy+vh {
@@ -395,7 +395,7 @@ func TestHiddenHUDDropsFocusZoom(t *testing.T) {
 
 // B76 and B101: the viewport clears both side panels and keeps the city drawn on short windows.
 func TestCityViewportFitsThePanels(t *testing.T) {
-	x, _, vw, _ := cityViewport(1100, 900, false, true, true, true, true)
+	x, _, vw, _ := cityViewport(1100, 900, false, true, true, true, true, 0)
 	if x != 20+252+14 || x+vw != 1100-20-252-14 {
 		t.Fatalf("1100 wide: viewport x %g..%g, want %d..%d", x, x+vw, 20+252+14, 1100-20-252-14)
 	}
@@ -407,8 +407,8 @@ func TestCityViewportFitsThePanels(t *testing.T) {
 			}
 		}
 	}
-	_, _, _, open := cityViewport(1280, 700, false, true, true, true, true)
-	_, _, _, folded := cityViewport(1280, 700, false, true, false, true, true)
+	_, _, _, open := cityViewport(1280, 700, false, true, true, true, true, 0)
+	_, _, _, folded := cityViewport(1280, 700, false, true, false, true, true, 0)
 	if folded <= open {
 		t.Fatalf("collapsed bottom bar viewport %g, want taller than %g", folded, open)
 	}

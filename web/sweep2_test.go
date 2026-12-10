@@ -261,10 +261,10 @@ func TestFocusZoomKeepsTheTagInside(t *testing.T) {
 		for i := range game.Repos {
 			game.Repos[i].Level = c.level
 		}
-		_, vy, _, _ := cityViewport(c.w, c.h, false, true, true, true, true)
+		_, vy, _, _ := cityViewport(c.w, c.h, false, true, true, true, true, 0)
 		d := core.NewDrawing(nil)
 		drawCity(d, core.Size{Width: core.Points(c.w), Height: core.Points(c.h)}, game, game.Repos[0].ID, 0, true, 0, 1.15, nil,
-			false, true, true, true, true, fixtureNow)
+			false, true, true, true, true, 0, fixtureNow)
 		found := false
 		for _, op := range d.Ops {
 			if op.Text == game.Repos[0].Name {
@@ -282,11 +282,11 @@ func TestFocusZoomKeepsTheTagInside(t *testing.T) {
 
 // B40: the city viewport follows folded side panels.
 func TestCityViewportFollowsFoldedPanels(t *testing.T) {
-	x, _, vw, _ := cityViewport(1440, 900, false, true, true, false, true)
+	x, _, vw, _ := cityViewport(1440, 900, false, true, true, false, true, 0)
 	if x != 20+46+14 || x+vw != 1440-20-352-14 {
 		t.Errorf("left folded: viewport %g..%g, want %d..%d", x, x+vw, 20+46+14, 1440-20-352-14)
 	}
-	x, _, vw, _ = cityViewport(1440, 900, false, true, true, true, false)
+	x, _, vw, _ = cityViewport(1440, 900, false, true, true, true, false, 0)
 	if x != 20+302+14 || x+vw != 1440-20-46-14 {
 		t.Errorf("right folded: viewport %g..%g, want %d..%d", x, x+vw, 20+302+14, 1440-20-46-14)
 	}
@@ -324,7 +324,7 @@ func TestAnimationClockKeepsPrecision(t *testing.T) {
 	week := 7 * 24 * 3600 * sceneFPS
 	draw := func(anim int) []string {
 		d := core.NewDrawing(nil)
-		drawCity(d, core.Size{Width: 1440, Height: 900}, game, "", anim, false, 0, 1.15, nil, false, true, true, true, true, fixtureNow)
+		drawCity(d, core.Size{Width: 1440, Height: 900}, game, "", anim, false, 0, 1.15, nil, false, true, true, true, true, 0, fixtureNow)
 		out := make([]string, 0, len(d.Ops))
 		for _, op := range d.Ops {
 			out = append(out, fmt.Sprint(op.X, op.Y, op.X1, op.Y1, op.W, op.H, op.R))

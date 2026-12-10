@@ -87,7 +87,15 @@ func freshEvents(events []GameEvent, seen map[string]int) ([]GameEvent, map[stri
 	for key, at := range seen {
 		next[key] = at
 	}
+	// The feed is the newest few events, newest first, so it can shrink without news, when a run goes back to the queue, a running run is cancelled or a repository leaves: older events the page never had then come in at its end. Unseen events listed after the oldest one the last snapshot also listed came in that way and are not news.
+	end := len(events)
 	for i := len(events) - 1; i >= 0; i-- {
+		if at, ok := seen[eventKey(events[i])]; ok && at == snapshot-1 {
+			end = i
+			break
+		}
+	}
+	for i := end - 1; i >= 0; i-- {
 		key := eventKey(events[i])
 		if _, ok := seen[key]; !ok {
 			fresh = append(fresh, events[i])
@@ -117,20 +125,29 @@ func forgetOldest(seen map[string]int, n int) {
 	}
 }
 
-// newlyDone returns the quests that completed since the last snapshot and the set of quest keys done now. Quests reset at JST midnight, so a quest no longer done is forgotten and toasts again when it completes on a later day.
-func newlyDone(quests []GameQuest, done map[string]bool) ([]GameQuest, map[string]bool) {
+// newlyDone returns the quests that completed since the last snapshot and the quest keys done now, each with the JST day, as "2006-01-02", it was done on. Quests reset at JST midnight and carry no date, and a page may see no snapshot between the reset and the next completion, so a quest done on a day other than the one remembered toasts again; a quest no longer done is forgotten.
+func newlyDone(quests []GameQuest, done map[string]string, day string) ([]GameQuest, map[string]string) {
 	var fresh []GameQuest
-	next := map[string]bool{}
+	next := map[string]string{}
 	for _, quest := range quests {
 		if !quest.Done {
 			continue
 		}
-		if !done[quest.Key] {
+		if done[quest.Key] != day {
 			fresh = append(fresh, quest)
 		}
-		next[quest.Key] = true
+		next[quest.Key] = day
 	}
 	return fresh, next
+}
+
+// questDay is the JST day of the server's time the snapshot's quests were counted at.
+func questDay(snapshot Snapshot) string {
+	at := snapshot.Observatory.To
+	if at.IsZero() {
+		at = snapshot.FetchedAt
+	}
+	return at.In(jstZone).Format("2006-01-02")
 }
 
 // enqueueToasts adds toasts and keeps only the newest few.
