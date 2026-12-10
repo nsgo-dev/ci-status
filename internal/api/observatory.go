@@ -608,6 +608,8 @@ func buildPulse(rows []model.MetricRow, flowAggs map[string]*aggregation, now ti
 				Conclusion: row.Conclusion,
 			})
 		}
+		// Rows come in creation order, which puts re-runs of older runs ahead of runs created today, so order by start time before sampling.
+		sort.SliceStable(runs, func(i, j int) bool { return runs[i].Start < runs[j].Start })
 		if len(runs) > maxLaneRuns {
 			// Spread the samples from the oldest to the newest run so the lane covers the whole day.
 			sampled := make([]laneRun, maxLaneRuns)
