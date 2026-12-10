@@ -1,4 +1,7 @@
--- A re-run seen only after the attempt before it finished, because that attempt was still running or never seen at the last read, has no stored result for it. prior_attempt_wanted is the attempt whose result ingestion still has to read from GitHub; 0 when none.
-ALTER TABLE ci_metrics ADD COLUMN prior_attempt_wanted integer NOT NULL DEFAULT 0;
+-- A re-run seen only after the attempts before it finished, because they were still running or never seen at the last read, has no stored result for them. attempts_wanted lists every attempt whose result ingestion still has to read from GitHub, ascending. attempts_wanted_at is when attempts were last added, so a fresh re-run is read before an older backlog; attempts_failed_at is when reading one last failed, so a run GitHub cannot answer now waits behind the others instead of blocking them.
+ALTER TABLE ci_metrics
+    ADD COLUMN attempts_wanted integer[] NOT NULL DEFAULT '{}',
+    ADD COLUMN attempts_wanted_at timestamptz,
+    ADD COLUMN attempts_failed_at timestamptz;
 
-CREATE INDEX ci_metrics_prior_wanted_idx ON ci_metrics (project_id, run_created_at DESC, run_id DESC) WHERE prior_attempt_wanted > 0;
+CREATE INDEX ci_metrics_attempts_wanted_idx ON ci_metrics (project_id) WHERE cardinality(attempts_wanted) > 0;
