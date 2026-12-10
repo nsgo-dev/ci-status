@@ -807,3 +807,29 @@ func TestDeselectUnlistedWorkflows(t *testing.T) {
 		t.Errorf("selected with no workflows listed = %+v", selected)
 	}
 }
+
+func TestJobPlatformRowsCarryTheProject(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	end := start.Add(10 * time.Minute)
+	metric := model.Metric{RunID: 7, WorkflowID: 42, Workflow: "CI", Status: "completed", Conclusion: "success",
+		CreatedAt: start, StartedAt: &start, CompletedAt: &end, DurationSec: 600}
+	if _, err := st.UpsertRun(ctx, project.ID, []byte(`{"id":7}`), nil, metric); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	jobs := []model.Job{{JobID: 1, RunID: 7, WorkflowID: 42, Name: "test", Status: "completed", Conclusion: "success", StartedAt: &start, CompletedAt: &end, DurationSec: 600}}
+	if err := st.SaveJobs(ctx, project.ID, 7, 1, 0, nil, jobs); err != nil {
+		t.Fatalf("SaveJobs: %v", err)
+	}
+	rows, err := st.JobPlatformRows(ctx, start.Add(-time.Hour))
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if rows[0].ProjectID != project.ID {
+		t.Errorf("project = %d, want %d so the observatory can keep to its org", rows[0].ProjectID, project.ID)
+	}
+}

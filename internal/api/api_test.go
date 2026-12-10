@@ -544,8 +544,8 @@ func TestObservatoryAggregates(t *testing.T) {
 		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo"}},
 		rows:     rows,
 		platformRows: []model.JobPlatformRow{
-			{Name: "test (ubuntu)", RunnerName: "GitHub Actions", DurationSec: 3600, StartedAt: now},
-			{Name: "Windows tests", RunnerName: "GitHub Actions", DurationSec: 1800, StartedAt: now},
+			{ProjectID: 1, Name: "test (ubuntu)", RunnerName: "GitHub Actions", DurationSec: 3600, StartedAt: now},
+			{ProjectID: 1, Name: "Windows tests", RunnerName: "GitHub Actions", DurationSec: 1800, StartedAt: now},
 		},
 	}
 	server := newServer(store, "")
@@ -742,5 +742,34 @@ func TestObservatoryGameAggregates(t *testing.T) {
 	}
 	if len(game.Heat) != 7 || len(game.Heat[0]) != 24 {
 		t.Errorf("heat = %dx%d", len(game.Heat), len(game.Heat[0]))
+	}
+}
+
+func TestObservatoryPulseSeesReRunsOfOlderRuns(t *testing.T) {
+	now := time.Now()
+	created := now.Add(-3 * 24 * time.Hour)
+	started := now.Add(-2 * time.Hour)
+	completed := started.Add(40 * time.Minute)
+	// A run created three days ago and re-run two hours ago keeps its creation time.
+	store := &fakeStore{
+		projects: []model.Project{{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", Enabled: true}},
+		rows: []model.MetricRow{{ProjectID: 1, RunID: 9, WorkflowID: 42, Workflow: "Test", Conclusion: "success", Status: "completed",
+			DurationSec: 40 * 60, CreatedAt: created, StartedAt: &started, CompletedAt: &completed}},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Readouts struct {
+			Average float64 `json:"average_concurrency"`
+			Peak    int     `json:"peak_concurrency"`
+		} `json:"readouts"`
+	}
+	if code := getJSON(t, server, "/api/observatory?days=1", &response); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	want := 40.0 / (24 * 60)
+	if math.Abs(response.Readouts.Average-want) > 0.001 || response.Readouts.Peak != 1 {
+		t.Errorf("readouts = %+v, want average %.4f and peak 1 from the re-run", response.Readouts, want)
 	}
 }

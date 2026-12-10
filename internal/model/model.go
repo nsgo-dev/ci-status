@@ -74,6 +74,7 @@ type MetricRow struct {
 
 // JobPlatformRow is a job duration used to estimate platform shares.
 type JobPlatformRow struct {
+	ProjectID   int64
 	Name        string
 	RunnerName  string
 	DurationSec int64
