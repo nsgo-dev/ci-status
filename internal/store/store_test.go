@@ -998,14 +998,17 @@ func TestReRunFirstSeenAfterAnUnsyncedAttemptWantsThatAttempt(t *testing.T) {
 	rerun := running
 	rerun.RunAttempt = 2
 	upsertTestRun(t, st, project.ID, rerun)
-	// A run first seen on a later attempt also needs the attempt before it.
+	// A run first seen on a later attempt needs every attempt before it.
 	fresh := completedRun(901, 42, "success", created.Add(time.Minute))
 	fresh.RunAttempt = 3
 	upsertTestRun(t, st, project.ID, fresh)
 
 	wanted, err := st.PriorAttemptsWanted(ctx, project.ID, 10)
-	if err != nil || fmt.Sprint(wanted) != "[{901 2} {900 1}]" {
-		t.Fatalf("wanted = %+v, %v; want attempt 2 of run 901 and attempt 1 of run 900, newest run first", wanted, err)
+	if err != nil || fmt.Sprint(wanted) != "[{901 1} {901 2} {900 1}]" {
+		t.Fatalf("wanted = %+v, %v; want attempts 1 and 2 of run 901 and attempt 1 of run 900, most recently wanted run first", wanted, err)
+	}
+	if err := st.SetPriorAttempt(ctx, project.ID, 901, 1, "", nil); err != nil {
+		t.Fatal(err)
 	}
 
 	failedAt := created.Add(3 * time.Minute)
@@ -1189,5 +1192,120 @@ func TestReRunsKeepEveryEarlierAttempt(t *testing.T) {
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("earlier attempts = %v, want %v", got, want)
+	}
+}
+
+func TestPendingEarlierAttemptSurvivesAnotherReRun(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	// Attempt 1 is seen running, attempt 2 running (attempt 1 now wanted), attempt 2 completed and attempt 3 seen, with no read of attempt 1 in between.
+	created := time.Now().Add(-time.Hour).Truncate(time.Second)
+	run := model.Metric{RunID: 7, WorkflowID: 42, Workflow: "CI", Event: "push", Branch: "main",
+		Status: "in_progress", CreatedAt: created, StartedAt: &created, RunAttempt: 1}
+	upsertTestRun(t, st, project.ID, run)
+	run.RunAttempt = 2
+	upsertTestRun(t, st, project.ID, run)
+	secondEnd := created.Add(30 * time.Minute)
+	run.Status, run.Conclusion, run.CompletedAt = "completed", "success", &secondEnd
+	upsertTestRun(t, st, project.ID, run)
+	run.RunAttempt, run.Status, run.Conclusion, run.CompletedAt = 3, "in_progress", "", nil
+	upsertTestRun(t, st, project.ID, run)
+
+	wanted, err := st.PriorAttemptsWanted(ctx, project.ID, 10)
+	if err != nil || fmt.Sprint(wanted) != "[{7 1}]" {
+		t.Fatalf("wanted = %+v, %v; want attempt 1 still wanted", wanted, err)
+	}
+	firstEnd := created.Add(10 * time.Minute)
+	if err := st.SetPriorAttempt(ctx, project.ID, 7, 1, "failure", &firstEnd); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListAllMetricRows(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	row := rows[0]
+	if row.PriorConclusion != "success" || !row.PriorCompletedAt.Equal(secondEnd) {
+		t.Errorf("prior = %q %v, want attempt 2's success", row.PriorConclusion, row.PriorCompletedAt)
+	}
+	if len(row.EarlierAttempts) != 1 || row.EarlierAttempts[0].Conclusion != "failure" || !row.EarlierAttempts[0].CompletedAt.Equal(firstEnd) {
+		t.Errorf("earlier attempts = %+v, want attempt 1's failure", row.EarlierAttempts)
+	}
+}
+
+func TestEveryAttemptSkippedByAJumpIsWanted(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	// Attempt 1 is seen running; it fails, attempt 2 is cancelled and attempt 3 passes before the next sync.
+	created := time.Now().Add(-time.Hour).Truncate(time.Second)
+	run := model.Metric{RunID: 8, WorkflowID: 42, Workflow: "CI", Event: "push", Branch: "main",
+		Status: "in_progress", CreatedAt: created, StartedAt: &created, RunAttempt: 1}
+	upsertTestRun(t, st, project.ID, run)
+	end := created.Add(50 * time.Minute)
+	run.RunAttempt, run.Status, run.Conclusion, run.CompletedAt = 3, "completed", "success", &end
+	upsertTestRun(t, st, project.ID, run)
+
+	wanted, err := st.PriorAttemptsWanted(ctx, project.ID, 10)
+	if err != nil || fmt.Sprint(wanted) != "[{8 1} {8 2}]" {
+		t.Fatalf("wanted = %+v, %v; want attempts 1 and 2", wanted, err)
+	}
+	firstEnd, secondEnd := created.Add(10*time.Minute), created.Add(20*time.Minute)
+	// Answers arriving out of order still land in attempt order.
+	if err := st.SetPriorAttempt(ctx, project.ID, 8, 2, "cancelled", &secondEnd); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetPriorAttempt(ctx, project.ID, 8, 1, "failure", &firstEnd); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := st.ListAllMetricRows(ctx)
+	row := rows[0]
+	if row.PriorConclusion != "cancelled" || !row.PriorCompletedAt.Equal(secondEnd) {
+		t.Errorf("prior = %q %v, want attempt 2's cancellation", row.PriorConclusion, row.PriorCompletedAt)
+	}
+	if len(row.EarlierAttempts) != 1 || row.EarlierAttempts[0].Conclusion != "failure" {
+		t.Errorf("earlier attempts = %+v, want attempt 1's failure", row.EarlierAttempts)
+	}
+	if wanted, _ := st.PriorAttemptsWanted(ctx, project.ID, 10); len(wanted) != 0 {
+		t.Errorf("wanted = %+v, want none once both are read", wanted)
+	}
+}
+
+func TestWantedAttemptsFavourFreshReRunsAndRotateFailures(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	now := time.Now().Truncate(time.Second)
+	// A re-run of a run older than the horizon, first seen by a catch-up, wants nothing.
+	historic := completedRun(1, 42, "success", now.Add(-30*24*time.Hour))
+	historic.RunAttempt = 2
+	upsertTestRun(t, st, project.ID, historic)
+	// A recent run first seen on attempt 2, then an older run re-run just now.
+	recent := completedRun(2, 42, "success", now.Add(-2*time.Hour))
+	recent.RunAttempt = 2
+	upsertTestRun(t, st, project.ID, recent)
+	oldCreated := now.Add(-20 * 24 * time.Hour)
+	rerunStart := now.Add(-time.Minute)
+	older := model.Metric{RunID: 3, WorkflowID: 42, Workflow: "CI", Event: "push", Branch: "main",
+		Status: "completed", Conclusion: "failure", CreatedAt: oldCreated, StartedAt: &oldCreated, CompletedAt: &oldCreated, RunAttempt: 1}
+	upsertTestRun(t, st, project.ID, older)
+	older.Status, older.Conclusion, older.CompletedAt, older.StartedAt, older.RunAttempt = "in_progress", "", nil, &rerunStart, 3
+	upsertTestRun(t, st, project.ID, older)
+
+	wanted, err := st.PriorAttemptsWanted(ctx, project.ID, 10)
+	if err != nil || fmt.Sprint(wanted) != "[{3 2} {2 1}]" {
+		t.Fatalf("wanted = %+v, %v; want the fresh re-run's unseen attempt 2 first, then the recent run's attempt 1, and nothing for the old run", wanted, err)
+	}
+	if err := st.DeferPriorAttempts(ctx, project.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if wanted, _ := st.PriorAttemptsWanted(ctx, project.ID, 10); fmt.Sprint(wanted) != "[{2 1} {3 2}]" {
+		t.Errorf("wanted = %+v, want the run whose read failed behind the other", wanted)
 	}
 }

@@ -100,6 +100,7 @@ type Store interface {
 	TouchRun(ctx context.Context, projectID, runID int64) error
 	PriorAttemptsWanted(ctx context.Context, projectID int64, limit int) ([]model.PriorAttempt, error)
 	SetPriorAttempt(ctx context.Context, projectID, runID int64, attempt int, conclusion string, completedAt *time.Time) error
+	DeferPriorAttempts(ctx context.Context, projectID, runID int64) error
 	SaveJobs(ctx context.Context, projectID, runID int64, total, failed int, rawJobs []byte, jobs []model.Job) error
 	UpdateProjectSync(ctx context.Context, projectID, watermark int64, syncedAt time.Time) error
 	UpdateWorkflowSync(ctx context.Context, projectID, workflowID, watermark int64, syncedAt time.Time) error
@@ -697,7 +698,7 @@ func (s *Service) syncProject(ctx context.Context, project model.Project, maxPag
 	return result, syncErr
 }
 
-// readPriorAttempts reads the result of attempts that finished before any sync saw them completed: a run last seen running, or first seen, on a later attempt. A re-run within the gap between two syncs of a project is common, and without the earlier attempt's failure the game would show no boss and credit no fix.
+// readPriorAttempts reads the result of attempts that finished before any sync saw them completed: every attempt before a run's first seen one, and every attempt between a stored one and a later one seen, including the stored one unless it was stored completed. A re-run within the gap between two syncs of a project is common, and without the earlier attempt's failure the game would show no boss and credit no fix.
 func (s *Service) readPriorAttempts(ctx context.Context, project model.Project, state *projectSync, result *model.SyncResult) {
 	owner, repo, ok := splitFullName(project.FullName)
 	if !ok || s.halted(ctx, state) {
@@ -708,9 +709,13 @@ func (s *Service) readPriorAttempts(ctx context.Context, project model.Project, 
 		s.opt.Logf("prior attempts for %s: %v", project.FullName, err)
 		return
 	}
+	deferred := map[int64]bool{}
 	for _, want := range wanted {
 		if s.halted(ctx, state) {
 			return
+		}
+		if deferred[want.RunID] {
+			continue
 		}
 		run, err := s.gh.GetRunAttempt(ctx, owner, repo, want.RunID, want.Attempt)
 		result.Requests++
@@ -727,6 +732,12 @@ func (s *Service) readPriorAttempts(ctx context.Context, project model.Project, 
 		default:
 			s.noteErr(state, err)
 			s.opt.Logf("attempt %d of %s#%d: %v", want.Attempt, project.FullName, want.RunID, err)
+			// Its attempts wait behind the other runs' instead of being retried first on every sync; the later attempts of the run are read after this one.
+			deferred[want.RunID] = true
+			if err := s.st.DeferPriorAttempts(ctx, project.ID, want.RunID); err != nil {
+				s.opt.Logf("defer attempts of %s#%d: %v", project.FullName, want.RunID, err)
+				return
+			}
 			continue
 		}
 		if err := s.st.SetPriorAttempt(ctx, project.ID, want.RunID, want.Attempt, conclusion, completedAt); err != nil {

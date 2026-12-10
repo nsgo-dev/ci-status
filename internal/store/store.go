@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
@@ -406,15 +407,31 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		    project_id, run_id, workflow_id, workflow_path, workflow, display_title,
 		    head_sha, event, branch, status, conclusion, run_created_at,
 		    run_started_at, run_completed_at, duration_s, jobs_total, jobs_failed,
-		    pr_number, html_url, run_attempt, prior_attempt_wanted)
+		    pr_number, html_url, run_attempt, attempts_wanted, attempts_wanted_at)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-		         $15, $16, $17, $18, $19, $20, GREATEST($20::integer - 1, 0))
+		         $15, $16, $17, $18, $19, $20,
+		         -- A run first seen on a later attempt has every attempt before it to read, unless the attempt started before the horizon.
+		         CASE WHEN $20::integer > 1 AND $13::timestamptz >= $21::timestamptz
+		             THEN ARRAY(SELECT generate_series(1, $20::integer - 1)) ELSE '{}'::integer[] END,
+		         CASE WHEN $20::integer > 1 AND $13::timestamptz >= $21::timestamptz THEN now() END)
 		 ON CONFLICT (project_id, run_id) DO UPDATE
 		 SET workflow_id = EXCLUDED.workflow_id,
-		     -- A later attempt replacing one that was not stored completed means the attempt before it finished unseen; its result has to be read from GitHub. One replacing a stored completed attempt takes that attempt as its prior below.
-		     prior_attempt_wanted = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1)
-		         THEN CASE WHEN ci_metrics.status = 'completed' THEN 0 ELSE EXCLUDED.run_attempt - 1 END
-		         ELSE ci_metrics.prior_attempt_wanted END,
+		     -- A later attempt replacing the stored one means the attempts between them finished unseen, and so did the stored one unless it was stored completed (it then becomes the prior result below); their results have to be read from GitHub. Attempts still wanted stay wanted. A stored attempt of unknown number (0, from before attempts were recorded) adds only the attempt just before the new one.
+		     attempts_wanted = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1) AND EXCLUDED.run_started_at >= $21::timestamptz
+		         THEN ARRAY(SELECT DISTINCT a FROM unnest(ci_metrics.attempts_wanted || ARRAY(SELECT generate_series(
+		              CASE WHEN ci_metrics.run_attempt = 0
+		                   THEN CASE WHEN ci_metrics.status = 'completed' THEN EXCLUDED.run_attempt ELSE EXCLUDED.run_attempt - 1 END
+		                   WHEN ci_metrics.status = 'completed' THEN ci_metrics.run_attempt + 1
+		                   ELSE ci_metrics.run_attempt END,
+		              EXCLUDED.run_attempt - 1))) a ORDER BY a)
+		         ELSE ci_metrics.attempts_wanted END,
+		     -- Attempts newly wanted put the run ahead of older ones and give it a fresh try.
+		     attempts_wanted_at = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1) AND EXCLUDED.run_started_at >= $21::timestamptz
+		              AND NOT (ci_metrics.status = 'completed' AND (ci_metrics.run_attempt = 0 OR ci_metrics.run_attempt = EXCLUDED.run_attempt - 1))
+		         THEN now() ELSE ci_metrics.attempts_wanted_at END,
+		     attempts_failed_at = CASE WHEN EXCLUDED.run_attempt > GREATEST(ci_metrics.run_attempt, 1) AND EXCLUDED.run_started_at >= $21::timestamptz
+		              AND NOT (ci_metrics.status = 'completed' AND (ci_metrics.run_attempt = 0 OR ci_metrics.run_attempt = EXCLUDED.run_attempt - 1))
+		         THEN NULL ELSE ci_metrics.attempts_failed_at END,
 		     -- A completed attempt replaced by a re-run, seen running or with a higher attempt number than a known stored one, becomes the prior result, and the prior result it displaces joins the earlier attempts.
 		     earlier_attempts = CASE WHEN ci_metrics.status = 'completed' AND ci_metrics.prior_conclusion <> ''
 		              AND (EXCLUDED.status <> 'completed' OR (ci_metrics.run_attempt > 0 AND EXCLUDED.run_attempt > ci_metrics.run_attempt))
@@ -458,7 +475,7 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 		projectID, m.RunID, m.WorkflowID, m.WorkflowPath, m.Workflow,
 		m.DisplayTitle, m.HeadSHA, m.Event, m.Branch, m.Status, m.Conclusion,
 		m.CreatedAt, m.StartedAt, m.CompletedAt, m.DurationSec, m.JobsTotal,
-		m.JobsFailed, m.PRNumber, m.HTMLURL, m.RunAttempt,
+		m.JobsFailed, m.PRNumber, m.HTMLURL, m.RunAttempt, time.Now().Add(-attemptsHorizon),
 	).Scan(&inserted); err != nil {
 		return false, err
 	}
@@ -469,12 +486,16 @@ func (s *Store) UpsertRun(ctx context.Context, projectID int64, rawRun, rawJobs 
 	return inserted, nil
 }
 
-// PriorAttemptsWanted returns up to limit runs of a project, newest first, whose earlier attempt finished before any sync saw it completed, with the attempt to read.
+// attemptsHorizon bounds which re-runs have their unseen earlier attempts read: only attempts started within it, as the game's boss lasts at most as long, so a new project's backlog of old re-runs costs no requests.
+const attemptsHorizon = 7 * 24 * time.Hour
+
+// PriorAttemptsWanted returns up to limit earlier attempts of a project's runs that finished before any sync saw them completed, each run's in attempt order. Runs whose attempts were wanted most recently come first, so a fresh re-run of an old run is not stuck behind a backlog; runs whose read last failed come after all others, least recently failed first.
 func (s *Store) PriorAttemptsWanted(ctx context.Context, projectID int64, limit int) ([]model.PriorAttempt, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT run_id, prior_attempt_wanted FROM ci_metrics
-		 WHERE project_id = $1 AND prior_attempt_wanted > 0
-		 ORDER BY run_created_at DESC, run_id DESC
+		`SELECT m.run_id, a.attempt FROM ci_metrics m, unnest(m.attempts_wanted) AS a(attempt)
+		 WHERE m.project_id = $1 AND cardinality(m.attempts_wanted) > 0
+		 ORDER BY m.attempts_failed_at ASC NULLS FIRST, m.attempts_wanted_at DESC NULLS LAST,
+		          m.run_id DESC, a.attempt
 		 LIMIT $2`, projectID, limit)
 	if err != nil {
 		return nil, err
@@ -491,19 +512,71 @@ func (s *Store) PriorAttemptsWanted(ctx context.Context, projectID int64, limit 
 	return wanted, rows.Err()
 }
 
-// SetPriorAttempt stores the result of a wanted earlier attempt of a run as its prior result, moving any prior result it displaces to the earlier attempts, and stops wanting it. An empty conclusion, for an attempt GitHub cannot give, only stops wanting it. Nothing changes when the run now wants another attempt.
+// SetPriorAttempt stores the result of a wanted earlier attempt of a run and stops wanting it. The result takes its place among the run's earlier results by completion time, attempts of a run finishing in order: the latest becomes the prior result and the rest the earlier attempts. An empty conclusion, for an attempt GitHub cannot give, only stops wanting it. Nothing changes when the attempt is not wanted.
 func (s *Store) SetPriorAttempt(ctx context.Context, projectID, runID int64, attempt int, conclusion string, completedAt *time.Time) error {
-	_, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		wanted  []int32
+		prior   string
+		priorAt *time.Time
+		earlier []model.AttemptResult
+	)
+	err = tx.QueryRow(ctx,
+		`SELECT attempts_wanted, prior_conclusion, prior_completed_at, earlier_attempts
+		 FROM ci_metrics WHERE project_id = $1 AND run_id = $2 FOR UPDATE`,
+		projectID, runID).Scan(&wanted, &prior, &priorAt, &earlier)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	remaining := make([]int32, 0, len(wanted))
+	for _, want := range wanted {
+		if int(want) != attempt {
+			remaining = append(remaining, want)
+		}
+	}
+	if len(remaining) == len(wanted) {
+		return nil
+	}
+	if conclusion != "" {
+		results := earlier
+		if prior != "" {
+			results = append(results, model.AttemptResult{Conclusion: prior, CompletedAt: priorAt})
+		}
+		results = append(results, model.AttemptResult{Conclusion: conclusion, CompletedAt: completedAt})
+		// A result without a completion time cannot be placed; it stays ahead of the timed ones.
+		sort.SliceStable(results, func(i, j int) bool {
+			a, b := results[i].CompletedAt, results[j].CompletedAt
+			return b != nil && (a == nil || a.Before(*b))
+		})
+		last := results[len(results)-1]
+		prior, priorAt, earlier = last.Conclusion, last.CompletedAt, results[:len(results)-1]
+	}
+	if earlier == nil {
+		earlier = []model.AttemptResult{}
+	}
+	if _, err := tx.Exec(ctx,
 		`UPDATE ci_metrics
-		 SET earlier_attempts = CASE WHEN $4 <> '' AND prior_conclusion <> ''
-		         THEN earlier_attempts || jsonb_build_array(jsonb_build_object(
-		              'conclusion', prior_conclusion, 'completed_at', prior_completed_at))
-		         ELSE earlier_attempts END,
-		     prior_conclusion = CASE WHEN $4 = '' THEN prior_conclusion ELSE $4 END,
-		     prior_completed_at = CASE WHEN $4 = '' THEN prior_completed_at ELSE $5 END,
-		     prior_attempt_wanted = 0
-		 WHERE project_id = $1 AND run_id = $2 AND prior_attempt_wanted = $3`,
-		projectID, runID, attempt, conclusion, completedAt)
+		 SET attempts_wanted = $3, prior_conclusion = $4, prior_completed_at = $5, earlier_attempts = $6
+		 WHERE project_id = $1 AND run_id = $2`,
+		projectID, runID, remaining, prior, priorAt, earlier); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DeferPriorAttempts puts a run whose earlier attempt could not be read now behind the project's other wanted attempts.
+func (s *Store) DeferPriorAttempts(ctx context.Context, projectID, runID int64) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE ci_metrics SET attempts_failed_at = now()
+		 WHERE project_id = $1 AND run_id = $2 AND cardinality(attempts_wanted) > 0`, projectID, runID)
 	return err
 }
 
