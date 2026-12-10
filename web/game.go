@@ -62,11 +62,13 @@ type gameUI struct {
 	introActive bool
 	introStart  bool
 	introTime   float32
+	frames      int
 	toasts      toastQueue
+	focus       focusKeeper
 
 	toastRev   *core.Signal[int]
 	scene      *cityScene
-	seenEvents map[string]bool
+	seenEvents map[string]int
 	doneQuests map[string]bool
 	seeded     bool
 }
@@ -75,24 +77,7 @@ type gameUI struct {
 func GameRoot(cx *core.Scope, source Source) core.Node {
 	cx.SetTheme(gameTheme())
 	cx.SetSubtreeAppearance(core.AppearanceDark)
-	saved := storedPanels()
-	ui := &gameUI{
-		cx:         cx,
-		state:      core.NewSignal(cx, viewState{}),
-		selected:   core.NewSignal(cx, ""),
-		left:       core.NewSignal(cx, saved.Left),
-		right:      core.NewSignal(cx, saved.Right),
-		bottom:     core.NewSignal(cx, saved.Bottom),
-		hud:        core.NewSignal(cx, saved.HUD),
-		boss:       core.NewSignal(cx, saved.Boss),
-		anim:       core.NewSignal(cx, 0),
-		rotation:   core.NewSignal(cx, float32(0)),
-		clock:      core.NewSignal(cx, 0),
-		toastRev:   core.NewSignal(cx, 0),
-		scene:      &cityScene{},
-		seenEvents: map[string]bool{},
-		doneQuests: map[string]bool{},
-	}
+	ui := newGameUI(cx)
 
 	var load func()
 	load = func() {
@@ -117,40 +102,12 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 	cx.AfterFunc(time.Millisecond, load)
 
 	var tick func()
-	frames := 0
 	tick = func() {
-		frames++
 		if cx.Env().Lifecycle() == core.LifecycleBackground {
 			cx.AfterFunc(sceneFrame, tick)
 			return
 		}
-		if !ui.Reduce() {
-			ui.anim.Set(ui.anim.Get() + 1)
-			if ui.introActive {
-				ui.introTime += 1 / float32(sceneFPS)
-				ui.rotation.Set(introAngle(ui.introTime))
-				if ui.introTime >= introSeconds {
-					ui.introActive = false
-					ui.rotation.Set(0)
-				}
-			} else if ui.fling != 0 {
-				ui.rotation.Set(ui.rotation.Get() + ui.fling/float32(sceneFPS))
-				ui.fling *= 0.92
-				if math.Abs(float64(ui.fling)) < 0.01 {
-					ui.fling = 0
-				}
-			}
-		}
-		if frames%sceneFPS == 0 {
-			ui.clock.Set(ui.clock.Get() + 1)
-		}
-		if frames%4 == 0 {
-			queue, changed := advanceToasts(ui.toasts, time.Now())
-			ui.toasts = queue
-			if changed {
-				ui.toastRev.Set(ui.toastRev.Get() + 1)
-			}
-		}
+		ui.frame(ui.Reduce())
 		cx.AfterFunc(sceneFrame, tick)
 	}
 	cx.AfterFunc(sceneFrame, tick)
@@ -174,6 +131,121 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 			Background: gBg, Color: gInk, Position: core.Relative, Overflow: core.Hidden},
 			Children: children}
 	})
+}
+
+func newGameUI(cx *core.Scope) *gameUI {
+	saved := storedPanels()
+	return &gameUI{
+		cx:         cx,
+		state:      core.NewSignal(cx, viewState{}),
+		selected:   core.NewSignal(cx, ""),
+		left:       core.NewSignal(cx, saved.Left),
+		right:      core.NewSignal(cx, saved.Right),
+		bottom:     core.NewSignal(cx, saved.Bottom),
+		hud:        core.NewSignal(cx, saved.HUD),
+		boss:       core.NewSignal(cx, saved.Boss),
+		anim:       core.NewSignal(cx, 0),
+		rotation:   core.NewSignal(cx, float32(0)),
+		clock:      core.NewSignal(cx, 0),
+		toastRev:   core.NewSignal(cx, 0),
+		scene:      &cityScene{},
+		seenEvents: map[string]int{},
+		doneQuests: map[string]bool{},
+	}
+}
+
+// frame moves the scene on by one frame. Reduced motion stops the animation clock, so it also settles what was moving when it turned on: the intro ends at the design angle, a fling stops and the celebrations are dropped, which would otherwise stay painted mid-flight.
+func (u *gameUI) frame(reduce bool) {
+	u.frames++
+	if reduce {
+		if u.introActive {
+			u.introActive = false
+			u.rotation.Set(0)
+		}
+		u.fling = 0
+		u.scene.clearEffects()
+	} else {
+		u.anim.Set(u.anim.Get() + 1)
+		if u.introActive {
+			u.introTime += 1 / float32(sceneFPS)
+			u.rotation.Set(introAngle(u.introTime))
+			if u.introTime >= introSeconds {
+				u.introActive = false
+				u.rotation.Set(0)
+			}
+		} else if u.fling != 0 {
+			u.rotation.Set(u.rotation.Get() + u.fling/float32(sceneFPS))
+			u.fling *= 0.92
+			if math.Abs(float64(u.fling)) < 0.01 {
+				u.fling = 0
+			}
+		}
+	}
+	// The clock reads the wall clock's second, since frames come later than their interval and counting them drifts.
+	if second := int(u.now().Unix()); second != u.clock.Get() {
+		u.clock.Set(second)
+	}
+	if u.frames%4 == 0 {
+		queue, changed := advanceToasts(u.toasts, time.Now())
+		u.toasts = queue
+		if changed {
+			u.toastRev.Set(u.toastRev.Get() + 1)
+		}
+	}
+}
+
+// now is the time the HUD and the city show.
+func (u *gameUI) now() time.Time { return u.cx.WallTime() }
+
+// liveNow is now for a part of the HUD that follows the clock: reading it makes the part update every second.
+func (u *gameUI) liveNow() time.Time {
+	_ = u.clock.Get()
+	return u.now()
+}
+
+// focusKeeper hands the keyboard focus on to a control built again: a refresh rebuilds the HUD's parts and a toggle swaps a control for its counterpart, and neither should drop a keyboard user's place. Controls are known by their test IDs: key is the one holding the keyboard focus and owner its Ref, and pending is the one a toggle hands the focus to.
+type focusKeeper struct {
+	key     string
+	owner   *core.Ref
+	pending string
+}
+
+// keep makes v the control key: it follows the keyboard focus to and from v and focuses v once it is in the tree when the control it replaces held the focus or a toggle handed the focus to it.
+func (u *gameUI) keep(key string, v core.View) core.View {
+	v.Ref, v.OnFocus, v.OnBlur = u.keepRef(key)
+	return v
+}
+
+// keepText is keep for a link text, which hears the focus through a view around it shaped by style.
+func (u *gameUI) keepText(key string, text core.Text, style core.Style) core.Node {
+	var view core.View
+	text.Ref, view.OnFocusIn, view.OnFocusOut = u.keepRef(key)
+	view.Style = style
+	view.Children = []core.Node{text}
+	return view
+}
+
+func (u *gameUI) keepRef(key string) (*core.Ref, func(), func()) {
+	ref := &core.Ref{}
+	if u.focus.pending == key || (u.focus.key == key && u.focus.owner != nil) {
+		u.focus.pending = ""
+		u.cx.Post(ref.Focus)
+	}
+	focus := func() { u.focus.key, u.focus.owner = key, ref }
+	// A replaced control hears its blur after the commit that removed it, which may come after its successor took the focus.
+	blur := func() {
+		if u.focus.owner == ref {
+			u.focus.key, u.focus.owner = "", nil
+		}
+	}
+	return ref, focus, blur
+}
+
+// handFocus passes the keyboard focus from the control from to the control to that a toggle builds in its place, when from has it.
+func (u *gameUI) handFocus(from, to string) {
+	if u.focus.key == from {
+		u.focus.pending = to
+	}
 }
 
 // absorb turns fresh events and completed quests into toasts. The first
@@ -313,24 +385,28 @@ func (u *gameUI) spin() core.KeyframeAnimation {
 
 func (u *gameUI) toggleLeft() {
 	value := !u.left.Get()
+	u.handFocus(swapIDs(value, "expand-left", "collapse-left"))
 	u.left.Set(value)
 	storePanels(panelState{Left: value, Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleRight() {
 	value := !u.right.Get()
+	u.handFocus(swapIDs(value, "expand-right", "collapse-right"))
 	u.right.Set(value)
 	storePanels(panelState{Left: u.left.Get(), Right: value, Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleBottom() {
 	value := !u.bottom.Get()
+	u.handFocus(swapIDs(value, "expand-bottom", "collapse-bottom"))
 	u.bottom.Set(value)
 	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: value, HUD: u.hud.Get(), Boss: u.boss.Get()})
 }
 
 func (u *gameUI) toggleHUD() {
 	value := !u.hud.Get()
+	u.handFocus(swapIDs(value, "show-hud", "hide-hud"))
 	u.hud.Set(value)
 	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: value, Boss: u.boss.Get()})
 }
@@ -338,8 +414,17 @@ func (u *gameUI) toggleHUD() {
 // toggleBoss folds the boss banner into a pill and back.
 func (u *gameUI) toggleBoss() {
 	value := !u.boss.Get()
+	u.handFocus(swapIDs(value, "boss-pill", "boss-banner"))
 	u.boss.Set(value)
 	storePanels(panelState{Left: u.left.Get(), Right: u.right.Get(), Bottom: u.bottom.Get(), HUD: u.hud.Get(), Boss: value})
+}
+
+// swapIDs returns the control a toggle replaces and the one it shows: opening replaces closed with open, closing the reverse.
+func swapIDs(opening bool, closed, open string) (string, string) {
+	if opening {
+		return closed, open
+	}
+	return open, closed
 }
 
 func gameHUD(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
@@ -409,11 +494,11 @@ func hiddenHUD(ui *gameUI) core.Node {
 		Children: []core.Node{
 			core.Text{ContentFunc: func() string { return gameClockText(ui) },
 				Style: core.Style{Color: core.RGBA(0x9198A1, 0.8), FontSize: 12, FontFamily: gGame}},
-			core.View{TestID: "show-hud", Role: core.RoleButton, Label: "显示界面", OnPress: func(core.PressEvent) { ui.toggleHUD() },
+			ui.keep("show-hud", core.View{TestID: "show-hud", Role: core.RoleButton, Label: "显示界面", OnPress: func(core.PressEvent) { ui.toggleHUD() },
 				Style: core.Style{Width: core.Pt(40), Height: core.Pt(40), CornerRadius: 20, BorderWidth: 1, BorderColor: gBorder,
 					Background: core.RGBA(0x0D1117, 0.7), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 					PointerEvents: core.PointerEventsOn},
-				Children: []core.Node{eyeIcon(true, 16, gInk)}},
+				Children: []core.Node{eyeIcon(true, 16, gInk)}}),
 		}}
 }
 
@@ -500,12 +585,10 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 		}},
 	}
 	if game.Boss != nil {
-		boss := game.Boss
-		hp, hint, fraction := bossState(game, time.Now())
 		children = append(children, core.Show{
 			When: func() bool { return ui.boss.Get() },
-			Then: func(cx *core.Scope) core.Node { return bossBanner(ui, boss, hp, hint, fraction) },
-			Else: func(cx *core.Scope) core.Node { return bossPill(ui, boss, hp) },
+			Then: func(cx *core.Scope) core.Node { return bossBanner(ui, game) },
+			Else: func(cx *core.Scope) core.Node { return bossPill(ui, game) },
 		})
 	} else if game.PeaceSince != nil {
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter,
@@ -514,7 +597,7 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 			PointerEvents: core.PointerEventsOn}, Children: []core.Node{
 			checkCircle(13, gGreen),
 			core.Text{Content: "和平时期", Style: core.Style{Color: gGreen, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
-			core.Text{Content: "所有仓库的 main 都是绿的 · 已持续 " + peaceText(game, time.Now()),
+			core.Text{Content: "所有仓库的默认分支都是绿的 · 已持续 " + peaceText(game, ui.now()),
 				Style: core.Style{Color: gGreen, FontSize: 13, LineHeight: 18}},
 		}})
 	}
@@ -522,14 +605,19 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 		AlignItems: core.AlignCenter, Gap: 10, TextAlign: core.TextAlignCenter}, Children: children}
 }
 
-// bossBanner is the expanded boss alert. Pressing it folds it into a pill.
-func bossBanner(ui *gameUI, boss *GameBoss, hp int, hint string, fraction float64) core.Node {
+// bossBanner is the expanded boss alert. Pressing it folds it into a pill. Its hit points follow the fix run's live progress every second.
+func bossBanner(ui *gameUI, game Game) core.Node {
+	boss := game.Boss
 	location := fmt.Sprintf("盘踞在 %s / %s", boss.Repo, boss.Workflow)
 	if boss.Branch != "" {
 		location += " · " + boss.Branch
 	}
-	return core.View{TestID: "boss-banner", Role: core.RoleButton, Hint: "收起 BOSS 信息",
-		Label:   fmt.Sprintf("BOSS %s，HP %d，%s，%s", boss.Name, hp, location, hint),
+	state := func() (int, string, float64) { return bossState(game, ui.liveNow()) }
+	return ui.keep("boss-banner", core.View{TestID: "boss-banner", Role: core.RoleButton, Hint: "收起 BOSS 信息",
+		LabelFunc: func() string {
+			hp, hint, _ := state()
+			return fmt.Sprintf("BOSS %s，HP %d，%s，%s", boss.Name, hp, location, hint)
+		},
 		OnPress: func(core.PressEvent) { ui.toggleBoss() },
 		Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(380), Direction: core.Column, Gap: 7,
 			Padding: core.Edges{Top: 10, Right: 14, Bottom: 11, Left: 14}, CornerRadius: 14,
@@ -545,32 +633,37 @@ func bossBanner(ui *gameUI, boss *GameBoss, hp int, hint string, fraction float6
 					core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 16, FontWeight: core.FontWeightBold, LineHeight: 20}},
 				}},
 				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
-					core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 17}},
+					core.Text{ContentFunc: func() string { hp, _, _ := state(); return fmt.Sprintf("HP %d", hp) },
+						Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 17}},
 					chevron("up", 12, gRedPale),
 				}},
 			}},
-			gradientBar(fraction, 10, gRed, gRedSoft, core.RGB(0x3D1D1D)),
+			liveGradientBar(func() float64 { _, _, fraction := state(); return fraction }, 10, gRed, gRedSoft, core.RGB(0x3D1D1D)),
 			core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, Gap: 10}, Children: []core.Node{
 				core.Text{Content: location, MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
 					Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}},
-				core.Text{Content: hint, MaxLines: 1, Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16, FlexShrink: core.Shrink(0)}},
+				core.Text{ContentFunc: func() string { _, hint, _ := state(); return hint }, MaxLines: 1,
+					Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16, FlexShrink: core.Shrink(0)}},
 			}},
-		}}
+		}})
 }
 
 // bossPill is the folded boss alert. Pressing it restores the banner.
-func bossPill(ui *gameUI, boss *GameBoss, hp int) core.Node {
-	return core.View{TestID: "boss-pill", Role: core.RoleButton, Hint: "展开 BOSS 信息", Label: fmt.Sprintf("BOSS %s，HP %d", boss.Name, hp),
-		OnPress: func(core.PressEvent) { ui.toggleBoss() },
+func bossPill(ui *gameUI, game Game) core.Node {
+	boss := game.Boss
+	hp := func() int { hp, _, _ := bossState(game, ui.liveNow()); return hp }
+	return ui.keep("boss-pill", core.View{TestID: "boss-pill", Role: core.RoleButton, Hint: "展开 BOSS 信息",
+		LabelFunc: func() string { return fmt.Sprintf("BOSS %s，HP %d", boss.Name, hp()) },
+		OnPress:   func(core.PressEvent) { ui.toggleBoss() },
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(5, 12),
 			Background: core.RGBA(0x0D1117, 0.85), BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.6), CornerRadius: 999,
 			PointerEvents: core.PointerEventsOn}, Children: []core.Node{
 			core.View{Style: core.Style{Padding: core.Symmetric(1, 7), CornerRadius: 6, Background: gRed},
 				Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 11, FontWeight: core.FontWeight(800), LetterSpacing: 0.88, LineHeight: 15}}}},
 			core.Text{Content: boss.Name, Style: core.Style{Color: gRedPale, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
-			core.Text{Content: fmt.Sprintf("HP %d", hp), Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 17}},
+			core.Text{ContentFunc: func() string { return fmt.Sprintf("HP %d", hp()) }, Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 17}},
 			chevron("down", 12, gRedPale),
-		}}
+		}})
 }
 
 func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node {
@@ -585,22 +678,22 @@ func clockCard(cx *core.Scope, ui *gameUI, game Game, showLinks bool) core.Node 
 	if showLinks {
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
 			Width: core.Pct(100), JustifyContent: core.JustifyEnd}, Children: []core.Node{
-			core.Text{Content: "在 GitHub 打开 " + game.Org, Role: core.RoleLink, MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
+			ui.keepText("org-link", core.Text{TestID: "org-link", Content: "在 GitHub 打开 " + game.Org, Role: core.RoleLink, MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
 				Style: core.Style{Color: gBlue, FontSize: 11, LineHeight: 16, TextDecoration: core.TextDecorationUnderline,
 					FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
 				OnPress: func(core.PressEvent) {
 					if game.Org != "" {
 						cx.OpenURL("https://github.com/"+game.Org, nil)
 					}
-				}},
-			core.View{TestID: "hide-hud", Role: core.RoleButton, Label: "隐藏界面，只看场景",
+				}}, core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}),
+			ui.keep("hide-hud", core.View{TestID: "hide-hud", Role: core.RoleButton, Label: "隐藏界面，只看场景",
 				OnPress: func(core.PressEvent) { ui.toggleHUD() },
 				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, Height: core.Pt(26), FlexShrink: core.Shrink(0),
 					Padding: core.Symmetric(0, 9), BorderWidth: 1, BorderColor: gBorder, CornerRadius: 999},
 				Children: []core.Node{
 					eyeIcon(false, 14, gMuted),
 					core.Text{Content: "隐藏界面", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
-				}},
+				}}),
 		}})
 	}
 	return core.View{TestID: "clock-card", Style: panel(14).Merge(core.Style{Width: core.Pt(268), MinHeight: core.Pt(107),
@@ -652,7 +745,7 @@ func repoPanel(ui *gameUI, width core.Points) core.Node {
 			}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: collapsible(mobile,
 				core.Text{Content: "血条 = 最近 14 次", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
-				headerButton("collapse-left", "收起工地列表", "left", ui.toggleLeft))},
+				headerButton(ui, "collapse-left", "收起工地列表", "left", ui.toggleLeft))},
 		}},
 		body,
 		core.Text{Content: "点列表或场景里的工地看详情 · ×N = 连续成功", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 18,
@@ -669,7 +762,8 @@ func repoRow(ui *gameUI, repo GameRepo) core.Node {
 		label += "，BOSS"
 	}
 	label += fmt.Sprintf("，连续成功 ×%d", repo.Streak)
-	return core.View{TestID: "repo-" + repo.Name, Role: core.RoleButton, Label: label,
+	return ui.keep("repo-"+repo.ID, core.View{TestID: "repo-" + repo.Name, Role: core.RoleButton, Label: label,
+		Selected: func() bool { return ui.selected.Get() == repo.ID },
 		OnPress: func(core.PressEvent) {
 			if ui.selected.Get() == repo.ID {
 				ui.selected.Set("")
@@ -701,7 +795,7 @@ func repoRow(ui *gameUI, repo GameRepo) core.Node {
 				core.Text{Content: fmt.Sprintf("×%d", repo.Streak), Style: core.Style{Color: streakColor(repo.Streak), FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 17}},
 			}},
 			healthBar(repo.History),
-		}}
+		}})
 }
 
 func repoStatusIcon(status string, size core.Points, color core.Color, ui *gameUI) core.Node {
@@ -748,13 +842,13 @@ func collapsible(mobile bool, content, button core.Node) []core.Node {
 	return []core.Node{content, button}
 }
 
-func headerButton(testID, label, direction string, action func()) core.Node {
+func headerButton(ui *gameUI, testID, label, direction string, action func()) core.Node {
 	if direction == "" {
 		direction = "left"
 	}
-	return core.View{TestID: testID, Role: core.RoleButton, Label: label, OnPress: func(core.PressEvent) { action() },
+	return ui.keep(testID, core.View{TestID: testID, Role: core.RoleButton, Label: label, OnPress: func(core.PressEvent) { action() },
 		Style: core.Style{Width: core.Pt(28), Height: core.Pt(28), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,
-			CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{chevron(direction, 14, gMuted)}}
+			CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{chevron(direction, 14, gMuted)}})
 }
 
 func collapsedLeft(ui *gameUI) core.Node {
@@ -769,7 +863,7 @@ func collapsedLeft(ui *gameUI) core.Node {
 			running++
 		}
 		ring := core.RGBA(0x6E7681, 0.25)
-		if game.Boss != nil && game.Boss.Repo == repo.Name {
+		if game.Boss != nil && matchesBoss(game.Boss, repo) {
 			ring = core.RGBA(0xF85149, 0.55)
 		}
 		dots = append(dots, core.View{Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), CornerRadius: 5,
@@ -780,7 +874,7 @@ func collapsedLeft(ui *gameUI) core.Node {
 	if game.Boss != nil {
 		label += "，BOSS 在 " + game.Boss.Repo
 	}
-	return core.View{TestID: "expand-left", Role: core.RoleButton, Label: label, Hint: "展开工地列表", OnPress: func(core.PressEvent) { ui.toggleLeft() },
+	return ui.keep("expand-left", core.View{TestID: "expand-left", Role: core.RoleButton, Label: label, Hint: "展开工地列表", OnPress: func(core.PressEvent) { ui.toggleLeft() },
 		Style: panel(14).Merge(core.Style{Width: core.Pt(46), FlexShrink: core.Shrink(0), AlignSelf: core.AlignStart,
 			Direction: core.Column, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Edges{Top: 12, Right: 0, Bottom: 14, Left: 0},
 			PointerEvents: core.PointerEventsOn}),
@@ -788,12 +882,12 @@ func collapsedLeft(ui *gameUI) core.Node {
 			chevron("right", 14, gInk),
 			core.Text{Content: "工\n地", Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 20,
 				LetterSpacing: 4, TextAlign: core.TextAlignCenter}},
-		}, dots...)}
+		}, dots...)})
 }
 
 func collapsedRight(ui *gameUI) core.Node {
 	game := gameData(ui)
-	return core.View{TestID: "expand-right", Role: core.RoleButton, Label: fmt.Sprintf("任务日志，施工中 %d", game.Running), Hint: "展开任务日志",
+	return ui.keep("expand-right", core.View{TestID: "expand-right", Role: core.RoleButton, Label: fmt.Sprintf("任务日志，施工中 %d", game.Running), Hint: "展开任务日志",
 		OnPress: func(core.PressEvent) { ui.toggleRight() },
 		Style: panel(14).Merge(core.Style{Width: core.Pt(46), FlexShrink: core.Shrink(0), AlignSelf: core.AlignStart,
 			Direction: core.Column, AlignItems: core.AlignCenter, Gap: 10, Padding: core.Edges{Top: 12, Right: 0, Bottom: 14, Left: 0},
@@ -806,7 +900,7 @@ func collapsedRight(ui *gameUI) core.Node {
 			core.View{Style: core.Style{MinWidth: core.Pt(24), Height: core.Pt(24), Padding: core.Symmetric(0, 6), CornerRadius: 999,
 				Background: core.RGBA(0xD29922, 0.18), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 				Children: []core.Node{core.Text{Content: fmt.Sprint(game.Running), Style: core.Style{Color: gYellow, FontSize: 12, FontWeight: core.FontWeightBold, LineHeight: 16}}}},
-		}}
+		}})
 }
 
 func coreCenter(cx *core.Scope, ui *gameUI, width core.Points, minHeight core.Length) core.Node {
@@ -841,11 +935,13 @@ func coreCenter(cx *core.Scope, ui *gameUI, width core.Points, minHeight core.Le
 	)}
 }
 
+// toastView is the status region toasts appear in. The region stays in place while its content comes and goes, so screen readers announce each toast.
 func toastView(ui *gameUI) core.Node {
-	return core.Dynamic(func(*core.Scope) core.Node {
-		_ = ui.toastRev.Get()
-		return toastCard(ui)
-	})
+	return core.View{TestID: "toast-region", Role: core.RoleStatus, Style: core.Style{Width: core.Pct(100), AlignItems: core.AlignCenter},
+		Children: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
+			_ = ui.toastRev.Get()
+			return toastCard(ui)
+		})}}
 }
 
 func toastCard(ui *gameUI) core.Node {
@@ -857,7 +953,7 @@ func toastCard(ui *gameUI) core.Node {
 	if item.glow != 0 {
 		glow = item.glow
 	}
-	return core.View{TestID: "toast", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14, MaxWidth: core.Pct(100),
+	return core.View{TestID: "toast", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14, MaxWidth: core.Pct(100),
 		Padding: core.Edges{Top: 10, Right: 22, Bottom: 10, Left: 10}, Background: core.RGBA(0x0D1117, 0.95), BorderWidth: 1,
 		BorderColor: item.color, CornerRadius: 999, PointerEvents: core.PointerEventsOn, Animation: ui.pop(),
 		Shadows: []core.BoxShadow{{Offset: core.Point{Y: 10}, Blur: 30, Color: core.RGBA(0x010409, 0.55)}, {Blur: 24, Color: glow}}},
@@ -885,7 +981,7 @@ func legendPill(width core.Points) core.Node {
 		core.Text{Content: "楼层 = 等级", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
 		core.Text{Content: "工人 + 吊车 = 运行中", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
 		core.Text{Content: "着火 = 失败", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
-		core.Text{Content: "BUG = main 红了", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
+		core.Text{Content: "BUG = 默认分支红了", Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
 		RowGap: 6, ColumnGap: 16, Padding: core.Symmetric(6, 14), Background: core.RGBA(0x0D1117, 0.78), BorderWidth: 1,
@@ -914,7 +1010,6 @@ func focusCard(cx *core.Scope, ui *gameUI, id string, width core.Points) core.No
 }
 
 func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.Points) core.Node {
-	now := time.Now()
 	status := repo.Status
 	statusColor := repoStatusColor(status)
 	children := []core.Node{
@@ -929,21 +1024,23 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 					core.Text{Content: repoStatusText(status), Style: core.Style{Color: statusColor, FontSize: 12, LineHeight: 16}},
 				}},
 			}},
-			core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) { ui.selected.Set("") },
+			ui.keep("close-focus", core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) { ui.selected.Set("") },
 				Style: core.Style{Width: core.Pt(32), Height: core.Pt(32), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,
 					CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-				Children: []core.Node{closeIcon(14, gMuted)}},
+				Children: []core.Node{closeIcon(14, gMuted)}}),
 		}},
 	}
 	if repo.Boss && game.Boss != nil {
-		hp, hint, _ := bossState(game, now)
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
 			Padding: core.Symmetric(7, 10), CornerRadius: 10, Background: core.RGBA(0xF85149, 0.12),
 			BorderWidth: 1, BorderColor: core.RGBA(0xF85149, 0.45), PointerEvents: core.PointerEventsOn},
 			Children: []core.Node{
 				core.View{Style: core.Style{Padding: core.Symmetric(0, 6), CornerRadius: 5, Background: gRed},
 					Children: []core.Node{core.Text{Content: "BOSS", Style: core.Style{Color: gBg, FontSize: 10, FontWeight: core.FontWeight(800), LineHeight: 14}}}},
-				core.Text{Content: fmt.Sprintf("%s 盘踞在这里 · HP %d · %s", game.Boss.Name, hp, hint),
+				core.Text{ContentFunc: func() string {
+					hp, hint, _ := bossState(game, ui.liveNow())
+					return fmt.Sprintf("%s 盘踞在这里 · HP %d · %s", game.Boss.Name, hp, hint)
+				},
 					Style: core.Style{Color: gRedPale, FontSize: 12, LineHeight: 16}},
 			}})
 	}
@@ -961,24 +1058,26 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 	for _, flow := range repo.Workflows {
 		color := repoStatusColor(flow.State)
 		// The API reports cancelled, skipped and other conclusions as "other".
-		state := "其他"
-		switch flow.State {
-		case "success":
-			state = "通过"
-		case "running":
-			state = "运行中"
-			if progress := workflowProgress(game, repo, flow, now); progress >= 0 {
-				state = percentText(progress)
+		state := func() string {
+			switch flow.State {
+			case "success":
+				return "通过"
+			case "running":
+				if progress := workflowProgress(game, repo, flow, ui.liveNow()); progress >= 0 {
+					return percentText(progress)
+				}
+				return "运行中"
+			case "failure":
+				return "失败"
 			}
-		case "failure":
-			state = "失败"
+			return "其他"
 		}
 		duration := fmtDur(flow.DurationSec)
 		flows = append(flows, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(24)}, Children: []core.Node{
 			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: color}},
 			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
 				core.Text{Content: flow.Name, MaxLines: 1, EllipsizeMode: core.EllipsizeTail, Style: core.Style{Color: gInk, FontSize: 13, LineHeight: 18, FlexShrink: core.Shrink(1)}},
-				core.Text{Content: state, Style: core.Style{Color: color, FontSize: 12, LineHeight: 16}},
+				core.Text{ContentFunc: state, Style: core.Style{Color: color, FontSize: 12, LineHeight: 16}},
 			}},
 			core.Text{Content: duration, Style: core.Style{Color: gMuted, FontSize: 12, FontVariant: core.FontTabularNums, LineHeight: 16}},
 		}})
@@ -989,15 +1088,17 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 			break
 		}
 		color := eventColor(event.Kind)
-		result := "失败"
-		switch event.Kind {
-		case "start":
-			result = "运行中"
-			if progress := liveProgress(game, event, now); progress >= 0 {
-				result = percentText(progress)
+		result := func() string {
+			switch event.Kind {
+			case "start":
+				if progress := liveProgress(game, event, ui.liveNow()); progress >= 0 {
+					return percentText(progress)
+				}
+				return "运行中"
+			case "success":
+				return fmt.Sprintf("+%d XP", event.XP)
 			}
-		case "success":
-			result = fmt.Sprintf("+%d XP", event.XP)
+			return "失败"
 		}
 		logs = append(logs, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(24)}, Children: []core.Node{
 			core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: 4, Background: color}},
@@ -1007,7 +1108,7 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 				{Content: " " + event.Branch, Style: core.Style{Color: gBlue, FontFamily: gMono}},
 				{Content: " " + event.Title},
 			}},
-			core.Text{Content: result, Style: core.Style{Color: color, FontSize: 12, FontWeight: core.FontWeightSemibold, FontVariant: core.FontTabularNums, LineHeight: 16}},
+			core.Text{ContentFunc: result, Style: core.Style{Color: color, FontSize: 12, FontWeight: core.FontWeightSemibold, FontVariant: core.FontTabularNums, LineHeight: 16}},
 		}})
 	}
 	children = append(children, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, ColumnGap: 18, RowGap: 12}, Children: []core.Node{
@@ -1016,8 +1117,8 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 		core.View{Style: core.Style{FlexBasis: core.Pt(260), FlexGrow: 2, MinWidth: core.Pt(0), Direction: core.Column, Gap: 4}, Children: append([]core.Node{
 			core.Text{Content: "最近施工记录", Style: core.Style{Color: gMuted, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 17}}}, logs...)},
 	}})
-	children = append(children, core.Text{Content: "在 GitHub 查看 " + repo.Name + " 的 Actions", Role: core.RoleLink, Style: core.Style{Color: gBlue, FontSize: 12, LineHeight: 17},
-		OnPress: func(core.PressEvent) { cx.OpenURL("https://github.com/"+repo.FullName+"/actions", nil) }})
+	children = append(children, ui.keepText("actions-link", core.Text{TestID: "actions-link", Content: "在 GitHub 查看 " + repo.Name + " 的 Actions", Role: core.RoleLink, Style: core.Style{Color: gBlue, FontSize: 12, LineHeight: 17},
+		OnPress: func(core.PressEvent) { cx.OpenURL("https://github.com/"+repo.FullName+"/actions", nil) }}, core.Style{}))
 
 	return core.View{Style: core.Style{Direction: core.Column, Gap: 12, Width: core.Pct(100)}, Children: children}
 }
@@ -1095,7 +1196,7 @@ func eventPanel(ui *gameUI, width core.Points) core.Node {
 					core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: gGreen, Animation: ui.pulse()}},
 					core.Text{Content: "LIVE", Style: core.Style{Color: gGreen, FontSize: 12, FontWeight: core.FontWeightSemibold, LineHeight: 16}},
 				}},
-				headerButton("collapse-right", "收起任务日志", "right", ui.toggleRight))},
+				headerButton(ui, "collapse-right", "收起任务日志", "right", ui.toggleRight))},
 		}},
 		body,
 	}}
@@ -1127,8 +1228,8 @@ func eventRow(event GameEvent, index int, game Game, ui *gameUI) core.Node {
 			eventDetail(event),
 		}},
 		core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 2, FlexShrink: core.Shrink(0)}, Children: []core.Node{
-			core.Text{Content: rewardText(game, event, time.Now()), Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 18}},
-			core.Text{Content: eventAgo(event, time.Now()), MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 15}},
+			core.Text{ContentFunc: func() string { return rewardText(game, event, ui.liveNow()) }, Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 18}},
+			core.Text{ContentFunc: func() string { return eventAgo(event, ui.liveNow()) }, MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 15}},
 		}},
 	}}
 }
@@ -1201,7 +1302,16 @@ func mobileBottom(ui *gameUI, width core.Points) core.Node {
 }
 
 func runsSub(game Game) string {
-	return fmt.Sprintf("成功率 %s · 中位 %s", decimalPercent(game.SuccessRate), fmtDur(game.MedianSeconds))
+	rate, _ := orgRate(game)
+	return fmt.Sprintf("成功率 %s · 中位 %s", rate, fmtDur(game.MedianSeconds))
+}
+
+// orgRate shows a dash until the recent window has a decided run, as repoRate does for one repository.
+func orgRate(game Game) (string, core.Color) {
+	if game.Decided == 0 {
+		return "—", gMuted
+	}
+	return decimalPercent(game.SuccessRate), healthColor(game.SuccessRate)
 }
 
 func questCard(ui *gameUI, game Game, grow float32, narrow bool) core.Node {
@@ -1217,7 +1327,7 @@ func questCard(ui *gameUI, game Game, grow float32, narrow bool) core.Node {
 				core.Text{Content: "每日任务", Style: core.Style{Color: gInk, FontSize: 15, FontWeight: core.FontWeightBold, LineHeight: 20}},
 				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
 					core.Text{Content: fmt.Sprintf("已完成 %d/4 · 0 点刷新", done), Style: core.Style{Color: gMuted, FontSize: 12, LineHeight: 16}},
-					headerButton("collapse-bottom", "收起底栏", "down", ui.toggleBottom),
+					headerButton(ui, "collapse-bottom", "收起底栏", "down", ui.toggleBottom),
 				}},
 			}},
 			questRows(quests, narrow),
@@ -1287,22 +1397,23 @@ func statCard(label, value, sub string, color core.Color) core.Node {
 func collapsedBottom(ui *gameUI) core.Node {
 	game := gameData(ui)
 	done := questCounts(game.Quests)
+	rate, rateTint := orgRate(game)
 	items := []core.Node{
 		chevron("up", 14, gInk),
 		segText("每日任务 ", fmt.Sprintf("%d/4", done), gYellow),
 		segText("今日运行 ", fmt.Sprint(game.RunsToday), gInk),
-		segText("成功率 ", decimalPercent(game.SuccessRate), healthColor(game.SuccessRate)),
+		segText("成功率 ", rate, rateTint),
 		segText("施工中 ", fmt.Sprint(game.Running), gAmber),
 		segText("最高连击 ", fmt.Sprintf("×%d", game.BestCombo), gYellow),
 	}
 	return core.View{Style: core.Style{JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
-		core.View{TestID: "expand-bottom", Role: core.RoleButton, Hint: "展开底栏",
+		ui.keep("expand-bottom", core.View{TestID: "expand-bottom", Role: core.RoleButton, Hint: "展开底栏",
 			Label: fmt.Sprintf("每日任务 %d/4，今日运行 %d，成功率 %s，施工中 %d，最高连击 ×%d",
-				done, game.RunsToday, decimalPercent(game.SuccessRate), game.Running, game.BestCombo),
+				done, game.RunsToday, rate, game.Running, game.BestCombo),
 			OnPress: func(core.PressEvent) { ui.toggleBottom() },
 			Style: panel(999).Merge(core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
 				RowGap: 6, ColumnGap: 18, Padding: core.Symmetric(8, 18), CornerRadius: 999, PointerEvents: core.PointerEventsOn}),
-			Children: items},
+			Children: items}),
 	}}
 }
 
@@ -1336,6 +1447,17 @@ func gradientBar(fraction float64, height core.Points, from, to, track core.Colo
 	return core.View{Style: core.Style{Height: core.Pt(height), CornerRadius: 999, Background: track, Overflow: core.Hidden}, Children: children}
 }
 
+// liveGradientBar is gradientBar with a fill that follows fraction.
+func liveGradientBar(fraction func() float64, height core.Points, from, to, track core.Color) core.Node {
+	return core.View{Style: core.Style{Height: core.Pt(height), CornerRadius: 999, Background: track, Overflow: core.Hidden}, Children: []core.Node{
+		core.View{StyleFunc: func() core.Style {
+			f := math.Min(1, math.Max(0, fraction()))
+			return core.Style{Height: core.Pct(100), Width: core.Pct(float32(f * 100)), CornerRadius: 999,
+				Gradients: []core.Gradient{core.LinearGradient(90, from, to)}}
+		}},
+	}}
+}
+
 func eventColor(kind string) core.Color {
 	switch kind {
 	case "start":
@@ -1348,39 +1470,41 @@ func eventColor(kind string) core.Color {
 	return gMuted
 }
 
-// liveProgress turns a start event into the fraction of its expected run
-// time that has elapsed. Unknown durations keep the snapshot's value.
+// liveProgress turns a start event into the fraction of its expected run time, the average of its workflow's recent successful runs, that has elapsed. Unknown durations keep the snapshot's value.
 func liveProgress(game Game, event GameEvent, now time.Time) float64 {
-	if event.Kind != "start" {
+	if event.Kind != "start" || event.ExpectedSec <= 0 || event.At.IsZero() {
 		return event.Progress
 	}
-	repo := findRepoNamed(game.Repos, event.Repo)
-	if repo == nil {
-		return event.Progress
-	}
-	for _, flow := range repo.Workflows {
-		if flow.Name != event.Workflow || flow.DurationSec <= 0 {
-			continue
-		}
-		if event.At.IsZero() {
-			return event.Progress
-		}
-		fraction := now.Sub(event.At).Seconds() / float64(flow.DurationSec)
-		return math.Min(1, math.Max(0, fraction))
-	}
-	return event.Progress
+	fraction := now.Sub(event.At).Seconds() / event.ExpectedSec
+	return math.Min(1, math.Max(0, fraction))
 }
 
 // workflowProgress is a running workflow's live progress from its latest start event, the snapshot's value without one, and -1 when unknown.
 func workflowProgress(game Game, repo GameRepo, flow GameWorkflow, now time.Time) float64 {
 	for _, events := range [][]GameEvent{game.Events, repo.Recent} {
 		for _, event := range events {
-			if event.Kind == "start" && event.Workflow == flow.Name && (event.Repo == repo.Name || event.Repo == repo.FullName) {
+			if event.Kind == "start" && sameWorkflow(event.WorkflowID, event.Workflow, flow.ID, flow.Name) && inRepo(event.RepoID, event.Repo, repo) {
 				return liveProgress(game, event, now)
 			}
 		}
 	}
 	return flow.Progress
+}
+
+// inRepo reports whether an event or the boss belongs to repo: by full name when the server sends it, since short names repeat across organizations, else by the name it carries.
+func inRepo(repoID, name string, repo GameRepo) bool {
+	if repoID != "" {
+		return repoID == repo.ID || repoID == repo.FullName
+	}
+	return name == repo.Name || name == repo.ID || name == repo.FullName
+}
+
+// sameWorkflow compares workflows by ID when both sides carry one, since one repository can have two workflows of one name, else by name.
+func sameWorkflow(id int64, name string, otherID int64, otherName string) bool {
+	if id != 0 && otherID != 0 {
+		return id == otherID
+	}
+	return name == otherName
 }
 
 func rewardText(game Game, event GameEvent, now time.Time) string {
@@ -1394,6 +1518,14 @@ func rewardText(game Game, event GameEvent, now time.Time) string {
 	return percentText(fraction)
 }
 
+// sameBossRepo reports whether an event is in the boss's repository, by full name when both carry it.
+func sameBossRepo(boss *GameBoss, event GameEvent) bool {
+	if boss.RepoID != "" && event.RepoID != "" {
+		return boss.RepoID == event.RepoID
+	}
+	return boss.Repo == event.Repo
+}
+
 // bossState reports the boss's live hit points while its fix run is active.
 func bossState(game Game, now time.Time) (int, string, float64) {
 	if game.Boss == nil {
@@ -1402,7 +1534,8 @@ func bossState(game Game, now time.Time) (int, string, float64) {
 	if game.Boss.FixRun > 0 {
 		for _, event := range game.Events {
 			// Run numbers count per repository and workflow names repeat across them, so the fix run is the boss repository's own.
-			if event.Kind != "start" || event.RunNumber != game.Boss.FixRun || event.Workflow != game.Boss.Workflow || event.Repo != game.Boss.Repo {
+			if event.Kind != "start" || event.RunNumber != game.Boss.FixRun || !sameWorkflow(event.WorkflowID, event.Workflow, game.Boss.WorkflowID, game.Boss.Workflow) ||
+				!sameBossRepo(game.Boss, event) {
 				continue
 			}
 			fraction := liveProgress(game, event, now)
@@ -1450,8 +1583,7 @@ func maxInt(a, b int) int {
 }
 
 func gameClockText(ui *gameUI) string {
-	_ = ui.clock.Get()
-	return fmtClock(time.Now())
+	return fmtClock(ui.liveNow())
 }
 
 func gameTheme() *core.Theme {

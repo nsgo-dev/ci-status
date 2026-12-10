@@ -108,6 +108,8 @@ type RunRow struct {
 	PRNumber     *int
 	RunNumber    int64
 	Actor        string
+	// RunAttempt is GitHub's run_attempt; 0 when unknown.
+	RunAttempt int
 }
 
 // Job is one job of a workflow run.

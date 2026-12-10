@@ -1010,7 +1010,7 @@ const runRowsSQL = `SELECT m.run_id, m.project_id, m.workflow_id, p.full_name, m
 	        m.run_started_at, m.run_completed_at, m.duration_s, m.html_url,
 	        m.pr_number, m.display_title, m.head_sha,
 	        COALESCE((l.raw_run->>'run_number')::bigint, 0),
-	        COALESCE(l.raw_run->'actor'->>'login', '')
+	        COALESCE(l.raw_run->'actor'->>'login', ''), m.run_attempt
 	 FROM ci_metrics m
 	 JOIN projects p ON p.id = m.project_id
 	 JOIN project_workflows w ON w.project_id = m.project_id
@@ -1054,7 +1054,7 @@ func (s *Store) queryRunRows(ctx context.Context, query string, args ...any) ([]
 			&run.Workflow, &run.Event, &run.Branch, &run.Status, &run.Conclusion,
 			&run.CreatedAt, &run.StartedAt, &run.CompletedAt, &run.DurationSec,
 			&run.HTMLURL, &run.PRNumber, &run.DisplayTitle, &run.HeadSHA,
-			&run.RunNumber, &run.Actor); err != nil {
+			&run.RunNumber, &run.Actor, &run.RunAttempt); err != nil {
 			return nil, err
 		}
 		runs = append(runs, run)

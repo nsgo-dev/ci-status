@@ -59,7 +59,7 @@ func startGame(t *testing.T, source Source, w, h core.Points) *nsgotest.App {
 	t.Helper()
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return GameRoot(cx, source)
-	}, nsgotest.Size(w, h))
+	}, nsgotest.Size(w, h), nsgotest.WallTime(fixtureNow))
 	app.WaitUntil(5*time.Second, func() bool {
 		return app.Exists("text:CI 建造大作战") && app.Exists("id:org-card") && strings.Contains(app.Dump(), "构建虫")
 	})
@@ -78,7 +78,7 @@ func TestLiveProgressFindsTheRepoByShortName(t *testing.T) {
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	game := Game{Repos: []GameRepo{{ID: "nsgo-dev/spruce-app", Name: "spruce-app", FullName: "nsgo-dev/spruce-app",
 		Workflows: []GameWorkflow{{Name: "CI", State: "running", DurationSec: 420, Progress: 0.1}}}}}
-	event := GameEvent{Kind: "start", Repo: "spruce-app", Workflow: "CI", At: now.Add(-210 * time.Second), Progress: 0.1}
+	event := GameEvent{Kind: "start", Repo: "spruce-app", Workflow: "CI", At: now.Add(-210 * time.Second), Progress: 0.1, ExpectedSec: 420}
 	if got := liveProgress(game, event, now); math.Abs(got-0.5) > 0.01 {
 		t.Fatalf("liveProgress = %g, want 0.5", got)
 	}
@@ -175,7 +175,7 @@ func sceneGame() Game {
 
 func sceneHits(game Game, w, h float32, selected string, hud, bottom bool) ([]cityHit, *core.Drawing) {
 	d := core.NewDrawing(nil)
-	hits := drawCity(d, core.Size{Width: core.Points(w), Height: core.Points(h)}, game, selected, 0, true, 0, 1.15, nil, false, hud, bottom)
+	hits := drawCity(d, core.Size{Width: core.Points(w), Height: core.Points(h)}, game, selected, 0, true, 0, 1.15, nil, false, hud, bottom, true, true, fixtureNow)
 	return hits, d
 }
 
@@ -187,7 +187,7 @@ func TestCityTapPicksTheFrontSite(t *testing.T) {
 	if len(hits) != 8 {
 		t.Fatalf("hits = %d, want 8", len(hits))
 	}
-	vx, vy, vw, vh := cityViewport(w, h, false, true, true)
+	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true)
 	s := min32(vw/31, vh/18.5)
 	p := makeIso(s, vx+vw/2, vy+vh/2+isoC*0.6*s, math.Pi/4)
 	index := map[string]int{}
@@ -350,7 +350,7 @@ func drawnTexts(d *core.Drawing) []string {
 
 // B73: a running site's tag shows the live progress, and no number when it is unknown.
 func TestCityTagRunningProgress(t *testing.T) {
-	now := time.Now()
+	now := fixtureNow
 	game := sceneGame()
 	game.Repos = game.Repos[:1]
 	game.Repos[0].Status = "running"
@@ -360,7 +360,7 @@ func TestCityTagRunningProgress(t *testing.T) {
 		t.Fatalf("unknown progress drew %q", texts)
 	}
 	game.Repos[0].Workflows = []GameWorkflow{{Name: "CI", State: "running", DurationSec: 400, Progress: 0.1}}
-	game.Events = []GameEvent{{Kind: "start", Repo: "r0", Workflow: "CI", At: now.Add(-200 * time.Second), Progress: 0.1}}
+	game.Events = []GameEvent{{Kind: "start", Repo: "r0", Workflow: "CI", At: now.Add(-200 * time.Second), Progress: 0.1, ExpectedSec: 400}}
 	_, d = sceneHits(game, 1440, 900, "", true, true)
 	if texts := drawnTexts(d); !containsText(texts, "50%") {
 		t.Fatalf("live progress drew %q, want 50%%", texts)
@@ -371,7 +371,7 @@ func TestCityTagRunningProgress(t *testing.T) {
 func TestFocusModeHitsStayInTheViewport(t *testing.T) {
 	game := sceneGame()
 	w, h := float32(1440), float32(900)
-	vx, vy, vw, vh := cityViewport(w, h, false, true, true)
+	vx, vy, vw, vh := cityViewport(w, h, false, true, true, true, true)
 	hits, _ := sceneHits(game, w, h, game.Repos[0].ID, true, true)
 	for _, hit := range hits {
 		if hit.x0 < vx || hit.y0 < vy || hit.x1 > vx+vw || hit.y1 > vy+vh {
@@ -395,7 +395,7 @@ func TestHiddenHUDDropsFocusZoom(t *testing.T) {
 
 // B76 and B101: the viewport clears both side panels and keeps the city drawn on short windows.
 func TestCityViewportFitsThePanels(t *testing.T) {
-	x, _, vw, _ := cityViewport(1100, 900, false, true, true)
+	x, _, vw, _ := cityViewport(1100, 900, false, true, true, true, true)
 	if x != 20+252+14 || x+vw != 1100-20-252-14 {
 		t.Fatalf("1100 wide: viewport x %g..%g, want %d..%d", x, x+vw, 20+252+14, 1100-20-252-14)
 	}
@@ -407,8 +407,8 @@ func TestCityViewportFitsThePanels(t *testing.T) {
 			}
 		}
 	}
-	_, _, _, open := cityViewport(1280, 700, false, true, true)
-	_, _, _, folded := cityViewport(1280, 700, false, true, false)
+	_, _, _, open := cityViewport(1280, 700, false, true, true, true, true)
+	_, _, _, folded := cityViewport(1280, 700, false, true, false, true, true)
 	if folded <= open {
 		t.Fatalf("collapsed bottom bar viewport %g, want taller than %g", folded, open)
 	}
@@ -418,7 +418,7 @@ func TestCityViewportFitsThePanels(t *testing.T) {
 func TestFreshEventsRemembersEventsThatLeaveTheWindow(t *testing.T) {
 	a := GameEvent{ID: "a", Kind: "success", Fix: true}
 	b := GameEvent{ID: "b", Kind: "start"}
-	_, seen := freshEvents([]GameEvent{a}, map[string]bool{})
+	_, seen := freshEvents([]GameEvent{a}, map[string]int{})
 	_, seen = freshEvents([]GameEvent{b}, seen)
 	fresh, _ := freshEvents([]GameEvent{a}, seen)
 	if len(fresh) != 0 {

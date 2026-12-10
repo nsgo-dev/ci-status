@@ -959,3 +959,35 @@ func TestMigrationBackfillsRunAttempts(t *testing.T) {
 		t.Errorf("run 1 attempt = %d, want 1 from its stored payload", attempt)
 	}
 }
+
+// The game tells re-runs apart by their attempt, so the run listings carry it.
+func TestRunListingsCarryTheAttempt(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	project := testProject(t, st, "nsgo-dev/nsgo")
+	_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+
+	created := time.Now().Add(-time.Hour).Truncate(time.Second)
+	run := completedRun(1, 42, "failure", created)
+	run.Event, run.Branch, run.RunAttempt = "push", "main", 1
+	upsertTestRun(t, st, project.ID, run)
+	start := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	run.Status, run.Conclusion, run.RunAttempt = "in_progress", "", 2
+	run.StartedAt, run.CompletedAt, run.DurationSec = &start, nil, 0
+	upsertTestRun(t, st, project.ID, run)
+	active, err := st.ListActiveRuns(ctx, time.Now().Add(-2*time.Hour))
+	if err != nil || len(active) != 1 || active[0].RunAttempt != 2 {
+		t.Fatalf("active = %+v, %v; want attempt 2", active, err)
+	}
+	end := start.Add(time.Minute)
+	run.Status, run.Conclusion, run.CompletedAt, run.DurationSec = "completed", "failure", &end, 60
+	upsertTestRun(t, st, project.ID, run)
+	for name, list := range map[string]func(context.Context, int) ([]model.RunRow, error){
+		"recent": st.ListRecentRuns, "latest": st.ListLatestCompletedRuns,
+	} {
+		runs, err := list(ctx, 5)
+		if err != nil || len(runs) != 1 || runs[0].RunAttempt != 2 {
+			t.Errorf("%s = %+v, %v; want attempt 2", name, runs, err)
+		}
+	}
+}

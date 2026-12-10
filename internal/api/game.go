@@ -58,26 +58,28 @@ var (
 )
 
 type observatoryGame struct {
-	Org           string      `json:"org"`
-	Initials      string      `json:"initials"`
-	Level         int         `json:"level"`
-	XP            int         `json:"xp"`
-	Coins         int         `json:"coins"`
-	Combo         int         `json:"combo"`
-	BestCombo     int         `json:"best_combo"`
-	Repos         []gameRepo  `json:"repos"`
-	Events        []gameEvent `json:"events"`
-	Boss          *gameBoss   `json:"boss,omitempty"`
-	Quests        []gameQuest `json:"quests"`
-	RunsToday     int         `json:"runs_today"`
-	SuccessRate   float64     `json:"success_rate"`
-	MedianSeconds int64       `json:"median_seconds"`
-	Running       int         `json:"running"`
-	Queued        int         `json:"queued"`
-	BestBuild     int64       `json:"best_build"`
-	Kills         int         `json:"kills"`
-	Heat          [][]int     `json:"heat"`
-	PeaceSince    *time.Time  `json:"peace_since,omitempty"`
+	Org         string      `json:"org"`
+	Initials    string      `json:"initials"`
+	Level       int         `json:"level"`
+	XP          int         `json:"xp"`
+	Coins       int         `json:"coins"`
+	Combo       int         `json:"combo"`
+	BestCombo   int         `json:"best_combo"`
+	Repos       []gameRepo  `json:"repos"`
+	Events      []gameEvent `json:"events"`
+	Boss        *gameBoss   `json:"boss,omitempty"`
+	Quests      []gameQuest `json:"quests"`
+	RunsToday   int         `json:"runs_today"`
+	SuccessRate float64     `json:"success_rate"`
+	// Decided is how many success and failure runs SuccessRate rests on, so a client tells no decided run from all failures.
+	Decided       int        `json:"decided"`
+	MedianSeconds int64      `json:"median_seconds"`
+	Running       int        `json:"running"`
+	Queued        int        `json:"queued"`
+	BestBuild     int64      `json:"best_build"`
+	Kills         int        `json:"kills"`
+	Heat          [][]int    `json:"heat"`
+	PeaceSince    *time.Time `json:"peace_since,omitempty"`
 }
 
 type gameRepo struct {
@@ -101,6 +103,7 @@ type gameRepo struct {
 }
 
 type gameWorkflow struct {
+	ID          int64   `json:"id"`
 	Name        string  `json:"name"`
 	State       string  `json:"state"`
 	DurationSec int64   `json:"duration_sec"`
@@ -108,9 +111,16 @@ type gameWorkflow struct {
 }
 
 type gameEvent struct {
-	ID          string    `json:"id"`
-	Repo        string    `json:"repo"`
-	Workflow    string    `json:"workflow"`
+	ID string `json:"id"`
+	// Attempt is the run's attempt, so a re-run is a new event; 0 when unknown.
+	Attempt int    `json:"attempt,omitempty"`
+	Repo    string `json:"repo"`
+	// RepoID is the repository's full name, the ID of its game repository, since short names repeat across organizations.
+	RepoID     string `json:"repo_id"`
+	Workflow   string `json:"workflow"`
+	WorkflowID int64  `json:"workflow_id"`
+	// ExpectedSec is the average duration of the workflow's recent successful runs, which a start event's progress counts against; 0 when unknown.
+	ExpectedSec float64   `json:"expected_sec,omitempty"`
 	Branch      string    `json:"branch"`
 	Title       string    `json:"title"`
 	RunNumber   int64     `json:"run_number"`
@@ -131,13 +141,15 @@ type gameEvent struct {
 }
 
 type gameBoss struct {
-	Repo     string    `json:"repo"`
-	Workflow string    `json:"workflow"`
-	Branch   string    `json:"branch"`
-	Name     string    `json:"name"`
-	Since    time.Time `json:"since"`
-	HP       int       `json:"hp"`
-	FixRun   int64     `json:"fix_run,omitempty"`
+	Repo       string    `json:"repo"`
+	RepoID     string    `json:"repo_id"`
+	Workflow   string    `json:"workflow"`
+	WorkflowID int64     `json:"workflow_id"`
+	Branch     string    `json:"branch"`
+	Name       string    `json:"name"`
+	Since      time.Time `json:"since"`
+	HP         int       `json:"hp"`
+	FixRun     int64     `json:"fix_run,omitempty"`
 }
 
 type gameQuest struct {
@@ -403,6 +415,7 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 		Quests:        quests,
 		RunsToday:     ledger.today().ok + ledger.today().fail,
 		SuccessRate:   gameRate(ledger.orgRecent),
+		Decided:       gameDecided(ledger.orgRecent),
 		MedianSeconds: median(ledger.orgDurs),
 		Running:       sumRunning(running),
 		Queued:        queued,
@@ -644,11 +657,13 @@ func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFl
 	if defaultBranchRun(row.Branch, row.Event, repo.project) {
 		if flow.boss == nil {
 			flow.boss = &gameBoss{
-				Repo:     shortRepo(repo.project.FullName),
-				Workflow: flow.name,
-				Branch:   row.Branch,
-				Name:     bugName(flow.name),
-				Since:    at,
+				Repo:       shortRepo(repo.project.FullName),
+				RepoID:     repo.project.FullName,
+				Workflow:   flow.name,
+				WorkflowID: row.WorkflowID,
+				Branch:     row.Branch,
+				Name:       bugName(flow.name),
+				Since:      at,
 			}
 			flow.bossOrder = order
 		} else if !order.before(flow.bossOrder) {
@@ -661,21 +676,27 @@ func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFl
 
 func (l *gameLedger) event(run model.RunRow, kind string, at time.Time) gameEvent {
 	event := gameEvent{
-		ID:        fmt.Sprintf("%d:%d", run.ProjectID, run.RunID),
-		Repo:      shortRepo(run.Project),
-		Workflow:  run.Workflow,
-		Branch:    run.Branch,
-		Title:     run.DisplayTitle,
-		RunNumber: run.RunNumber,
-		Actor:     run.Actor,
-		Kind:      kind,
-		At:        at,
-		URL:       run.HTMLURL,
-		Progress:  -1,
+		ID:         fmt.Sprintf("%d:%d", run.ProjectID, run.RunID),
+		Attempt:    run.RunAttempt,
+		Repo:       shortRepo(run.Project),
+		RepoID:     run.Project,
+		Workflow:   run.Workflow,
+		WorkflowID: run.WorkflowID,
+		Branch:     run.Branch,
+		Title:      run.DisplayTitle,
+		RunNumber:  run.RunNumber,
+		Actor:      run.Actor,
+		Kind:       kind,
+		At:         at,
+		URL:        run.HTMLURL,
+		Progress:   -1,
 	}
 	key := gameFlowKey{project: run.ProjectID, workflow: run.WorkflowID}
 	if kind == "start" {
 		event.Progress = l.progressOf(key, at)
+		if flow := l.flows[key]; flow != nil {
+			event.ExpectedSec = meanSeconds(flow.durations)
+		}
 		return event
 	}
 	event.DurationSec = run.DurationSec
@@ -749,13 +770,14 @@ func (l *gameLedger) workflowsOf(project int64, starts map[gameFlowKey]gameEvent
 		var entry ranked
 		entry.rank = 2
 		if flow != nil {
-			entry.item = gameWorkflow{Name: flow.name, State: flow.last, DurationSec: flow.lastDur, Progress: -1}
+			entry.item = gameWorkflow{ID: key.workflow, Name: flow.name, State: flow.last, DurationSec: flow.lastDur, Progress: -1}
 			entry.lastAt = flow.lastAt
 			if flow.result == "failure" {
 				entry.rank = 1
 			}
 		}
 		if event, ok := starts[key]; ok {
+			entry.item.ID = key.workflow
 			entry.item.Name = event.Workflow
 			entry.item.State = "running"
 			entry.item.Progress = event.Progress
