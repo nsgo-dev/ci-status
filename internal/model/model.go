@@ -78,6 +78,12 @@ type MetricRow struct {
 	PriorCompletedAt *time.Time
 }
 
+// PriorAttempt names an earlier attempt of a stored run whose result is still to be read from GitHub.
+type PriorAttempt struct {
+	RunID   int64
+	Attempt int
+}
+
 // JobPlatformRow is a job duration used to estimate platform shares.
 type JobPlatformRow struct {
 	ProjectID   int64

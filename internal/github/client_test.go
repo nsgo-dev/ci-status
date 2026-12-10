@@ -368,6 +368,8 @@ func TestGetRunAndRepoRunsByStatus(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/owner/repo/actions/runs/11":
 			w.Write(runRaw(11))
+		case "/repos/owner/repo/actions/runs/13/attempts/2":
+			w.Write(runRaw(13))
 		case "/repos/owner/repo/actions/runs":
 			if r.URL.Query().Get("status") != "in_progress" {
 				t.Errorf("status = %q", r.URL.Query().Get("status"))
@@ -384,6 +386,10 @@ func TestGetRunAndRepoRunsByStatus(t *testing.T) {
 	run, err := client.GetRun(context.Background(), "owner", "repo", 11)
 	if err != nil || run.ID != 11 || len(run.Raw) == 0 {
 		t.Fatalf("GetRun = %+v, %v", run, err)
+	}
+	attempt, err := client.GetRunAttempt(context.Background(), "owner", "repo", 13, 2)
+	if err != nil || attempt.ID != 13 || len(attempt.Raw) == 0 {
+		t.Fatalf("GetRunAttempt = %+v, %v", attempt, err)
 	}
 	page, err := client.ListRepoRuns(context.Background(), "owner", "repo", ListRunsOptions{Page: 1, Status: "in_progress"})
 	if err != nil || len(page.Runs) != 1 || page.Runs[0].ID != 12 {

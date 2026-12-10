@@ -120,4 +120,5 @@ type Client interface {
 	ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error)
 	ListRepoRuns(ctx context.Context, owner, repo string, opts ListRunsOptions) (*RunsPage, error)
 	GetRun(ctx context.Context, owner, repo string, runID int64) (*RunPayload, error)
+	GetRunAttempt(ctx context.Context, owner, repo string, runID int64, attempt int) (*RunPayload, error)
 }

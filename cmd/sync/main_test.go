@@ -69,6 +69,10 @@ func (f *fakeGitHub) GetRun(context.Context, string, string, int64) (*github.Run
 	return nil, errors.New("not served")
 }
 
+func (f *fakeGitHub) GetRunAttempt(context.Context, string, string, int64, int) (*github.RunPayload, error) {
+	return nil, errors.New("not served")
+}
+
 // testDatabase creates a fresh database on the server named by CI_STATUS_TEST_DATABASE_URL and returns its URL and migrated store; the test is skipped when the variable is unset.
 func testDatabase(t *testing.T) (string, *store.Store) {
 	t.Helper()
