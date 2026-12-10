@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -507,8 +508,9 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 	if info, err := os.Stat(target); err == nil && !info.IsDir() {
 		// A file asked for with a trailing slash, such as /index.html/, would load its relative assets under a directory that does not hold them; send it to the file's own URL. Cleaning dropped the slash, so the raw path decides.
 		if strings.HasSuffix(r.URL.Path, "/") {
-			location := "/" + filepath.ToSlash(clean)
-			if clean == "index.html" {
+			// An escaped leading slash (%2F) survives the one TrimPrefix above, so strip every leading slash; otherwise the Location starts with // and browsers read it as another host.
+			location := path.Clean("/" + strings.TrimLeft(filepath.ToSlash(clean), "/"))
+			if location == "/index.html" {
 				location = "/"
 			}
 			http.Redirect(w, r, (&url.URL{Path: location}).EscapedPath(), http.StatusFound)
