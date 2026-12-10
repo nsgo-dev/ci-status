@@ -2309,7 +2309,7 @@ func TestResolveProjectUsesGitHubSpellingAndState(t *testing.T) {
 }
 
 func TestResolveProjectRejectsMalformedNames(t *testing.T) {
-	for _, name := range []string{"nsgo-dev", "nsgo-dev/", "/repo", "a/b/c", "owner//x", "owner/re po"} {
+	for _, name := range []string{"nsgo-dev", "nsgo-dev/", "/repo", "a/b/c", "owner//x", "owner/re po", "../meta", "./x", "owner/..", "owner/."} {
 		svc, st, _ := newService(t, &fakeGitHub{})
 		if _, err := svc.ResolveProject(context.Background(), name); err == nil {
 			t.Errorf("ResolveProject(%q) error = nil, want invalid name", name)

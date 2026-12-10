@@ -438,14 +438,15 @@ func ValidProjectName(fullName string) bool {
 
 func splitProjectName(fullName string) (owner, repo string, ok bool) {
 	owner, repo, ok = strings.Cut(fullName, "/")
-	if !ok || !validNamePart(owner) || !validNamePart(repo) || repo == "." || repo == ".." {
+	if !ok || !validNamePart(owner) || !validNamePart(repo) {
 		return "", "", false
 	}
 	return owner, repo, true
 }
 
 func validNamePart(part string) bool {
-	if part == "" {
+	// "." and ".." are path segments, not names: GitHub would resolve /repos/../x to an unrelated endpoint.
+	if part == "" || part == "." || part == ".." {
 		return false
 	}
 	for _, r := range part {
