@@ -9,6 +9,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	uikit "github.com/nsgo-dev/nsgo/ui"
+	"github.com/nsgo-dev/nsgo/web"
 )
 
 var (
@@ -73,6 +74,10 @@ type gameUI struct {
 	seeded     bool
 	// midTop is where the wide HUD's middle row starts, below the top bar, as last laid out; 0 before the first layout.
 	midTop *core.Signal[float32]
+	// fetching is true while a snapshot request is in flight.
+	fetching *core.Signal[bool]
+	// reload asks for a snapshot now, in place of the scheduled one; it does nothing while a request is in flight.
+	reload func()
 }
 
 // GameRoot builds the single-screen construction game over the live CI data.
@@ -82,7 +87,16 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 	ui := newGameUI(cx)
 
 	var load func()
+	var next func() bool
 	load = func() {
+		if ui.fetching.Get() {
+			return
+		}
+		if next != nil {
+			next()
+			next = nil
+		}
+		ui.fetching.Set(true)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -97,10 +111,12 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 					ui.absorb(snapshot)
 				}
 				ui.state.Set(current)
-				cx.AfterFunc(30*time.Second, load)
+				ui.fetching.Set(false)
+				next = cx.AfterFunc(30*time.Second, load)
 			})
 		}()
 	}
+	ui.reload = load
 	cx.AfterFunc(time.Millisecond, load)
 
 	var tick func()
@@ -117,16 +133,21 @@ func GameRoot(cx *core.Scope, source Source) core.Node {
 	// The root rebuilds only for the window and the HUD switch. Each part that shows the snapshot or a toast is a region of its own, so a refresh every 30 seconds keeps the panels, their scroll offsets and the open detail card.
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		window := cx.Env().Window()
-		children := []core.Node{}
+		children := []core.Node{web.Head{TitleFunc: func() string { return pageTitle(gameData(ui).Org) }, Description: pageDescription}}
 		// Narrow layouts draw the city inside the scrolling column, beside its legend.
 		if window.Width > 900 || !ui.hud.Get() {
 			children = append(children, cityStage(ui, false))
 		}
+		// The panels wait for the first snapshot, as before it they would show zeros that read like real data.
 		children = append(children,
-			core.Show{When: func() bool { return ui.hud.Get() }, Then: func(cx *core.Scope) core.Node {
-				return gameHUD(cx, ui, window.Width)
+			core.Show{When: func() bool { return ui.state.Get().snapshot != nil }, Then: func(cx *core.Scope) core.Node {
+				return core.Show{When: func() bool { return ui.hud.Get() }, Then: func(cx *core.Scope) core.Node {
+					return gameHUD(cx, ui, window.Width)
+				}, Else: func(cx *core.Scope) core.Node {
+					return hiddenHUD(ui)
+				}}
 			}, Else: func(cx *core.Scope) core.Node {
-				return hiddenHUD(ui)
+				return core.Dynamic(func(cx *core.Scope) core.Node { return loadCard(ui) })
 			}},
 			core.Dynamic(func(cx *core.Scope) core.Node { return loadNotice(ui) }))
 		return core.View{Style: core.Style{Width: core.Pct(100), Height: core.Pct(100),
@@ -151,6 +172,7 @@ func newGameUI(cx *core.Scope) *gameUI {
 		clock:      core.NewSignal(cx, 0),
 		toastRev:   core.NewSignal(cx, 0),
 		midTop:     core.NewSignal(cx, float32(0)),
+		fetching:   core.NewSignal(cx, false),
 		scene:      &cityScene{},
 		seenEvents: map[string]int{},
 		doneQuests: map[string]string{},
@@ -493,22 +515,63 @@ func live(build func() core.Node) core.Node {
 	return core.Dynamic(func(*core.Scope) core.Node { return build() })
 }
 
+// pageDescription is the page's description while the app runs; nsgo.yaml's web.description is the same text for the static page.
+const pageDescription = "CI 建造大作战：把 GitHub 组织的 Actions 实时画成一座工地城市，仓库是工地，运行是施工，失败着火，修好就打 BUG Boss。"
+
+// pageTitle names the page after the org it shows. The static page title is nsgo.yaml's name until nsgo can set it apart (https://github.com/nsgo-dev/nsgo/issues/3707), so the running page sets its own.
+func pageTitle(org string) string {
+	if org == "" {
+		return "CI 建造大作战"
+	}
+	return "CI 建造大作战 · " + org
+}
+
+// loadNotice reports a failed refresh over data already shown.
 func loadNotice(ui *gameUI) core.Node {
 	state := ui.state.Get()
-	if state.snapshot != nil && state.err == "" {
+	if state.snapshot == nil || state.err == "" {
 		return core.View{}
-	}
-	message := "正在读取 CI 数据…"
-	color := gMuted
-	if state.err != "" {
-		message = "无法读取观测数据：" + state.err
-		color = gRedSoft
 	}
 	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pct(44), Right: core.Pt(0), Left: core.Pt(0),
 		AlignItems: core.AlignCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
 		core.View{Style: panel(12).Merge(core.Style{Padding: core.Symmetric(10, 18), PointerEvents: core.PointerEventsOn}), Children: []core.Node{
-			core.Text{Content: message, Style: core.Style{Color: color, FontSize: 13}},
+			core.Text{Content: "无法读取观测数据：" + state.err, Style: core.Style{Color: gRedSoft, FontSize: 13}},
 		}},
+	}}
+}
+
+// loadCard stands in for the panels until the first snapshot arrives: it says what the page is waiting for, or why the first load failed with a way to try again.
+func loadCard(ui *gameUI) core.Node {
+	state := ui.state.Get()
+	fetching := ui.fetching.Get()
+	failed := state.err != "" && !fetching
+	status := []core.Node{
+		core.View{Style: core.Style{Animation: ui.spin()}, Children: []core.Node{spinner(14, core.RGBA(0x4493F8, 0.3), gBlue, 2.2)}},
+		core.Text{Content: "正在读取 CI 数据…", Style: core.Style{Color: gMuted, FontSize: 13}},
+	}
+	if failed {
+		status = []core.Node{
+			core.Text{Content: "无法读取观测数据：" + state.err, Style: core.Style{Color: gRedSoft, FontSize: 13, TextAlign: core.TextAlignCenter}},
+		}
+	}
+	children := []core.Node{
+		core.Text{Content: "CI 建造大作战", Role: core.RoleHeader, Style: core.Style{Color: gInk, FontSize: 24, FontWeight: core.FontWeight(800),
+			LetterSpacing: 1.4, FontFamily: gGame, TextAlign: core.TextAlignCenter}},
+		core.Text{Content: "GitHub Actions 实时工地", Style: core.Style{Color: gMuted, FontSize: 12, LetterSpacing: 0.96, TextAlign: core.TextAlignCenter}},
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 8,
+			Wrap: core.Wrap, Margin: core.Edges{Top: 10}}, Children: status},
+	}
+	if failed {
+		children = append(children, ui.keep("load-retry", core.View{TestID: "load-retry", Role: core.RoleButton, Label: "重试",
+			OnPress: func(core.PressEvent) { ui.reload() },
+			Style: core.Style{Margin: core.Edges{Top: 12}, Padding: core.Symmetric(7, 18), CornerRadius: 999, BorderWidth: 1,
+				BorderColor: gBlue, Background: core.RGBA(0x4493F8, 0.14), Cursor: core.CursorPointer},
+			Children: []core.Node{core.Text{Content: "重试", Style: core.Style{Color: gInk, FontSize: 13, FontWeight: core.FontWeight(600)}}}}))
+	}
+	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
+		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
+		core.View{TestID: "load-card", Role: core.RoleStatus, Style: panel(16).Merge(core.Style{Padding: core.Symmetric(22, 30), MinWidth: core.Pt(280),
+			MaxWidth: core.Pct(90), AlignItems: core.AlignCenter, Gap: 4, PointerEvents: core.PointerEventsOn}), Children: children},
 	}}
 }
 
