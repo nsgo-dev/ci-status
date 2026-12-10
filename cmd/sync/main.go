@@ -77,6 +77,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newClient
 		flags.Usage()
 		return 2
 	}
+	for _, fullName := range projects {
+		// Rejected before the database is opened, so a typo never runs -org discovery or reports a missing token instead.
+		if !ingest.ValidProjectName(strings.TrimSpace(fullName)) {
+			fmt.Fprintf(stderr, "invalid project %q; want owner/repo\n", fullName)
+			flags.Usage()
+			return 2
+		}
+	}
 	logger := log.New(stderr, "", log.LstdFlags)
 	// With -json, stdout carries only the JSON results.
 	notices := stdout
@@ -105,7 +113,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newClient
 		return 1
 	}
 	if *migrateOnly {
-		fmt.Fprintln(stdout, "migrations applied")
+		fmt.Fprintln(notices, "migrations applied")
+		if *asJSON {
+			// No project was synced, so the JSON results are empty.
+			fmt.Fprintln(stdout, "[]")
+		}
 		return 0
 	}
 
@@ -178,7 +190,7 @@ type projectSyncer interface {
 	SyncProject(ctx context.Context, project model.Project, maxPages int) (model.SyncResult, error)
 }
 
-// syncTargets syncs each target in turn and reports whether any sync failed: a "failed" status, an error returned with any other status, or an interrupt, which also stops the remaining targets.
+// syncTargets syncs each target in turn and reports whether any sync failed: a "failed" status, a "skipped" status (another sync held the project lock, so nothing was synced), an error returned with any other status, or an interrupt, which also stops the remaining targets.
 func syncTargets(ctx context.Context, syncer projectSyncer, targets []model.Project, pageBudget int, stderr io.Writer) ([]model.SyncResult, bool) {
 	results := make([]model.SyncResult, 0, len(targets))
 	failed := false
@@ -188,7 +200,7 @@ func syncTargets(ctx context.Context, syncer projectSyncer, targets []model.Proj
 			fmt.Fprintf(stderr, "sync %s: %v\n", project.FullName, err)
 			failed = true
 		}
-		if result.Status == "failed" {
+		if result.Status == "failed" || result.Status == "skipped" {
 			failed = true
 		}
 		results = append(results, result)

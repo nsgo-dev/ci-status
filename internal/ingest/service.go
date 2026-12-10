@@ -413,6 +413,12 @@ func (s *Service) ResolveProject(ctx context.Context, fullName string) (model.Pr
 }
 
 // splitProjectName splits owner/repo, accepting only the characters GitHub allows in account and repository names.
+// ValidProjectName reports whether fullName is a well-formed owner/repo name, so callers can reject a malformed name before doing any work.
+func ValidProjectName(fullName string) bool {
+	_, _, ok := splitProjectName(fullName)
+	return ok
+}
+
 func splitProjectName(fullName string) (owner, repo string, ok bool) {
 	owner, repo, ok = strings.Cut(fullName, "/")
 	if !ok || !validNamePart(owner) || !validNamePart(repo) || repo == "." || repo == ".." {
