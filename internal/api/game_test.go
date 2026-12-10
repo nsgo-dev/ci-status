@@ -258,3 +258,144 @@ func TestGameRepoRateIgnoresOtherRuns(t *testing.T) {
 		t.Fatalf("rate = %g with %d decided, want 0.5 with 2", repo.Rate, repo.Decided)
 	}
 }
+
+func gameTestDone(row model.MetricRow, completed time.Time) model.MetricRow {
+	row.CompletedAt = &completed
+	row.DurationSec = int64(completed.Sub(row.CreatedAt).Seconds())
+	return row
+}
+
+func TestGamePeaceStartsWhenTheLastBossExpired(t *testing.T) {
+	day := 24 * time.Hour
+	rows := []model.MetricRow{
+		gameTestRun(1, 10, "Test", "main", "failure", 60, gameTestNow.Add(-21*day)),
+		gameTestRun(2, 10, "Test", "main", "success", 60, gameTestNow.Add(-20*day)),
+		// Workflow 11 breaks main and never runs again, so its boss expires seven days after the failure.
+		gameTestRun(3, 11, "Check", "main", "failure", 60, gameTestNow.Add(-10*day)),
+	}
+	project := gameTestProjects()[1]
+	for _, days := range []int{7, 30} {
+		game := buildGame(gameTestNow, days, "org", []model.Project{project}, rows, nil, nil)
+		if game.Boss != nil {
+			t.Fatalf("days=%d: boss = %+v, want it expired", days, game.Boss)
+		}
+		want := gameTestNow.Add(-10*day + time.Minute + gameBossTTL)
+		if game.PeaceSince == nil || !game.PeaceSince.Equal(want) {
+			t.Errorf("days=%d: peace since = %v, want %v when the last boss expired", days, game.PeaceSince, want)
+		}
+	}
+}
+
+func TestGamePeaceWithoutBossesDoesNotFollowTheWindow(t *testing.T) {
+	project := gameTestProjects()[1]
+	rows := []model.MetricRow{gameTestRun(1, 10, "Test", "main", "success", 60, gameTestNow.Add(-40*24*time.Hour))}
+	short := buildGame(gameTestNow, 7, "org", []model.Project{project}, rows, nil, nil)
+	long := buildGame(gameTestNow, 30, "org", []model.Project{project}, rows, nil, nil)
+	if short.PeaceSince == nil || long.PeaceSince == nil || !short.PeaceSince.Equal(*long.PeaceSince) {
+		t.Errorf("peace since = %v with days=7 and %v with days=30, want the same start", short.PeaceSince, long.PeaceSince)
+	}
+}
+
+func TestGameReRunOfTheBossKeepsItAndKillsIt(t *testing.T) {
+	created := gameTestNow.Add(-3 * time.Hour)
+	failedAt := created.Add(10 * time.Minute)
+	running := model.MetricRow{RunID: 50, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main",
+		Status: "in_progress", CreatedAt: created, PriorConclusion: "failure", PriorCompletedAt: &failedAt}
+	ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{running})
+	if ledger.boss == nil {
+		t.Fatal("re-running the failed run removed the boss while the re-run is running")
+	}
+	project := gameTestProjects()[1]
+	started := gameTestNow.Add(-5 * time.Minute)
+	active := []model.RunRow{{RunID: 50, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Status: "in_progress",
+		CreatedAt: created, StartedAt: &started, RunNumber: 50}}
+	game := buildGame(gameTestNow, 7, "org", []model.Project{project}, []model.MetricRow{running}, active, nil)
+	if game.Boss == nil || game.Boss.FixRun != 50 {
+		t.Errorf("boss = %+v, want the re-run attacking it", game.Boss)
+	}
+
+	passed := running
+	passed.Status = "completed"
+	passed.Conclusion = "success"
+	passed = gameTestDone(passed, gameTestNow.Add(-time.Minute))
+	ledger = playGame(gameTestNow, gameTestProjects(), []model.MetricRow{passed})
+	if ledger.boss != nil || ledger.kills != 1 || ledger.lastKill.IsZero() {
+		t.Errorf("boss = %+v, kills = %d, last kill = %v; want the passing re-run to kill the boss", ledger.boss, ledger.kills, ledger.lastKill)
+	}
+	if fact := ledger.facts[gameRunKey{project: 1, run: 50}]; !fact.fix || !fact.bossKill {
+		t.Errorf("re-run fact = %+v, want a fix and a kill", fact)
+	}
+	if got := ledger.today().kill; got != 1 {
+		t.Errorf("kill quest = %d, want 1", got)
+	}
+}
+
+func TestGameUsesTheCurrentWorkflowName(t *testing.T) {
+	rows := []model.MetricRow{
+		gameTestRun(1, 10, "Build", "main", "success", 100, gameTestNow.Add(-3*time.Hour)),
+		gameTestRun(2, 10, "CI", "main", "success", 200, gameTestNow.Add(-time.Hour)),
+	}
+	ledger := playGame(gameTestNow, gameTestProjects(), rows)
+	flows := ledger.workflowsOf(1, nil)
+	if len(flows) != 1 || flows[0].Name != "CI" {
+		t.Errorf("workflows = %+v, want the renamed workflow as CI", flows)
+	}
+	if ledger.bestCI != 100 {
+		t.Errorf("best CI = %d, want 100 from the workflow's runs before and after the rename", ledger.bestCI)
+	}
+}
+
+func TestGamePullRequestsFromMainDoNotTouchTheBoss(t *testing.T) {
+	fork := gameTestRun(1, 10, "Test", "main", "failure", 60, gameTestNow.Add(-3*time.Hour))
+	fork.Event = "pull_request"
+	if ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{fork}); ledger.boss != nil {
+		t.Errorf("a failing pull request from a fork's main created a boss: %+v", ledger.boss)
+	}
+
+	green := gameTestRun(3, 10, "Test", "main", "success", 60, gameTestNow.Add(-time.Hour))
+	green.Event = "pull_request"
+	rows := []model.MetricRow{gameTestRun(2, 10, "Test", "main", "failure", 60, gameTestNow.Add(-2*time.Hour)), green}
+	ledger := playGame(gameTestNow, gameTestProjects(), rows)
+	if ledger.boss == nil || ledger.kills != 0 {
+		t.Errorf("boss = %+v, kills = %d; a green pull request from main ended the boss", ledger.boss, ledger.kills)
+	}
+
+	project := gameTestProjects()[1]
+	started := gameTestNow.Add(-5 * time.Minute)
+	active := []model.RunRow{{RunID: 4, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main", Event: "pull_request",
+		Status: "in_progress", CreatedAt: started, StartedAt: &started, RunNumber: 4}}
+	game := buildGame(gameTestNow, 7, "org", []model.Project{project}, rows[:1], active, nil)
+	if game.Boss == nil || game.Boss.FixRun != 0 || game.Boss.HP != 100 {
+		t.Errorf("boss = %+v, want a pull request run not to attack it", game.Boss)
+	}
+}
+
+func TestGameOlderCommitCannotEndANewerBoss(t *testing.T) {
+	at := func(hour, minute int) time.Time { return time.Date(2026, 12, 8, hour, minute, 0, 0, gameJST) }
+	older := gameTestDone(gameTestRun(1, 10, "Test", "main", "success", 0, at(11, 0)), at(11, 30))
+	newer := gameTestDone(gameTestRun(2, 10, "Test", "main", "failure", 0, at(11, 5)), at(11, 7))
+	ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{older, newer})
+	if ledger.boss == nil || ledger.kills != 0 {
+		t.Errorf("boss = %+v, kills = %d; an older commit's success ended the newer commit's boss", ledger.boss, ledger.kills)
+	}
+	if fact := ledger.facts[gameRunKey{project: 1, run: 1}]; fact.fix || fact.bossKill {
+		t.Errorf("older success fact = %+v, want no fix and no kill", fact)
+	}
+
+	// A success of the newer commit still kills it.
+	fix := gameTestDone(gameTestRun(3, 10, "Test", "main", "success", 0, at(11, 10)), at(11, 40))
+	if ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{older, newer, fix}); ledger.boss != nil || ledger.kills != 1 {
+		t.Errorf("boss = %+v, kills = %d; want the newer commit's success to kill it", ledger.boss, ledger.kills)
+	}
+
+	// A run of the older commit still in progress is not a fix attacking the newer boss.
+	project := gameTestProjects()[1]
+	started := at(11, 1)
+	active := []model.RunRow{{RunID: 1, ProjectID: 1, WorkflowID: 10, Workflow: "Test", Branch: "main",
+		Status: "in_progress", CreatedAt: at(11, 0), StartedAt: &started, RunNumber: 1}}
+	now := at(11, 20)
+	game := buildGame(now, 7, "org", []model.Project{project}, []model.MetricRow{newer}, active, nil)
+	if game.Boss == nil || game.Boss.FixRun != 0 {
+		t.Errorf("boss = %+v, want no fix run from a commit older than the failure", game.Boss)
+	}
+}

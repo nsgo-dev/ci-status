@@ -159,17 +159,37 @@ type gameRunKey struct {
 	run     int64
 }
 
+// gameOrder places a run by creation time, then run id: the order of the commits runs were started for, whatever order they finish in.
+type gameOrder struct {
+	created time.Time
+	run     int64
+}
+
+func orderOf(created time.Time, run int64) gameOrder {
+	return gameOrder{created: created, run: run}
+}
+
+func (o gameOrder) before(other gameOrder) bool {
+	if !o.created.Equal(other.created) {
+		return o.created.Before(other.created)
+	}
+	return o.run < other.run
+}
+
 type gameFlow struct {
+	// name is the workflow's current name, taken from its newest run, so a renamed workflow is shown and scored under its new name.
 	name      string
 	last      string
 	lastDur   int64
 	lastAt    time.Time
 	durations []int64
-	// result is the latest success or failure; cancelled and skipped runs leave it unchanged.
-	result string
-	// boss is the outstanding default-branch failure of this workflow, cleared by a default-branch success; bossLast is its latest failure.
-	boss     *gameBoss
-	bossLast time.Time
+	// result is the latest success or failure, and resultOrder the place of the run that set it; cancelled and skipped runs leave it unchanged, and so does a success of an older run than the failure it would replace.
+	result      string
+	resultOrder gameOrder
+	// boss is the outstanding default-branch failure of this workflow, cleared by a default-branch success of the same or a newer run; bossLast is its latest failure and bossOrder the newest failing run.
+	boss      *gameBoss
+	bossLast  time.Time
+	bossOrder gameOrder
 }
 
 type gameDay struct {
@@ -218,10 +238,14 @@ type gameLedger struct {
 	bestCombo int
 	kills     int
 	lastKill  time.Time
-	days      map[time.Time]*gameDay
-	boss      *gameBoss
-	bossRepo  int64
-	bossFlow  gameFlowKey
+	// bossEnd is the latest time a boss candidate ended: killed, cleared or expired; firstAt is the earliest completion replayed.
+	bossEnd  time.Time
+	firstAt  time.Time
+	names    map[gameFlowKey]string
+	days     map[time.Time]*gameDay
+	boss     *gameBoss
+	bossRepo int64
+	bossFlow gameFlowKey
 }
 
 type gameCandidate struct {
@@ -260,7 +284,8 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 		if _, seen := starts[key]; !seen {
 			starts[key] = event
 		}
-		if _, seen := mainStarts[key]; !seen && run.Branch != "" && run.Branch == defaultBranch(projectByID[run.ProjectID]) {
+		if _, seen := mainStarts[key]; !seen && defaultBranchRun(run.Branch, run.Event, projectByID[run.ProjectID]) &&
+			ledger.canFix(key, orderOf(run.CreatedAt, run.RunID)) {
 			mainStarts[key] = event
 		}
 		candidates = append(candidates, gameCandidate{project: run.ProjectID, event: event})
@@ -388,7 +413,11 @@ func buildGame(now time.Time, days int, org string, projects []model.Project, al
 	game.Org = org
 	game.Initials = initials(game.Org)
 	if ledger.boss == nil {
-		since := ledger.lastKill
+		// Peace runs from when the last boss was killed, cleared or expired, or else from the first run on record; it does not depend on the window.
+		since := ledger.bossEnd
+		if since.IsZero() {
+			since = ledger.firstAt
+		}
 		if since.IsZero() {
 			since = windowStart
 		}
@@ -406,10 +435,26 @@ func playGame(now time.Time, projects map[int64]model.Project, rows []model.Metr
 		facts:   map[gameRunKey]gameRunFact{},
 		best:    map[string]int64{},
 		days:    map[time.Time]*gameDay{},
+		names:   map[gameFlowKey]string{},
 	}
 	// Streaks, fixes and bosses follow the order runs finished in, while rows arrive in creation order; sort a copy so the caller's slice keeps its order.
 	completed := make([]model.MetricRow, 0, len(rows))
+	nameOrders := map[gameFlowKey]gameOrder{}
 	for _, row := range rows {
+		key := gameFlowKey{project: row.ProjectID, workflow: row.WorkflowID}
+		if order := orderOf(row.CreatedAt, row.RunID); ledger.names[key] == "" || !order.before(nameOrders[key]) {
+			ledger.names[key] = row.Workflow
+			nameOrders[key] = order
+		}
+		// A re-run replaced the stored result; the attempt before it is replayed first, so the failure a re-run is fixing stays a boss while it runs and its success is a fix.
+		if row.PriorConclusion != "" && row.PriorCompletedAt != nil {
+			prior := row
+			prior.Status = "completed"
+			prior.Conclusion = row.PriorConclusion
+			prior.CompletedAt = row.PriorCompletedAt
+			prior.DurationSec = 0
+			completed = append(completed, prior)
+		}
 		if row.Status == "completed" {
 			completed = append(completed, row)
 		}
@@ -422,7 +467,24 @@ func playGame(now time.Time, projects map[int64]model.Project, rows []model.Metr
 	}
 	ledger.boss, ledger.bossFlow = ledger.currentBoss(now)
 	ledger.bossRepo = ledger.bossFlow.project
+	for _, flow := range ledger.flows {
+		if flow.boss != nil && flow.bossLast.Before(now.Add(-gameBossTTL)) {
+			ledger.endBoss(flow.bossLast.Add(gameBossTTL))
+		}
+	}
 	return ledger
+}
+
+func (l *gameLedger) endBoss(at time.Time) {
+	if at.After(l.bossEnd) {
+		l.bossEnd = at
+	}
+}
+
+// canFix reports whether a run in the given place can fix the workflow's boss: a run of an older commit than the newest failure cannot.
+func (l *gameLedger) canFix(key gameFlowKey, order gameOrder) bool {
+	flow := l.flows[key]
+	return flow == nil || !order.before(flow.bossOrder)
 }
 
 func (l *gameLedger) day(at time.Time) *gameDay {
@@ -470,10 +532,16 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 	key := gameFlowKey{project: row.ProjectID, workflow: row.WorkflowID}
 	flow := l.flows[key]
 	if flow == nil {
-		flow = &gameFlow{name: row.Workflow}
+		flow = &gameFlow{name: l.names[key]}
+		if flow.name == "" {
+			flow.name = row.Workflow
+		}
 		l.flows[key] = flow
 	}
 	at := completedAt(row)
+	if l.firstAt.IsZero() || at.Before(l.firstAt) {
+		l.firstAt = at
+	}
 	if at.After(repo.lastAt) {
 		repo.lastAt = at
 	}
@@ -482,16 +550,20 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 	}
 	category := conclusionCategory(row.Conclusion)
 	run := gameRunKey{project: row.ProjectID, run: row.RunID}
+	order := orderOf(row.CreatedAt, row.RunID)
+	// A success of an older commit finishing late does not overturn the failure of a newer one.
+	newer := !order.before(flow.resultOrder)
 	switch category {
 	case "success":
-		l.facts[run] = l.succeed(row, repo, flow, key, at)
+		l.facts[run] = l.succeed(row, repo, flow, key, at, order, newer)
 	case "failure":
-		l.facts[run] = l.fail(row, repo, flow, at)
+		l.facts[run] = l.fail(row, repo, flow, at, order)
 	}
 	repo.history = appendCapped(repo.history, category, gameHistory)
 	flow.last = category
-	if category != "other" {
+	if category == "failure" || (category == "success" && newer) {
 		flow.result = category
+		flow.resultOrder = order
 	}
 	if row.DurationSec > 0 {
 		flow.lastDur = row.DurationSec
@@ -499,7 +571,7 @@ func (l *gameLedger) record(row model.MetricRow, project model.Project) {
 }
 
 func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gameFlow,
-	key gameFlowKey, at time.Time) gameRunFact {
+	key gameFlowKey, at time.Time, order gameOrder, newer bool) gameRunFact {
 	var fact gameRunFact
 	oldLevel := gameLevel(repo.okTotal)
 	repo.okTotal++
@@ -511,22 +583,28 @@ func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gam
 	}
 	fact.combo = l.combo
 	xp := 12 + minInt(repo.streak, gameStreakCap)
-	if flow.result == "failure" {
+	if flow.result == "failure" && newer {
 		fact.fix = true
 		xp += gameFixXP
 		l.day(at).fix++
 	}
-	// Only a default-branch success clears a default-branch failure, and it is a kill only when that failure is the boss at this moment.
-	if flow.boss != nil && row.Branch != "" && row.Branch == defaultBranch(repo.project) {
-		if boss, bossKey := l.currentBoss(at); boss != nil && bossKey == key {
-			fact.bossKill = true
-			fact.bossName = boss.Name
-			xp += gameBossXP
-			l.kills++
-			l.lastKill = at
-			l.day(at).kill++
+	// Only a default-branch success of the failing run or a newer one clears a default-branch failure, and it is a kill only when that failure is the boss at this moment.
+	if defaultBranchRun(row.Branch, row.Event, repo.project) {
+		if flow.boss != nil && !order.before(flow.bossOrder) {
+			end := at
+			if boss, bossKey := l.currentBoss(at); boss != nil && bossKey == key {
+				fact.bossKill = true
+				fact.bossName = boss.Name
+				xp += gameBossXP
+				l.kills++
+				l.lastKill = at
+				l.day(at).kill++
+			} else if flow.bossLast.Before(at.Add(-gameBossTTL)) {
+				end = flow.bossLast.Add(gameBossTTL)
+			}
+			l.endBoss(end)
+			flow.boss = nil
 		}
-		flow.boss = nil
 	}
 	if newLevel > oldLevel {
 		fact.levelUp = newLevel
@@ -557,21 +635,24 @@ func (l *gameLedger) succeed(row model.MetricRow, repo *gameRepoTally, flow *gam
 	return fact
 }
 
-func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFlow, at time.Time) gameRunFact {
+func (l *gameLedger) fail(row model.MetricRow, repo *gameRepoTally, flow *gameFlow, at time.Time, order gameOrder) gameRunFact {
 	fact := gameRunFact{brokenCombo: l.combo}
 	l.combo = 0
 	repo.streak = 0
 	l.orgRecent = appendCapped(l.orgRecent, "failure", gameRateWindow)
 	l.day(at).fail++
-	if row.Branch != "" && row.Branch == defaultBranch(repo.project) {
+	if defaultBranchRun(row.Branch, row.Event, repo.project) {
 		if flow.boss == nil {
 			flow.boss = &gameBoss{
 				Repo:     shortRepo(repo.project.FullName),
-				Workflow: row.Workflow,
+				Workflow: flow.name,
 				Branch:   row.Branch,
-				Name:     bugName(row.Workflow),
+				Name:     bugName(flow.name),
 				Since:    at,
 			}
+			flow.bossOrder = order
+		} else if !order.before(flow.bossOrder) {
+			flow.bossOrder = order
 		}
 		flow.bossLast = at
 	}
@@ -799,6 +880,11 @@ func completedAt(row model.MetricRow) time.Time {
 		return *row.CompletedAt
 	}
 	return row.CreatedAt.Add(time.Duration(row.DurationSec) * time.Second)
+}
+
+// defaultBranchRun reports whether a run tested the repository's default branch itself. A pull request whose head branch carries the default branch's name, such as one from a fork's main, did not.
+func defaultBranchRun(branch, event string, project model.Project) bool {
+	return branch != "" && branch == defaultBranch(project) && !strings.HasPrefix(event, "pull_request")
 }
 
 func defaultBranch(project model.Project) string {

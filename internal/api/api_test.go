@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func (f *fakeStore) ListActiveRuns(_ context.Context, since time.Time) ([]model.
 	var active []model.RunRow
 	for _, runs := range f.runs {
 		for _, run := range runs {
-			if run.Status != "completed" && !run.CreatedAt.Before(since) {
+			if run.Status != "completed" && (!run.CreatedAt.Before(since) || (run.StartedAt != nil && !run.StartedAt.Before(since))) {
 				active = append(active, run)
 			}
 		}
@@ -114,11 +115,36 @@ func (f *fakeStore) ListActiveRuns(_ context.Context, since time.Time) ([]model.
 	return active, nil
 }
 
+// ListRecentRuns orders by creation time, newest first, as the store does.
 func (f *fakeStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow, error) {
 	var all []model.RunRow
 	for _, runs := range f.runs {
 		all = append(all, runs...)
 	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].CreatedAt.After(all[j].CreatedAt) })
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+// ListLatestCompletedRuns orders completed runs by completion time, newest first, as the store does.
+func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, limit int) ([]model.RunRow, error) {
+	var all []model.RunRow
+	for _, runs := range f.runs {
+		for _, run := range runs {
+			if run.Status == "completed" {
+				all = append(all, run)
+			}
+		}
+	}
+	completed := func(run model.RunRow) time.Time {
+		if run.CompletedAt != nil {
+			return *run.CompletedAt
+		}
+		return run.CreatedAt.Add(time.Duration(run.DurationSec) * time.Second)
+	}
+	sort.SliceStable(all, func(i, j int) bool { return completed(all[i]).After(completed(all[j])) })
 	if len(all) > limit {
 		all = all[:limit]
 	}
@@ -771,5 +797,68 @@ func TestObservatoryPulseSeesReRunsOfOlderRuns(t *testing.T) {
 	want := 40.0 / (24 * 60)
 	if math.Abs(response.Readouts.Average-want) > 0.001 || response.Readouts.Peak != 1 {
 		t.Errorf("readouts = %+v, want average %.4f and peak 1 from the re-run", response.Readouts, want)
+	}
+}
+
+func TestObservatoryGameShowsRunsThatFinishNowButStartedLongAgo(t *testing.T) {
+	now := time.Now()
+	projects := []model.Project{
+		{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/a", DefaultBranch: "main"},
+		{ID: 2, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/b", DefaultBranch: "master"},
+	}
+	store := &fakeStore{projects: projects, runs: map[int64][]model.RunRow{}}
+	add := func(project, id int64, branch, conclusion string, created, completed time.Time) {
+		done := completed
+		store.rows = append(store.rows, model.MetricRow{ProjectID: project, RunID: id, WorkflowID: 1, Workflow: "CI", Branch: branch,
+			Conclusion: conclusion, Status: "completed", DurationSec: 60, CreatedAt: created, CompletedAt: &done})
+		store.runs[project] = append(store.runs[project], model.RunRow{RunID: id, ProjectID: project, WorkflowID: 1,
+			Project: projects[project-1].FullName, Workflow: "CI", Branch: branch, Status: "completed", Conclusion: conclusion,
+			CreatedAt: created, CompletedAt: &done, DurationSec: 60, RunNumber: id})
+	}
+	for i := int64(1); i <= 1300; i++ {
+		created := now.Add(-time.Duration(i) * time.Minute)
+		add(1, i, "main", "success", created, created.Add(time.Minute))
+	}
+	// A re-run of a two-day-old run fails on master a minute ago.
+	add(2, 5000, "master", "failure", now.Add(-48*time.Hour), now.Add(-time.Minute))
+	server := newServer(store, "")
+	defer server.Close()
+
+	var response struct {
+		Game struct {
+			Boss *struct {
+				Repo string `json:"repo"`
+			} `json:"boss"`
+			Events []struct {
+				Repo string `json:"repo"`
+				Kind string `json:"kind"`
+			} `json:"events"`
+			Repos []struct {
+				Name   string `json:"name"`
+				Recent []struct {
+					Kind string `json:"kind"`
+				} `json:"recent"`
+			} `json:"repos"`
+		} `json:"game"`
+	}
+	if code := getJSON(t, server, "/api/observatory?days=7", &response); code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if response.Game.Boss == nil || response.Game.Boss.Repo != "b" {
+		t.Fatalf("boss = %+v, want the failure on b", response.Game.Boss)
+	}
+	found := false
+	for _, event := range response.Game.Events {
+		if event.Repo == "b" && event.Kind == "failure" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("events = %+v, want the failure that spawned the boss", response.Game.Events)
+	}
+	for _, repo := range response.Game.Repos {
+		if repo.Name == "b" && len(repo.Recent) == 0 {
+			t.Errorf("repo b recent = %+v, want its failure", repo.Recent)
+		}
 	}
 }

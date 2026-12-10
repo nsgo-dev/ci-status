@@ -998,6 +998,19 @@ func (m *memStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow,
 	return rows, nil
 }
 
+func (m *memStore) ListLatestCompletedRuns(_ context.Context, limit int) ([]model.RunRow, error) {
+	var rows []model.RunRow
+	for _, row := range m.runRows() {
+		if row.Status == "completed" {
+			rows = append(rows, row)
+		}
+	}
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
 func (m *memStore) ListAllMetricRows(ctx context.Context) ([]model.MetricRow, error) {
 	return m.ListMetricRows(ctx, nil, time.Time{})
 }

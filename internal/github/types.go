@@ -53,6 +53,7 @@ type RunPayload struct {
 	Conclusion   *string         `json:"conclusion"`
 	CreatedAt    time.Time       `json:"created_at"`
 	RunStartedAt *time.Time      `json:"run_started_at"`
+	RunAttempt   int             `json:"run_attempt"`
 	UpdatedAt    time.Time       `json:"updated_at"`
 	HTMLURL      string          `json:"html_url"`
 	PullRequests []PullRequest   `json:"pull_requests"`
