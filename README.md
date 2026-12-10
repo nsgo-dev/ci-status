@@ -72,6 +72,10 @@ The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does no
 | `GET /api/runs?limit=20` | latest runs across projects |
 | `GET /api/syncs?limit=20` | pull telemetry |
 | `GET /api/observatory?days=7` | readouts, 24h pulse and lanes, anatomy, findings, what-if levers, ledger, and the game aggregate |
+| `GET /robots.txt` | lets crawlers index the page but not `/api/`, and names the sitemap |
+| `GET /sitemap.xml` | the page's canonical URL |
+
+The page's description, Open Graph and Twitter card tags, share image (`web/assets/Share.jpg`) and canonical URL come from `web` in `web/nsgo.yaml`; `robots.txt` and `sitemap.xml` take the site URL from the canonical link `nsgo build` writes into `index.html`, so a deployment on another domain changes `web.url` alone, and without it the sitemap is not served.
 
 The observatory window is seven days. Readouts: runs per day, runner-hours
 per day, and the 24-hour average and peak concurrency. Concurrency is computed
