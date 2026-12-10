@@ -11,4 +11,4 @@ WHERE l.project_id = m.project_id AND l.run_id = m.run_id
   AND jsonb_typeof(l.raw_run->'run_attempt') = 'number';
 
 -- The game's event feed lists the latest completed runs by completion time.
-CREATE INDEX ci_metrics_completed_idx ON ci_metrics (run_completed_at DESC, run_id DESC) WHERE status = 'completed';
+CREATE INDEX ci_metrics_completed_idx ON ci_metrics (run_completed_at DESC NULLS LAST, run_id DESC) WHERE status = 'completed';
