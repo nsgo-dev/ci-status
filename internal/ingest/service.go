@@ -234,12 +234,14 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 
 	repos, err := s.gh.ListOrgRepos(ctx, login)
 	if err != nil {
+		// The pages read before the failure are not reported; at least the failed request was sent.
+		result.Requests = 1
 		result.Status = "failed"
 		result.Error = publicError(err)
 		return 0, err
 	}
 	result.Pages = (len(repos) + runsPerPage - 1) / runsPerPage
-	result.Requests = result.Pages
+	result.Requests = listingRequests(len(repos), github.MaxOrgRepos)
 	result.RunsSeen = len(repos)
 
 	// GitHub matches the org name in any letter case; store its own spelling so a differently typed login does not create a second org and move every project onto it.
@@ -277,7 +279,7 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 	}
 	// A listing as long as the client reads may be cut short, so it cannot show which repositories left.
 	if len(repos) < github.MaxOrgRepos {
-		if err := s.removeUnlisted(ctx, orgID, repos); err != nil {
+		if err := s.removeUnlisted(ctx, orgID, repos, &result); err != nil {
 			result.Status = "failed"
 			result.Error = publicError(err)
 			return 0, err
@@ -287,7 +289,7 @@ func (s *Service) DiscoverOrg(ctx context.Context, login string) (int, error) {
 }
 
 // removeUnlisted deletes, with all their runs, the stored projects of the org that its public listing no longer holds and that GitHub confirms are not public: a repository made private, deleted or moved out of sight must stop syncing and leave the public API. A repository GitHub still shows as public is kept, and one it cannot be asked about now is checked again next discovery.
-func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []github.Repo) error {
+func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []github.Repo, result *model.SyncResult) error {
 	listed := make(map[string]bool, len(repos))
 	for _, repo := range repos {
 		listed[strings.ToLower(repo.FullName)] = true
@@ -304,6 +306,7 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 			continue
 		}
 		info, err := s.lookupRepo(ctx, project)
+		result.Requests++
 		if err != nil && !isRepoUnavailable(err) {
 			s.noteErr(nil, err)
 			s.opt.Logf("check visibility of %s: %v", project.FullName, err)
@@ -323,6 +326,11 @@ func (s *Service) removeUnlisted(ctx context.Context, orgID int64, repos []githu
 		}
 	}
 	return nil
+}
+
+// listingRequests is how many requests a paged GitHub listing of n items took: it reads 100-item pages until a shorter one, up to limit items.
+func listingRequests(n, limit int) int {
+	return min(n/runsPerPage+1, limit/runsPerPage)
 }
 
 // movedAside reports whether a stored name is one UpsertProject gave a project whose name another repository took: GitHub never answers it, so the project is found by its repository id instead.
@@ -803,6 +811,7 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	}()
 
 	repoInfo, err := s.lookupRepo(ctx, *project)
+	result.Requests++
 	if isRepoUnavailable(err) || err == nil && !repoInfo.Public() {
 		result.Status = "failed"
 		result.Error = errNotPublic.Error()
@@ -813,7 +822,6 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 		result.Error = publicError(err)
 		return err
 	}
-	result.Requests++
 	same, err := s.followRename(ctx, project, repoInfo)
 	if err != nil {
 		result.Status = "failed"
@@ -828,11 +836,13 @@ func (s *Service) refreshWorkflows(ctx context.Context, project *model.Project) 
 	owner, repo, _ := splitFullName(project.FullName)
 	workflows, err := s.gh.ListWorkflows(ctx, owner, repo)
 	if err != nil {
+		// The pages read before the failure are not reported; at least the failed request was sent.
+		result.Requests++
 		result.Status = "failed"
 		result.Error = publicError(err)
 		return err
 	}
-	result.Requests++
+	result.Requests += listingRequests(len(workflows), github.MaxWorkflows)
 	result.RunsSeen = len(workflows)
 
 	selections := SelectWorkflows(workflows)
@@ -898,9 +908,9 @@ func isCIWorkflow(workflow github.Workflow) bool {
 	return false
 }
 
-// catchUpStepBack is how many pages above backfillPage a resumed catch-up starts: one when the page budget also covers backfillPage, so the re-read never takes the place of progress.
+// catchUpStepBack is how many pages above backfillPage a resumed catch-up starts: one whenever a page of budget is left for backfillPage itself. The re-read page is not charged to the budget, so it never takes the place of progress.
 func catchUpStepBack(state *projectSync) int {
-	if state.pages >= 2 {
+	if state.pages >= 1 {
 		return 1
 	}
 	return 0
@@ -929,7 +939,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 		}
 	}()
 
-	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage. New runs push older ones to later pages, but deleted runs pull them up to earlier ones, so the catch-up resumes one page above backfillPage: the page re-read overlaps the stored runs unless more than a page of runs above them were deleted. That step back is taken only when the budget also covers backfillPage itself, since a re-read page alone moves the catch-up no further and a workflow left one page per sync would re-read it forever.
+	// Runs are listed newest first. Everything at or below the watermark is stored. An unfinished catch-up (backfill) has stored the runs from backfillTop down to page backfillPage. New runs push older ones to later pages, but deleted runs pull them up to earlier ones, so the catch-up resumes one page above backfillPage: the page re-read overlaps the stored runs unless more than a page of runs above them were deleted. That step back is taken only when a page of budget is left for backfillPage itself, and the re-read page is not charged to the budget: a re-read page alone moves the catch-up no further, so a workflow left one page per sync would otherwise either re-read it forever or skip the runs it holds.
 	watermark := workflow.WatermarkRunID
 	backfillTop, backfillPage := workflow.BackfillTopRunID, workflow.BackfillPage
 	storedTop := max(watermark, backfillTop)
@@ -943,6 +953,7 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 	// seenMin and seenMax span the pages read in one unbroken stretch from the first page read; a page after a jump is left out, since the skipped pages between lie inside its range.
 	seenMin, seenMax := int64(0), int64(0)
 	seenLast, seenBroken := 0, false
+	stepBackPage := 0 // the page above backfillPage re-read for free when the catch-up resumes
 
 	page := 1
 	for {
@@ -971,7 +982,9 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			github.ListRunsOptions{Page: page, ETag: etag})
 		result.Requests++
 		if err != nil {
-			state.pages--
+			if page != stepBackPage {
+				state.pages--
+			}
 			s.noteErr(state, err)
 			result.Status = "failed"
 			result.Error = publicError(err)
@@ -988,9 +1001,14 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 			inGap = true
 			resumePage = backfillPage
 			page = max(backfillPage-catchUpStepBack(state), 2)
+			if page < backfillPage {
+				stepBackPage = page
+			}
 			continue
 		}
-		state.pages--
+		if page != stepBackPage {
+			state.pages--
+		}
 		if len(pageData.Runs) == 0 {
 			if page == 1 {
 				// An empty listing has nothing to store; its ETag is kept, so a workflow with no runs costs no page budget while it stays empty.
@@ -1037,6 +1055,9 @@ func (s *Service) syncWorkflow(ctx context.Context, project model.Project, workf
 				// The head reached the stored runs; continue the catch-up where it stopped, one page above it.
 				inGap = true
 				page = max(backfillPage-catchUpStepBack(state), page+1)
+				if page < backfillPage {
+					stepBackPage = page
+				}
 				resumePage = page
 				continue
 			}

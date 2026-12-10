@@ -2900,13 +2900,13 @@ func TestUnfinishedRunOnAPageSkippedByTheCatchUpIsRefreshed(t *testing.T) {
 		t.Fatalf("first sync: %v", err)
 	}
 
-	// A hundred new runs push run 850 to page 3, which the catch-up jumps over; run 850 has completed since.
+	// A hundred new runs push run 850 to page 3, which the catch-up jumps over to its step back at page 4; run 850 has completed since.
 	gh.pages[42] = runsPages(idsDown(1100, 401))
 	gh.runs = map[int64]github.RunPayload{850: makeRun(850, "success", baseTime)}
 	if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 3); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
-	if got := fmt.Sprint(gh.runRequests[42]); got != "[1 2 3 4 1 2 5]" {
+	if got := fmt.Sprint(gh.runRequests[42]); got != "[1 2 3 4 1 2 4 5]" {
 		t.Errorf("pages read = %s, want the second sync to skip page 3", got)
 	}
 	if got := st.metrics[fmt.Sprintf("%d/850", project.ID)].metric; got.Status != "completed" {
@@ -2994,5 +2994,121 @@ func TestDiscoverOrgInAnotherLetterCaseWithAnEmptyListing(t *testing.T) {
 		if _, ok := st.byName[name]; ok {
 			t.Errorf("%s is still stored after it was made private", name)
 		}
+	}
+}
+
+// latestSync returns the newest sync row of a kind.
+func (m *memStore) latestSync(t *testing.T, kind string) model.SyncRun {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var latest *model.SyncRun
+	for _, run := range m.syncs {
+		if run.Kind == kind && (latest == nil || run.ID > latest.ID) {
+			latest = run
+		}
+	}
+	if latest == nil {
+		t.Fatalf("no %s sync row", kind)
+	}
+	return *latest
+}
+
+func TestDiscoveryCountsEveryGitHubRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		repos int
+		want  int
+	}{
+		// The listing ends at a page shorter than 100, so a full last page costs one more request; each of the three unlisted projects costs a visibility lookup.
+		{name: "empty listing", repos: 0, want: 1 + 3},
+		{name: "one short page", repos: 99, want: 1 + 3},
+		{name: "exactly one full page", repos: 100, want: 2 + 3},
+		{name: "two pages", repos: 150, want: 2 + 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{repoErrs: map[string]error{}}
+			for i := 0; i < tc.repos; i++ {
+				gh.repos = append(gh.repos, github.Repo{ID: int64(1000 + i), FullName: fmt.Sprintf("nsgo-dev/r%d", i)})
+			}
+			svc, st, _ := newService(t, gh)
+			ctx := context.Background()
+			orgID, _ := st.UpsertOrg(ctx, "nsgo-dev")
+			for _, name := range []string{"gone-a", "gone-b"} {
+				if _, err := st.UpsertProject(ctx, orgID, 0, "nsgo-dev/"+name, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"nsgo", "gone-a", "gone-b"} {
+				gh.repoErrs["nsgo-dev/"+name] = &github.APIError{Status: 404, Message: "Not Found"}
+			}
+			if _, err := svc.DiscoverOrg(ctx, "nsgo-dev"); err != nil {
+				t.Fatalf("DiscoverOrg: %v", err)
+			}
+			if got := st.latestSync(t, "discovery").Requests; got != tc.want {
+				t.Errorf("discovery requests = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDiscoveryCountsAFailedListing(t *testing.T) {
+	gh := &fakeGitHub{failRepo: &github.APIError{Status: 502, Message: "Bad Gateway"}}
+	svc, st, _ := newService(t, gh)
+	if _, err := svc.DiscoverOrg(context.Background(), "nsgo-dev"); err == nil {
+		t.Fatal("DiscoverOrg error = nil")
+	}
+	if got := st.latestSync(t, "discovery").Requests; got != 1 {
+		t.Errorf("discovery requests = %d, want 1", got)
+	}
+}
+
+func TestWorkflowRefreshCountsEveryGitHubRequest(t *testing.T) {
+	full := make([]github.Workflow, 100)
+	for i := range full {
+		full[i] = github.Workflow{ID: int64(500 + i), Name: fmt.Sprintf("Deploy %d", i), Path: fmt.Sprintf(".github/workflows/deploy-%d.yml", i), State: "active"}
+	}
+	for _, tc := range []struct {
+		name string
+		gh   *fakeGitHub
+		want int
+	}{
+		{name: "one full page of workflows", gh: &fakeGitHub{repoInfo: github.RepoInfo{Visibility: "public"}, workflows: full}, want: 1 + 2},
+		{name: "failed repository lookup", gh: &fakeGitHub{failRepo: &github.APIError{Status: 502, Message: "Bad Gateway"}}, want: 1},
+		{name: "failed workflow listing", gh: &fakeGitHub{repoInfo: github.RepoInfo{Visibility: "public"}, failWFList: &github.APIError{Status: 502, Message: "Bad Gateway"}}, want: 1 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, project := newService(t, tc.gh)
+			_, _ = svc.SyncProject(context.Background(), project, 3)
+			if got := st.latestSync(t, "workflows").Requests; got != tc.want {
+				t.Errorf("workflows requests = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCatchUpStepsBackWithOnePageOfBudgetLeft(t *testing.T) {
+	gh := &fakeGitHub{honorETag: true, pages: map[int64][][]github.RunPayload{42: runsPages(idsDown(1100, 601))}}
+	svc, st, project := newService(t, gh)
+	project = freshProject(t, st, project, testWorkflow)
+	ctx := context.Background()
+	if _, err := svc.SyncProject(ctx, project, 3); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if page := st.workflow(t, project.ID, 42).BackfillPage; page != 4 {
+		t.Fatalf("backfill_page = %d, want 4", page)
+	}
+	// Runs 1000-971 on page 2 are deleted and run 1101 is pushed, so runs 800-772 move from page 4 to the bottom of page 3. With a budget of two pages, page 1 leaves one page for the catch-up.
+	gh.pages[42] = runsPages(append([]int64{1101}, idsDown(1100, 601, idsDown(1000, 971)...)...))
+	for i := 0; i < 10 && (i == 0 || st.workflow(t, project.ID, 42).BackfillPage != 0); i++ {
+		if _, err := svc.SyncProject(ctx, st.projectByName(t, project.FullName), 2); err != nil {
+			t.Fatalf("sync %d: %v", i+2, err)
+		}
+	}
+	if page := st.workflow(t, project.ID, 42).BackfillPage; page != 0 {
+		t.Fatalf("catch-up unfinished, backfill_page = %d", page)
+	}
+	if missing := st.missingRuns(project.ID, 601, 1101); missing != 0 {
+		t.Errorf("runs missing after the catch-up = %d, want 0", missing)
 	}
 }
