@@ -257,10 +257,18 @@ func (u *gameUI) handFocus(from, to string) {
 	}
 }
 
-// returnFocus moves the keyboard focus from the control from, which is going away, to the control to, which stays in the tree, when from has it.
-func (u *gameUI) returnFocus(from, to string) {
-	if ref := u.focus.refs[to]; u.focus.key == from && ref != nil {
-		u.cx.Post(ref.Focus)
+// returnFocus moves the keyboard focus from the control from, which is going away, to the first of the controls to that is in the tree, when from has it. A control's Ref outlives its unmounting in refs, so each is checked for being mounted.
+func (u *gameUI) returnFocus(from string, to ...string) {
+	if u.focus.key != from {
+		return
+	}
+	for _, key := range to {
+		if ref := u.focus.refs[key]; ref != nil {
+			if _, mounted := ref.Bounds(); mounted {
+				u.cx.Post(ref.Focus)
+				return
+			}
+		}
 	}
 }
 
@@ -1045,8 +1053,8 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 				}},
 			}},
 			ui.keep("close-focus", core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) {
-				// The card goes with the button, so the focus goes back to the site's row.
-				ui.returnFocus("close-focus", "repo-"+repo.ID)
+				// The card goes with the button, so the focus goes back to the site's row, or to the strip that unfolds the list while the row is folded away.
+				ui.returnFocus("close-focus", "repo-"+repo.ID, "expand-left")
 				ui.selected.Set("")
 			},
 				Style: core.Style{Width: core.Pt(32), Height: core.Pt(32), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,

@@ -150,6 +150,9 @@ func (p iso) point(x, y, z float32) (float32, float32) {
 // foldedPanel is the width of a side panel folded to its strip.
 const foldedPanel = 46
 
+// minCityHeight is the least height between the top and bottom bars the city is fitted into; a shorter window draws it full height behind the bars.
+const minCityHeight = 160
+
 // cityViewport returns the rectangle the site is fitted into, between the side panels as they are, open or folded.
 func cityViewport(w, h float32, embedded, hud, bottom, left, right bool, top float32) (x, y, vw, vh float32) {
 	if embedded {
@@ -179,8 +182,8 @@ func cityViewport(w, h float32, embedded, hud, bottom, left, right bool, top flo
 		reserve = 66
 	}
 	y, vh = top, h-top-reserve
-	// A window too short for both bars still shows the city, at full height behind them.
-	if vh < 160 {
+	// A window too short for both bars still shows the city, at full height behind them. Whether it is too short is judged with the top bar alone (135), so opening the boss banner on a window that fits the city between the bars only makes the city shorter, unless that leaves it almost nothing.
+	if h-135-reserve < minCityHeight || vh < minCityHeight/2 {
 		y, vh = 0, h
 	}
 	return x, y, vw, vh
