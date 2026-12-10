@@ -545,9 +545,10 @@ func loadCard(ui *gameUI) core.Node {
 	state := ui.state.Get()
 	fetching := ui.fetching.Get()
 	failed := state.err != "" && !fetching
+	// The dots sit in a box of their own width, so the text does not shift as they fill.
 	status := []core.Node{
-		core.View{Style: core.Style{Animation: ui.spin()}, Children: []core.Node{spinner(14, core.RGBA(0x4493F8, 0.3), gBlue, 2.2)}},
-		core.Text{Content: "正在读取 CI 数据…", Style: core.Style{Color: gMuted, FontSize: 13}},
+		core.Text{Content: "正在读取 CI 数据", Style: core.Style{Color: gMuted, FontSize: 13}},
+		core.Text{ContentFunc: func() string { return loadingDots(ui) }, Style: core.Style{Color: gMuted, FontSize: 13, Width: core.Pt(14)}},
 	}
 	if failed {
 		status = []core.Node{
@@ -555,10 +556,11 @@ func loadCard(ui *gameUI) core.Node {
 		}
 	}
 	children := []core.Node{
+		loadingBuild(ui, failed),
 		core.Text{Content: "CI 建造大作战", Role: core.RoleHeader, Style: core.Style{Color: gInk, FontSize: 24, FontWeight: core.FontWeight(800),
 			LetterSpacing: 1.4, FontFamily: gGame, TextAlign: core.TextAlignCenter}},
 		core.Text{Content: "GitHub Actions 实时工地", Style: core.Style{Color: gMuted, FontSize: 12, LetterSpacing: 0.96, TextAlign: core.TextAlignCenter}},
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 8,
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 1,
 			Wrap: core.Wrap, Margin: core.Edges{Top: 10}}, Children: status},
 	}
 	if failed {
@@ -570,7 +572,7 @@ func loadCard(ui *gameUI) core.Node {
 	}
 	return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
 		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}, Children: []core.Node{
-		core.View{TestID: "load-card", Role: core.RoleStatus, Style: panel(16).Merge(core.Style{Padding: core.Symmetric(22, 30), MinWidth: core.Pt(280),
+		core.View{TestID: "load-card", Role: core.RoleStatus, Style: panel(16).Merge(core.Style{Background: gSurface, Padding: core.Symmetric(22, 30), MinWidth: core.Pt(280),
 			MaxWidth: core.Pct(90), AlignItems: core.AlignCenter, Gap: 4, PointerEvents: core.PointerEventsOn}), Children: children},
 	}}
 }
