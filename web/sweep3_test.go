@@ -221,3 +221,32 @@ func TestNewlyDoneToastsAgainOnALaterDay(t *testing.T) {
 		t.Fatalf("day 2: fresh = %d, want 1", len(fresh))
 	}
 }
+
+// A short desktop window that fits the city between the bars keeps it there when the boss banner pushes the middle row down.
+func TestBossBannerOnAShortWindowKeepsTheCityBetweenTheBars(t *testing.T) {
+	const bannerTop = 170
+	for _, h := range []float32{515, 540, 549} {
+		_, y, _, vh := cityViewport(1280, h, false, true, true, true, true, bannerTop)
+		if y != bannerTop || vh != h-bannerTop-220 {
+			t.Errorf("h=%g: city at y=%g height %g, want it between the banner and the bottom bar (y=%d, height %g)", h, y, vh, bannerTop, h-bannerTop-220)
+		}
+	}
+	// A window too short for the bars even without the banner still draws the city full height.
+	if _, y, _, vh := cityViewport(1280, 500, false, true, true, true, true, bannerTop); y != 0 || vh != 500 {
+		t.Errorf("h=500: city at y=%g height %g, want full height", y, vh)
+	}
+}
+
+// Closing the detail card while the repo list is folded moves the focus to the strip that unfolds it, as the site's row is not in the tree.
+func TestClosingTheFocusCardWithTheListFoldedKeepsKeyboardFocus(t *testing.T) {
+	app := webGame(t, fakeSource{snapshot: fixture()}, 1440, 900)
+	openFocus(t, app, "nsgo")
+	app.Press("id:collapse-left")
+	app.WaitUntil(2*time.Second, func() bool { return !app.Exists("id:repo-nsgo") && app.Exists("id:expand-left") })
+	app.Focus("id:close-focus")
+	app.Key("Enter")
+	app.WaitUntil(2*time.Second, func() bool { return !app.Exists("id:focus-card") })
+	if !app.Find("id:expand-left").Focused {
+		t.Fatal("focus dropped when the detail card closed with the repo list folded")
+	}
+}
