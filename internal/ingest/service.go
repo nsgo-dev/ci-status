@@ -1140,11 +1140,14 @@ func buildMetric(run github.RunPayload) model.Metric {
 	return metric
 }
 
-// applyJobTiming starts the run at its first job's start, which leaves out the time the run waited for a runner.
+// applyJobTiming starts the run at its first job's start, which leaves out the time the run waited for a runner. GitHub's run_started_at is the start of the latest attempt, and a re-run of failed jobs keeps the earlier attempt's passing jobs, so only jobs that started at or after it count; otherwise the gap before the re-run would count as build time.
 func applyJobTiming(metric *model.Metric, jobs []model.Job) {
 	var first *time.Time
 	for _, job := range jobs {
-		if job.StartedAt != nil && (first == nil || job.StartedAt.Before(*first)) {
+		if job.StartedAt == nil || (metric.StartedAt != nil && job.StartedAt.Before(*metric.StartedAt)) {
+			continue
+		}
+		if first == nil || job.StartedAt.Before(*first) {
 			first = job.StartedAt
 		}
 	}
