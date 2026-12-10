@@ -69,8 +69,10 @@ type gameUI struct {
 	toastRev   *core.Signal[int]
 	scene      *cityScene
 	seenEvents map[string]int
-	doneQuests map[string]bool
+	doneQuests map[string]string
 	seeded     bool
+	// midTop is where the wide HUD's middle row starts, below the top bar, as last laid out; 0 before the first layout.
+	midTop *core.Signal[float32]
 }
 
 // GameRoot builds the single-screen construction game over the live CI data.
@@ -148,9 +150,10 @@ func newGameUI(cx *core.Scope) *gameUI {
 		rotation:   core.NewSignal(cx, float32(0)),
 		clock:      core.NewSignal(cx, 0),
 		toastRev:   core.NewSignal(cx, 0),
+		midTop:     core.NewSignal(cx, float32(0)),
 		scene:      &cityScene{},
 		seenEvents: map[string]int{},
-		doneQuests: map[string]bool{},
+		doneQuests: map[string]string{},
 	}
 }
 
@@ -208,6 +211,8 @@ type focusKeeper struct {
 	key     string
 	owner   *core.Ref
 	pending string
+	// refs holds each control's latest Ref, for handing the focus to a control that stays in the tree.
+	refs map[string]*core.Ref
 }
 
 // keep makes v the control key: it follows the keyboard focus to and from v and focuses v once it is in the tree when the control it replaces held the focus or a toggle handed the focus to it.
@@ -227,6 +232,10 @@ func (u *gameUI) keepText(key string, text core.Text, style core.Style) core.Nod
 
 func (u *gameUI) keepRef(key string) (*core.Ref, func(), func()) {
 	ref := &core.Ref{}
+	if u.focus.refs == nil {
+		u.focus.refs = map[string]*core.Ref{}
+	}
+	u.focus.refs[key] = ref
 	if u.focus.pending == key || (u.focus.key == key && u.focus.owner != nil) {
 		u.focus.pending = ""
 		u.cx.Post(ref.Focus)
@@ -248,13 +257,20 @@ func (u *gameUI) handFocus(from, to string) {
 	}
 }
 
+// returnFocus moves the keyboard focus from the control from, which is going away, to the control to, which stays in the tree, when from has it.
+func (u *gameUI) returnFocus(from, to string) {
+	if ref := u.focus.refs[to]; u.focus.key == from && ref != nil {
+		u.cx.Post(ref.Focus)
+	}
+}
+
 // absorb turns fresh events and completed quests into toasts. The first
 // snapshot only records what was already there.
 func (u *gameUI) absorb(snapshot Snapshot) {
 	game := snapshot.Observatory.Game
 	fresh, seen := freshEvents(game.Events, u.seenEvents)
 	u.seenEvents = seen
-	done, quests := newlyDone(game.Quests, u.doneQuests)
+	done, quests := newlyDone(game.Quests, u.doneQuests, questDay(snapshot))
 	u.doneQuests = quests
 	if !u.seeded {
 		u.seeded = true
@@ -597,7 +613,9 @@ func gameTitleBlock(ui *gameUI, game Game, width core.Points) core.Node {
 			PointerEvents: core.PointerEventsOn}, Children: []core.Node{
 			checkCircle(13, gGreen),
 			core.Text{Content: "和平时期", Style: core.Style{Color: gGreen, FontSize: 13, FontWeight: core.FontWeightBold, LineHeight: 18}},
-			core.Text{Content: "所有仓库的默认分支都是绿的 · 已持续 " + peaceText(game, ui.now()),
+			core.Text{ContentFunc: func() string {
+				return "所有仓库的默认分支都是绿的 · 已持续 " + peaceText(game, ui.liveNow())
+			},
 				Style: core.Style{Color: gGreen, FontSize: 13, LineHeight: 18}},
 		}})
 	}
@@ -711,8 +729,10 @@ func gameMid(cx *core.Scope, ui *gameUI, width core.Points) core.Node {
 			Then: func(cx *core.Scope) core.Node { return eventPanel(ui, width) },
 			Else: func(cx *core.Scope) core.Node { return live(func() core.Node { return collapsedRight(ui) }) }},
 	}
+	// The city fits itself below the top bar, whose height changes as the boss banner opens and folds.
 	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Direction: core.Row,
-		AlignItems: core.AlignStretch, Gap: 14, PointerEvents: core.PointerEventsNone}, Children: children}
+		AlignItems: core.AlignStretch, Gap: 14, PointerEvents: core.PointerEventsNone},
+		OnLayout: func(b core.Bounds) { ui.midTop.Set(float32(b.Origin.Y)) }, Children: children}
 }
 
 func repoPanel(ui *gameUI, width core.Points) core.Node {
@@ -1024,7 +1044,11 @@ func focusBody(cx *core.Scope, ui *gameUI, repo GameRepo, game Game, width core.
 					core.Text{Content: repoStatusText(status), Style: core.Style{Color: statusColor, FontSize: 12, LineHeight: 16}},
 				}},
 			}},
-			ui.keep("close-focus", core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) { ui.selected.Set("") },
+			ui.keep("close-focus", core.View{TestID: "close-focus", Role: core.RoleButton, Label: "关闭工地详情，回到全景", OnPress: func(core.PressEvent) {
+				// The card goes with the button, so the focus goes back to the site's row.
+				ui.returnFocus("close-focus", "repo-"+repo.ID)
+				ui.selected.Set("")
+			},
 				Style: core.Style{Width: core.Pt(32), Height: core.Pt(32), FlexShrink: core.Shrink(0), BorderWidth: 1, BorderColor: gBorder,
 					CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 				Children: []core.Node{closeIcon(14, gMuted)}}),
@@ -1227,9 +1251,10 @@ func eventRow(event GameEvent, index int, game Game, ui *gameUI) core.Node {
 			eventHeadline(event, color),
 			eventDetail(event),
 		}},
-		core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 2, FlexShrink: core.Shrink(0)}, Children: []core.Node{
+		// A long actor, such as a bot account, gives up its start rather than squeeze the headline away; the time stays.
+		core.View{Style: core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 2, FlexShrink: core.Shrink(0), MaxWidth: core.Pct(45)}, Children: []core.Node{
 			core.Text{ContentFunc: func() string { return rewardText(game, event, ui.liveNow()) }, Style: core.Style{Color: color, FontSize: 13, FontWeight: core.FontWeightBold, FontVariant: core.FontTabularNums, LineHeight: 18}},
-			core.Text{ContentFunc: func() string { return eventAgo(event, ui.liveNow()) }, MaxLines: 1, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 15}},
+			core.Text{ContentFunc: func() string { return eventAgo(event, ui.liveNow()) }, MaxLines: 1, EllipsizeMode: core.EllipsizeHead, Style: core.Style{Color: gMuted, FontSize: 11, LineHeight: 15}},
 		}},
 	}}
 }

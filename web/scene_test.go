@@ -35,7 +35,7 @@ func TestCityViewport(t *testing.T) {
 		{"embedded", 760, 420, true, true, 0, 0, 760, 356},
 	}
 	for _, c := range cases {
-		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud, true, true, true)
+		x, y, vw, vh := cityViewport(c.w, c.h, c.embedded, c.hud, true, true, true, 0)
 		if x != c.x || y != c.y || vw != c.vw || vh != c.vh {
 			t.Fatalf("%s: got (%g,%g,%g,%g), want (%g,%g,%g,%g)", c.name, x, y, vw, vh, c.x, c.y, c.vw, c.vh)
 		}

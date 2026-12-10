@@ -96,9 +96,11 @@ func cityCanvas(ui *gameUI, embedded bool) core.Node {
 			Width: core.Pct(100), Height: core.Pct(100)},
 		Draw: func(d *core.Drawing, size core.Size) {
 			game := gameData(ui)
+			// The live clock redraws the tags' progress and the boss's hit points every second, also under reduced motion, where the animation clock stands still.
+			now := ui.liveNow()
 			effects := scene.effectsSnapshot()
 			hits := drawCity(d, size, game, ui.selected.Get(), ui.anim.Get(), ui.Reduce(), ui.rotation.Get(),
-				bossScaleFor(scene, game, ui.anim.Get(), ui.Reduce()), effects, embedded, ui.hud.Get(), ui.bottom.Get(), ui.left.Get(), ui.right.Get(), ui.now())
+				bossScaleFor(scene, game, ui.anim.Get(), ui.Reduce()), effects, embedded, ui.hud.Get(), ui.bottom.Get(), ui.left.Get(), ui.right.Get(), ui.midTop.Get(), now)
 			scene.mu.Lock()
 			scene.hits = hits
 			scene.mu.Unlock()
@@ -149,7 +151,7 @@ func (p iso) point(x, y, z float32) (float32, float32) {
 const foldedPanel = 46
 
 // cityViewport returns the rectangle the site is fitted into, between the side panels as they are, open or folded.
-func cityViewport(w, h float32, embedded, hud, bottom, left, right bool) (x, y, vw, vh float32) {
+func cityViewport(w, h float32, embedded, hud, bottom, left, right bool, top float32) (x, y, vw, vh float32) {
 	if embedded {
 		return 0, 0, w, h - 64
 	}
@@ -168,12 +170,15 @@ func cityViewport(w, h float32, embedded, hud, bottom, left, right bool) (x, y, 
 		sideR = foldedPanel
 	}
 	x, vw = 20+sideL+14, w-40-sideL-sideR-28
-	// The top bar ends at 135; the bottom bar with its gap and padding takes 220, or 66 when folded.
+	// The middle row starts below the top bar at top, as laid out: 135, or lower while the boss banner is open; before the first layout it is taken as 135. The bottom bar with its gap and padding takes 220, or 66 when folded.
+	if top <= 0 {
+		top = 135
+	}
 	reserve := float32(220)
 	if !bottom {
 		reserve = 66
 	}
-	y, vh = 135, h-135-reserve
+	y, vh = top, h-top-reserve
 	// A window too short for both bars still shows the city, at full height behind them.
 	if vh < 160 {
 		y, vh = 0, h
@@ -189,7 +194,7 @@ func sceneSeconds(anim int) float32 {
 	return float32(anim%sceneWrap) / sceneFPS
 }
 
-func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud, bottom, left, right bool, now time.Time) []cityHit {
+func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim int, reduced bool, rotation float32, bossScale float32, effects []cityEffect, embedded, hud, bottom, left, right bool, top float32, now time.Time) []cityHit {
 	w, h := float32(size.Width), float32(size.Height)
 	if w <= 0 || h <= 0 {
 		return nil
@@ -197,7 +202,7 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	d.SetFillColor(gBg)
 	d.FillRect(0, 0, w, h)
 
-	vx, vy, vw, vh := cityViewport(w, h, embedded, hud, bottom, left, right)
+	vx, vy, vw, vh := cityViewport(w, h, embedded, hud, bottom, left, right, top)
 	if vw <= 80 || vh <= 80 {
 		return nil
 	}
@@ -232,6 +237,11 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 			p.ox, p.oy = tx-sx, ty-sy
 			// The site's tag is the highest thing drawn for it, 41 points above its anchor; it stays inside the clip, even where that leaves less room above the detail card.
 			_, tagY := p.point(bx, siteHeight(repo.Level)+1.92, bz)
+			// A boss on the site carries its tag round its 2.4-unit orbit, at most 0.27 + 2.2 × 1.15 up at full size, and is highest on screen at the back of the orbit, 2.4 units deeper.
+			if game.Boss != nil && matchesBoss(game.Boss, repo) {
+				_, bossY := p.point(bx, 0.27+2.2*1.15, bz)
+				tagY = min(tagY, bossY-2.4*isoE*p.s)
+			}
 			if top := tagY - 41 - 4; top < vy {
 				p.oy += vy - top
 			}
@@ -294,6 +304,14 @@ func drawCity(d *core.Drawing, size core.Size, game Game, selected string, anim 
 	}
 	drawEffects(d, p, effects, anim)
 	drawVignette(d, w, h)
+	// The overview fits the ground and the buildings, not the tags 41 points above them, so a tall back site's tag stops at the top of the viewport instead of going under the top bar.
+	if !focusMode {
+		for i := range tags {
+			if top := float32(tags[i].x.Y) - 41 - 4; top < vy {
+				tags[i].x.Y += core.Points(vy - top)
+			}
+		}
+	}
 	sort.SliceStable(tags, func(i, j int) bool { return tags[i].x.Y < tags[j].x.Y })
 	for _, tag := range tags {
 		drawTag(d, p, tag)
