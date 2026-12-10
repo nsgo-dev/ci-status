@@ -80,12 +80,16 @@ func TestRenamedWorkflowUsesItsLatestName(t *testing.T) {
 	for _, order := range [][]model.MetricRow{rows, {rows[2], rows[0], rows[1]}} {
 		result := obsBuild(7, order, nil)
 		flows := result.Anatomy["flows"]
-		if len(flows) != 1 || flows[0].Name != "CI" || flows[0].ID != "flow:nsgo-dev/nsgo/CI" {
-			t.Errorf("flows = %+v, want the workflow under its latest name", flows)
+		if len(flows) != 1 || flows[0].Name != "CI" || flows[0].ID != "flow:nsgo-dev/nsgo/42" {
+			t.Errorf("flows = %+v, want the workflow under its latest name and its workflow id", flows)
 		}
 		if lanes := result.Pulse.Lanes; len(lanes) != 1 || lanes[0].Name != "CI" {
 			t.Errorf("lanes = %+v, want the latest name", lanes)
 		}
+	}
+	// Before the first run under the new name the entry keeps the same ID, so clients keyed on it follow the rename.
+	if flows := obsBuild(7, rows[:2], nil).Anatomy["flows"]; len(flows) != 1 || flows[0].ID != "flow:nsgo-dev/nsgo/42" {
+		t.Errorf("flows before the rename = %+v, want the same ID", flows)
 	}
 }
 

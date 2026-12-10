@@ -110,11 +110,11 @@ func TestFindingsAreDeterministic(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		result := obsBuild(7, rows, nil)
 		never := findingWithTitle(result.Findings, "从未成功")
-		if never == nil || never.Target != "flow:nsgo-dev/nsgo/Alpha" {
+		if never == nil || never.Target != "flow:nsgo-dev/nsgo/1" || !strings.HasPrefix(never.Title, "nsgo · Alpha ") {
 			t.Fatalf("never-succeeded finding = %+v", never)
 		}
 		cancelled := findingWithTitle(result.Findings, "取消比例")
-		if cancelled == nil || cancelled.Target != "flow:nsgo-dev/tool/Gamma" {
+		if cancelled == nil || cancelled.Target != "flow:nsgo-dev/tool/3" || !strings.HasPrefix(cancelled.Title, "tool · Gamma ") {
 			t.Fatalf("cancellation finding = %+v", cancelled)
 		}
 		peak := findingWithTitle(result.Findings, "峰值并发")
@@ -152,7 +152,7 @@ func TestDuplicateWorkflowNamesStayDistinct(t *testing.T) {
 	if len(regressions) != 1 {
 		t.Fatalf("regressions = %+v, want one", regressions)
 	}
-	if regressions[0].Target != "flow:nsgo-dev/nsgo/CI#2" {
+	if regressions[0].Target != "flow:nsgo-dev/nsgo/2" {
 		t.Errorf("regression target = %q, want workflow 2", regressions[0].Target)
 	}
 }

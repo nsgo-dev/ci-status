@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -236,17 +237,8 @@ func buildObservatory(now time.Time, days int, org string, projects []model.Proj
 		repos = append(repos, entryFromAgg(agg, days, totalHours, totalRuns))
 	}
 	flows := make([]observatoryEntry, 0, len(flowAggs))
-	idCount := map[string]int{}
 	for _, agg := range flowAggs {
-		entry := entryFromAgg(agg, days, totalHours, totalRuns)
-		idCount[entry.ID]++
-		flows = append(flows, entry)
-	}
-	// Workflows sharing a name inside one repository get the workflow ID appended so entry IDs stay unique.
-	for i := range flows {
-		if idCount[flows[i].ID] > 1 {
-			flows[i].ID += fmt.Sprintf("#%d", flows[i].agg.workflowID)
-		}
+		flows = append(flows, entryFromAgg(agg, days, totalHours, totalRuns))
 	}
 	sortEntries(repos)
 	sortEntries(flows)
@@ -373,7 +365,8 @@ func entryFromAgg(agg *aggregation, days int, totalHours float64, totalRuns int)
 	if totalRuns > 0 {
 		shareRuns = float64(agg.runs) / float64(totalRuns) * 100
 	}
-	kind, id, name := "flow", "flow:"+agg.fullName+"/"+agg.workflow, agg.workflow
+	// A workflow's ID is built from GitHub's workflow id, so it stays the same when the workflow is renamed and differs between workflows sharing a name.
+	kind, id, name := "flow", "flow:"+agg.fullName+"/"+strconv.FormatInt(agg.workflowID, 10), agg.workflow
 	if agg.workflow == "" {
 		kind, id, name = "repo", "repo:"+agg.fullName, agg.project
 	}
@@ -662,7 +655,7 @@ func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 		if agg.success == 0 && agg.failure > 0 && agg.runs >= 3 {
 			findings = append(findings, observatoryFinding{
 				Severity: "crit",
-				Title:    fmt.Sprintf("%s 在窗口内从未成功", agg.workflow),
+				Title:    fmt.Sprintf("%s 在窗口内从未成功", flowLabel(flow)),
 				Body: fmt.Sprintf("%s：%d 次失败、%d 次取消、0 次成功。",
 					agg.project, agg.failure, agg.cancelled),
 				Evidence: fmt.Sprintf("0 / %d", agg.failure), EvidenceCaption: "成功 / 失败",
@@ -766,7 +759,7 @@ func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 		if agg.runs >= 10 && float64(agg.cancelled)/float64(agg.runs) >= 0.4 {
 			findings = append(findings, observatoryFinding{
 				Severity:        "low",
-				Title:           fmt.Sprintf("%s 的取消比例较高", agg.workflow),
+				Title:           fmt.Sprintf("%s 的取消比例较高", flowLabel(flow)),
 				Body:            fmt.Sprintf("%d 次运行中 %d 次被取消；检查并发组与重复触发。", agg.runs, agg.cancelled),
 				Evidence:        fmt.Sprintf("%.0f%%", float64(agg.cancelled)/float64(agg.runs)*100),
 				EvidenceCaption: "取消占比",
