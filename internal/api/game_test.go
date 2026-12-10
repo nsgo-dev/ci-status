@@ -370,6 +370,39 @@ func TestGamePullRequestsFromMainDoNotTouchTheBoss(t *testing.T) {
 	}
 }
 
+func TestGameLateFailureOfAnOlderCommitRaisesNoBoss(t *testing.T) {
+	at := func(hour, minute int) time.Time { return time.Date(2026, 12, 8, hour, minute, 0, 0, gameJST) }
+	olderFail := gameTestDone(gameTestRun(1, 10, "Test", "main", "failure", 0, at(11, 0)), at(11, 30))
+	newerPass := gameTestDone(gameTestRun(2, 10, "Test", "main", "success", 0, at(11, 5)), at(11, 7))
+	next := gameTestDone(gameTestRun(3, 10, "Test", "main", "success", 0, at(11, 40)), at(11, 45))
+
+	ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{olderFail, newerPass, next})
+	if ledger.boss != nil || ledger.kills != 0 {
+		t.Errorf("boss = %+v, kills = %d; an older commit's late failure raised a boss over a newer green run", ledger.boss, ledger.kills)
+	}
+	if fact := ledger.facts[gameRunKey{project: 1, run: 3}]; fact.fix || fact.bossKill {
+		t.Errorf("next success fact = %+v, want no fix and no kill for an already fixed failure", fact)
+	}
+	if fact := ledger.facts[gameRunKey{project: 1, run: 1}]; fact.brokenCombo != 1 {
+		t.Errorf("late failure fact = %+v, want it still to break the combo", fact)
+	}
+
+	// Re-running the old commit's failed run after a newer run went green, and failing again, raises no boss either.
+	firstFail := at(11, 2)
+	rerun := olderFail
+	rerun.PriorConclusion, rerun.PriorCompletedAt = "failure", &firstFail
+	ledger = playGame(gameTestNow, gameTestProjects(), []model.MetricRow{rerun, newerPass})
+	if ledger.boss != nil {
+		t.Errorf("boss = %+v; a failed re-run of an older commit raised a boss over a newer green run", ledger.boss)
+	}
+
+	// A failure of the newer commit itself is still a boss.
+	newerFail := gameTestDone(gameTestRun(4, 10, "Test", "main", "failure", 0, at(11, 50)), at(11, 55))
+	if ledger := playGame(gameTestNow, gameTestProjects(), []model.MetricRow{olderFail, newerPass, newerFail}); ledger.boss == nil {
+		t.Error("boss = nil, want a newer commit's failure to raise one")
+	}
+}
+
 func TestGameOlderCommitCannotEndANewerBoss(t *testing.T) {
 	at := func(hour, minute int) time.Time { return time.Date(2026, 12, 8, hour, minute, 0, 0, gameJST) }
 	older := gameTestDone(gameTestRun(1, 10, "Test", "main", "success", 0, at(11, 0)), at(11, 30))

@@ -105,15 +105,16 @@ func TestGameReplaysInCompletionOrder(t *testing.T) {
 	second.CompletedAt = &okAt
 	rows := []model.MetricRow{first, second}
 
+	// Run 2 succeeds before run 1 fails, so it earns no fix or kill; run 2 is the newer commit, so its success has already fixed run 1's late failure and no boss is raised.
 	ledger := playGame(gameTestNow, gameProjectMap(projects), rows)
-	if ledger.boss == nil || ledger.kills != 0 || !ledger.lastKill.IsZero() {
+	if ledger.boss != nil || ledger.kills != 0 || !ledger.lastKill.IsZero() {
 		t.Errorf("boss = %+v, kills = %d, lastKill = %v", ledger.boss, ledger.kills, ledger.lastKill)
 	}
 	if fact := ledger.facts[gameRunKey{project: 1, run: 2}]; fact.fix || fact.bossKill {
 		t.Errorf("earlier success got fix or kill credit: %+v", fact)
 	}
-	if got := ledger.repoStatus(1, 0); got != "failure" {
-		t.Errorf("repo status = %q, want failure", got)
+	if got := ledger.repoStatus(1, 0); got != "success" {
+		t.Errorf("repo status = %q, want success from the newer commit", got)
 	}
 	if rows[0].RunID != 1 {
 		t.Error("playGame reordered the caller's rows")
