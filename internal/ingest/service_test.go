@@ -83,6 +83,8 @@ type fakeGitHub struct {
 	// reposByName answers GetRepo for these owner/repo names instead of repoInfo; repoErrs fails it.
 	reposByName map[string]github.RepoInfo
 	repoErrs    map[string]error
+	// reposByID answers GetRepoByID; an id missing from it answers 404.
+	reposByID map[int64]github.RepoInfo
 
 	mu               sync.Mutex
 	repoCalls        int
@@ -151,6 +153,20 @@ func (f *fakeGitHub) GetRepo(ctx context.Context, owner, repo string) (*github.R
 	info := f.repoInfo
 	if named, ok := f.reposByName[owner+"/"+repo]; ok {
 		info = named
+	}
+	if info.DefaultBranch == "" {
+		info.DefaultBranch = "main"
+	}
+	return &info, nil
+}
+
+func (f *fakeGitHub) GetRepoByID(_ context.Context, id int64) (*github.RepoInfo, error) {
+	f.mu.Lock()
+	f.repoCalls++
+	f.mu.Unlock()
+	info, ok := f.reposByID[id]
+	if !ok {
+		return nil, &github.APIError{Status: 404, Message: "Not Found"}
 	}
 	if info.DefaultBranch == "" {
 		info.DefaultBranch = "main"
@@ -2586,6 +2602,54 @@ func TestCatchUpMovesForwardOnATightPageBudget(t *testing.T) {
 			}
 			if missing := st.missingRuns(project.ID, 1, top); missing != 0 {
 				t.Errorf("runs missing after the catch-up = %d, want 0", missing)
+			}
+		})
+	}
+}
+
+func TestProjectMovedAsideIsFoundByItsRepositoryID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		byID   map[int64]github.RepoInfo
+		status string
+	}{
+		{name: "renamed", byID: map[int64]github.RepoInfo{100: {ID: 100, FullName: "someuser/x-legacy", Visibility: "public"}}, status: "done"},
+		{name: "gone", status: "removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{
+				repoInfo:  github.RepoInfo{ID: 200, FullName: "someuser/x", Visibility: "public"},
+				reposByID: tc.byID,
+				workflows: []github.Workflow{testWorkflow},
+				pages:     map[int64][][]github.RunPayload{42: {pageRuns(1100, 10)}},
+			}
+			svc, st, _ := newService(t, gh)
+			ctx := context.Background()
+			orgID, _ := st.UpsertOrg(ctx, "someuser")
+			old, err := st.UpsertProject(ctx, orgID, 100, "someuser/x", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old = freshProject(t, st, old, testWorkflow)
+			if _, err := st.UpsertRun(ctx, old.ID, []byte(`{"id":9}`), nil, model.Metric{RunID: 9, WorkflowID: 42, Status: "completed", CreatedAt: baseTime}); err != nil {
+				t.Fatalf("UpsertRun: %v", err)
+			}
+			// `sync -project someuser/x` for the new repository that took the name moves the old project aside.
+			if _, err := st.UpsertProject(ctx, orgID, 200, "someuser/x", false); err != nil {
+				t.Fatal(err)
+			}
+			moved := st.projectByName(t, fmt.Sprintf("someuser/x#%d", old.ID))
+
+			result, err := svc.SyncProject(ctx, moved, 3)
+			if err != nil || result.Status != tc.status {
+				t.Fatalf("sync = %+v, %v; want %s", result, err, tc.status)
+			}
+			if tc.status != "done" {
+				return
+			}
+			renamed := st.projectByName(t, "someuser/x-legacy")
+			if renamed.ID != old.ID || st.missingRuns(old.ID, 9, 9) != 0 {
+				t.Errorf("renamed project = %+v, want project %d with its stored run", renamed, old.ID)
 			}
 		})
 	}

@@ -114,6 +114,7 @@ func (p *JobsPage) RawJSON() ([]byte, error) {
 type Client interface {
 	ListOrgRepos(ctx context.Context, org string) ([]Repo, error)
 	GetRepo(ctx context.Context, owner, repo string) (*RepoInfo, error)
+	GetRepoByID(ctx context.Context, id int64) (*RepoInfo, error)
 	ListWorkflows(ctx context.Context, owner, repo string) ([]Workflow, error)
 	ListWorkflowRuns(ctx context.Context, owner, repo string, workflowID int64, opts ListRunsOptions) (*RunsPage, error)
 	ListJobs(ctx context.Context, owner, repo string, runID int64) (*JobsPage, error)
