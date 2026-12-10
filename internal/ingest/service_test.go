@@ -1014,15 +1014,25 @@ func (m *memStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow,
 	return rows, nil
 }
 
-func (m *memStore) ListLatestCompletedRuns(_ context.Context, limit int) ([]model.RunRow, error) {
-	var rows []model.RunRow
-	for _, row := range m.runRows() {
-		if row.Status == "completed" {
-			rows = append(rows, row)
+func (m *memStore) ListLatestCompletedRuns(_ context.Context, org string, limit, perProject int) ([]model.RunRow, error) {
+	m.mu.Lock()
+	inOrg := map[int64]bool{}
+	for id, project := range m.projects {
+		if strings.EqualFold(m.orgLogins[project.OrgID], org) {
+			inOrg[id] = true
 		}
 	}
-	if limit > 0 && len(rows) > limit {
-		rows = rows[:limit]
+	m.mu.Unlock()
+	var rows []model.RunRow
+	perProjectSeen := map[int64]int{}
+	for _, row := range m.runRows() {
+		if row.Status != "completed" || !inOrg[row.ProjectID] {
+			continue
+		}
+		perProjectSeen[row.ProjectID]++
+		if len(rows) < limit || perProjectSeen[row.ProjectID] <= perProject {
+			rows = append(rows, row)
+		}
 	}
 	return rows, nil
 }

@@ -910,9 +910,43 @@ func TestLatestCompletedRunsFollowCompletionTime(t *testing.T) {
 	running.Status, running.CompletedAt = "in_progress", nil
 	upsertTestRun(t, st, project.ID, running)
 
-	runs, err := st.ListLatestCompletedRuns(ctx, 2)
+	runs, err := st.ListLatestCompletedRuns(ctx, "nsgo-dev", 2, 0)
 	if err != nil || len(runs) != 2 || runs[0].RunID != 3 || runs[1].RunID != 2 {
 		t.Errorf("runs = %+v, %v; want runs 3 and 2 by completion time", runs, err)
+	}
+}
+
+func TestLatestCompletedRunsScopeToTheOrgBeforeTheLimit(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	busy := testProject(t, st, "nsgo-dev/busy")
+	quiet := testProject(t, st, "nsgo-dev/quiet")
+	otherOrg, _ := st.UpsertOrg(ctx, "other")
+	other, err := st.UpsertProject(ctx, otherOrg, 0, "other/repo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []model.Project{busy, quiet, other} {
+		_ = st.UpsertWorkflow(ctx, project.ID, 42, "CI", "ci.yml", true)
+	}
+	now := time.Now().Truncate(time.Second)
+	upsertTestRun(t, st, quiet.ID, completedRun(1, 42, "success", now.Add(-72*time.Hour)))
+	upsertTestRun(t, st, quiet.ID, completedRun(2, 42, "failure", now.Add(-71*time.Hour)))
+	for i := int64(0); i < 3; i++ {
+		upsertTestRun(t, st, busy.ID, completedRun(10+i, 42, "success", now.Add(-time.Duration(10-i)*time.Hour)))
+		upsertTestRun(t, st, other.ID, completedRun(20+i, 42, "success", now.Add(-time.Duration(3-i)*time.Minute)))
+	}
+
+	runs, err := st.ListLatestCompletedRuns(ctx, "NSGO-DEV", 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, run := range runs {
+		got = append(got, run.RunID)
+	}
+	if fmt.Sprint(got) != "[12 11 2]" {
+		t.Errorf("runs = %v, want the org's two latest (12 11) and the quiet project's latest (2), with no other org's runs", got)
 	}
 }
 
@@ -930,7 +964,7 @@ func TestMigrationBackfillsRunAttempts(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE ci_metrics SET run_attempt = 0`); err != nil {
 		t.Fatalf("reset attempts: %v", err)
 	}
-	if _, err := st.pool.Exec(ctx, `DROP INDEX ci_metrics_completed_idx;
+	if _, err := st.pool.Exec(ctx, `DROP INDEX ci_metrics_completed_idx; DROP INDEX ci_metrics_project_completed_idx;
 		ALTER TABLE ci_metrics DROP COLUMN run_attempt, DROP COLUMN prior_conclusion, DROP COLUMN prior_completed_at;
 		DELETE FROM schema_migrations WHERE version = '0008_run_attempts.sql'`); err != nil {
 		t.Fatalf("forget migration: %v", err)
@@ -983,7 +1017,10 @@ func TestRunListingsCarryTheAttempt(t *testing.T) {
 	run.Status, run.Conclusion, run.CompletedAt, run.DurationSec = "completed", "failure", &end, 60
 	upsertTestRun(t, st, project.ID, run)
 	for name, list := range map[string]func(context.Context, int) ([]model.RunRow, error){
-		"recent": st.ListRecentRuns, "latest": st.ListLatestCompletedRuns,
+		"recent": st.ListRecentRuns,
+		"latest": func(ctx context.Context, limit int) ([]model.RunRow, error) {
+			return st.ListLatestCompletedRuns(ctx, "nsgo-dev", limit, 0)
+		},
 	} {
 		runs, err := list(ctx, 5)
 		if err != nil || len(runs) != 1 || runs[0].RunAttempt != 2 {

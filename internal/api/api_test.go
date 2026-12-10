@@ -128,12 +128,18 @@ func (f *fakeStore) ListRecentRuns(_ context.Context, limit int) ([]model.RunRow
 	return all, nil
 }
 
-// ListLatestCompletedRuns orders completed runs by completion time, newest first, as the store does.
-func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, limit int) ([]model.RunRow, error) {
+// ListLatestCompletedRuns orders the org's completed runs by completion time, newest first, and keeps the limit newest plus the perProject newest of each project, as the store does.
+func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, org string, limit, perProject int) ([]model.RunRow, error) {
+	inOrg := map[int64]bool{}
+	for _, project := range f.projects {
+		if strings.EqualFold(project.OrgLogin, org) {
+			inOrg[project.ID] = true
+		}
+	}
 	var all []model.RunRow
 	for _, runs := range f.runs {
 		for _, run := range runs {
-			if run.Status == "completed" {
+			if run.Status == "completed" && inOrg[run.ProjectID] {
 				all = append(all, run)
 			}
 		}
@@ -145,10 +151,15 @@ func (f *fakeStore) ListLatestCompletedRuns(_ context.Context, limit int) ([]mod
 		return run.CreatedAt.Add(time.Duration(run.DurationSec) * time.Second)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return completed(all[i]).After(completed(all[j])) })
-	if len(all) > limit {
-		all = all[:limit]
+	kept := make([]model.RunRow, 0, len(all))
+	perProjectSeen := map[int64]int{}
+	for i, run := range all {
+		perProjectSeen[run.ProjectID]++
+		if i < limit || perProjectSeen[run.ProjectID] <= perProject {
+			kept = append(kept, run)
+		}
 	}
-	return all, nil
+	return kept, nil
 }
 
 func (f *fakeStore) ListSyncs(_ context.Context, limit int) ([]model.SyncRun, error) {

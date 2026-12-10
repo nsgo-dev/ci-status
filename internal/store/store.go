@@ -1025,12 +1025,30 @@ func (s *Store) ListRecentRuns(ctx context.Context, limit int) ([]model.RunRow, 
 	 LIMIT $1`, limit)
 }
 
-// ListLatestCompletedRuns returns the most recently completed runs across all projects, so a re-run of an old run that finished just now is among them.
-func (s *Store) ListLatestCompletedRuns(ctx context.Context, limit int) ([]model.RunRow, error) {
+// ListLatestCompletedRuns returns, newest completion first, the limit most recently completed runs of the projects of org (its login matched in any letter case) together with the perProject latest of each of those projects, so a re-run of an old run that finished just now is among them, another org's runs never take the place of this one's, and a quiet project still has its own latest runs. The ids are collected first, as an array, so both limits walk their indexes and the rows are then read by primary key instead of a scan of every run.
+func (s *Store) ListLatestCompletedRuns(ctx context.Context, org string, limit, perProject int) ([]model.RunRow, error) {
 	return s.queryRunRows(ctx, runRowsSQL+`
-	 WHERE m.status = 'completed'
-	 ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC
-	 LIMIT $1`, limit)
+	 WHERE m.id = ANY (ARRAY(
+	       (SELECT m.id FROM ci_metrics m
+	        JOIN projects p ON p.id = m.project_id
+	        JOIN orgs o ON o.id = p.org_id
+	        JOIN project_workflows w ON w.project_id = m.project_id
+	             AND w.workflow_id = m.workflow_id AND w.selected
+	        WHERE m.status = 'completed' AND lower(o.login) = lower($1)
+	        ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC
+	        LIMIT $2)
+	       UNION
+	       (SELECT latest.id FROM projects p
+	        JOIN orgs o ON o.id = p.org_id
+	        CROSS JOIN LATERAL (
+	              SELECT m.id FROM ci_metrics m
+	              JOIN project_workflows w ON w.project_id = m.project_id
+	                   AND w.workflow_id = m.workflow_id AND w.selected
+	              WHERE m.project_id = p.id AND m.status = 'completed'
+	              ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC
+	              LIMIT $3) latest
+	        WHERE lower(o.login) = lower($1))))
+	 ORDER BY m.run_completed_at DESC NULLS LAST, m.run_id DESC`, org, limit, perProject)
 }
 
 // ListActiveRuns returns runs that have not completed, created or (re-)started since the given time, so a re-run of an older run counts.

@@ -40,6 +40,15 @@ func (f *fakeGitHub) GetRepo(_ context.Context, owner, repo string) (*github.Rep
 	return &info, nil
 }
 
+func (f *fakeGitHub) GetRepoByID(_ context.Context, id int64) (*github.RepoInfo, error) {
+	for _, info := range f.info {
+		if info.ID == id {
+			return &info, nil
+		}
+	}
+	return nil, &github.APIError{Status: 404, Message: "Not Found"}
+}
+
 func (f *fakeGitHub) ListWorkflows(context.Context, string, string) ([]github.Workflow, error) {
 	return nil, errors.New("not served")
 }
