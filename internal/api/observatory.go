@@ -104,16 +104,15 @@ type aggregation struct {
 	project    string
 	workflowID int64
 	workflow   string
-	runs       int
-	seconds    int64
-	success    int
-	failure    int
-	cancelled  int
-	other      int
+	// namedAt is the creation time of the run the workflow name was taken from; the newest run names a renamed workflow.
+	namedAt   time.Time
+	runs      int
+	seconds   int64
+	success   int
+	failure   int
+	cancelled int
+	other     int
 }
-
-// pulseLookback is how long before the 24h pulse window a run may have been created and still overlap it.
-const pulseLookback = 24 * time.Hour
 
 // maxLaneRuns caps the runs drawn per pulse lane.
 const maxLaneRuns = 60
@@ -121,16 +120,14 @@ const maxLaneRuns = 60
 // minPeakFinding is the smallest peak concurrency worth a peak-to-average finding.
 const minPeakFinding = 3
 
+// minShareOverEven is how many times its even share of the time a group of workflows must hold before a concentration finding fires.
+const minShareOverEven = 1.5
+
 func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 	days := queryInt(r, "days", 7, 1, 30)
 	now := s.now()
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
-	// The pulse also needs runs created before a short window that still overlap its 24 hours.
-	rowsSince := since
-	if early := now.Add(-24*time.Hour - pulseLookback); early.Before(rowsSince) {
-		rowsSince = early
-	}
-	rows, err := s.st.ListMetricRows(r.Context(), nil, rowsSince)
+	rows, err := s.st.ListMetricRows(r.Context(), nil, since)
 	if err != nil {
 		s.serverError(w, "observatory metric rows", err)
 		return
@@ -164,12 +161,13 @@ func (s *Server) handleObservatory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
-// buildObservatory aggregates rows created inside the window; rows created earlier only feed the 24h pulse and peak.
+// buildObservatory aggregates rows created inside the window; the 24h pulse and peak come from all rows, since a re-run keeps its run's creation time but runs again now. Only the projects of the observatory's org count.
 func buildObservatory(now time.Time, days int, org string, projects []model.Project, rows []model.MetricRow,
 	jobs []model.JobPlatformRow, recent []model.RunRow, all []model.MetricRow,
 	activeRuns []model.RunRow) observatory {
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
 	org = observatoryOrg(org, projects)
+	projects, rows, jobs, recent, all, activeRuns = scopeToOrg(org, projects, rows, jobs, recent, all, activeRuns)
 	windowRows := make([]model.MetricRow, 0, len(rows))
 	for _, row := range rows {
 		if !row.CreatedAt.Before(since) {
@@ -202,8 +200,11 @@ func buildObservatory(now time.Time, days int, org string, projects []model.Proj
 		flow := flowAggs[flowKey]
 		if flow == nil {
 			flow = &aggregation{projectID: row.ProjectID, fullName: fullName, project: short,
-				workflowID: row.WorkflowID, workflow: row.Workflow}
+				workflowID: row.WorkflowID, workflow: row.Workflow, namedAt: row.CreatedAt}
 			flowAggs[flowKey] = flow
+		}
+		if row.CreatedAt.After(flow.namedAt) {
+			flow.workflow, flow.namedAt = row.Workflow, row.CreatedAt
 		}
 		for _, agg := range []*aggregation{repo, flow} {
 			agg.runs++
@@ -225,8 +226,9 @@ func buildObservatory(now time.Time, days int, org string, projects []model.Proj
 
 	totalHours := float64(totalSeconds) / 3600
 	hoursPerDay := totalHours / float64(days)
-	pulse, average24 := buildPulse(rows, flowAggs, now, days)
-	peak24 := peakConcurrency(rows, now.Add(-24*time.Hour), now)
+	pulseRows := runningRows(all, projects)
+	pulse, average24 := buildPulse(pulseRows, flowAggs, now, days)
+	peak24 := peakConcurrency(pulseRows, now.Add(-24*time.Hour), now)
 
 	repos := make([]observatoryEntry, 0, len(repoAggs))
 	for _, agg := range repoAggs {
@@ -286,6 +288,68 @@ func observatoryOrg(org string, projects []model.Project) string {
 		return projects[0].OrgLogin
 	}
 	return org
+}
+
+// scopeToOrg keeps the projects of org, compared in any letter case, and the rows, jobs and runs of those projects.
+func scopeToOrg(org string, projects []model.Project, rows []model.MetricRow, jobs []model.JobPlatformRow,
+	recent []model.RunRow, all []model.MetricRow, activeRuns []model.RunRow) ([]model.Project, []model.MetricRow,
+	[]model.JobPlatformRow, []model.RunRow, []model.MetricRow, []model.RunRow) {
+	keep := map[int64]bool{}
+	scoped := make([]model.Project, 0, len(projects))
+	for _, project := range projects {
+		if strings.EqualFold(project.OrgLogin, org) {
+			keep[project.ID] = true
+			scoped = append(scoped, project)
+		}
+	}
+	metricRows := func(in []model.MetricRow) []model.MetricRow {
+		out := make([]model.MetricRow, 0, len(in))
+		for _, row := range in {
+			if keep[row.ProjectID] {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+	runRows := func(in []model.RunRow) []model.RunRow {
+		out := make([]model.RunRow, 0, len(in))
+		for _, run := range in {
+			if keep[run.ProjectID] {
+				out = append(out, run)
+			}
+		}
+		return out
+	}
+	scopedJobs := make([]model.JobPlatformRow, 0, len(jobs))
+	for _, job := range jobs {
+		if keep[job.ProjectID] {
+			scopedJobs = append(scopedJobs, job)
+		}
+	}
+	return scoped, metricRows(rows), scopedJobs, runRows(recent), metricRows(all), runRows(activeRuns)
+}
+
+// runningRows drops the unfinished rows of archived and disabled projects: those projects are no longer synced, so their rows never finish.
+func runningRows(rows []model.MetricRow, projects []model.Project) []model.MetricRow {
+	stale := map[int64]bool{}
+	for _, project := range projects {
+		if project.Archived || !project.Enabled {
+			stale[project.ID] = true
+		}
+	}
+	out := make([]model.MetricRow, 0, len(rows))
+	for _, row := range rows {
+		if row.Status != "completed" && stale[row.ProjectID] {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// flowLabel names a workflow together with its repository, since workflow names repeat across repositories.
+func flowLabel(flow observatoryEntry) string {
+	return flow.Project + " · " + flow.Name
 }
 
 func entryFromAgg(agg *aggregation, days int, totalHours float64, totalRuns int) observatoryEntry {
@@ -579,11 +643,12 @@ func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 	if totalSeconds > 0 && len(flows) > 0 {
 		topShare = flows[0].HoursPerDay / (float64(totalSeconds) / 3600 / float64(days)) * 100
 	}
-	if len(flows) > 0 && topShare >= 20 {
+	// The largest of n workflows always holds at least 1/n of the time, so the share must stand out from an even split.
+	if len(flows) > 0 && topShare >= 20 && topShare >= minShareOverEven*100/float64(len(flows)) {
 		flow := flows[0]
 		findings = append(findings, observatoryFinding{
 			Severity: "high",
-			Title:    fmt.Sprintf("%s 一项占全组织约 %.0f%% 的时长", flow.Name, topShare),
+			Title:    fmt.Sprintf("%s 一项占全组织约 %.0f%% 的时长", flowLabel(flow), topShare),
 			Body: fmt.Sprintf("每天约 %.0f 次、%.1f 小时。它的触发策略决定总账。",
 				flow.RunsPerDay, flow.HoursPerDay),
 			Evidence: fmt.Sprintf("%.1f h", flow.HoursPerDay), EvidenceCaption: "/ 天",
@@ -606,13 +671,13 @@ func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 		}
 	}
 
-	// With three or fewer workflows the top three are everything, so concentration says nothing.
+	// The top three of n workflows always hold at least 3/n of the time, so with few workflows concentration says nothing unless it stands out from an even split.
 	if len(flows) > 3 {
 		sum := flows[0].HoursPerDay + flows[1].HoursPerDay + flows[2].HoursPerDay
 		total := float64(totalSeconds) / 3600 / float64(days)
 		if total > 0 {
 			share := sum / total * 100
-			if share >= 60 {
+			if share >= 60 && share >= minShareOverEven*300/float64(len(flows)) {
 				findings = append(findings, observatoryFinding{
 					Severity: "high",
 					Title:    fmt.Sprintf("前三项工作流占 %.0f%% 的时长", share),
@@ -674,7 +739,7 @@ func buildFindings(repos []observatoryEntry, flowAggs map[string]*aggregation,
 			if change >= 15 {
 				findings = append(findings, observatoryFinding{
 					Severity: "med",
-					Title:    fmt.Sprintf("%s 近两天单次时长上升 %.0f%%", flow.Name, change),
+					Title:    fmt.Sprintf("%s 近两天单次时长上升 %.0f%%", flowLabel(flow), change),
 					Body: fmt.Sprintf("近期平均 %.0f 分钟，之前 %.0f 分钟；检查缓存与运行环境变化。",
 						recentAvg/60, earlyAvg/60),
 					Evidence: fmt.Sprintf("+%.0f%%", change), EvidenceCaption: "单次时长",

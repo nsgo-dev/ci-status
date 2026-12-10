@@ -942,7 +942,7 @@ func (s *Store) queryMetricRows(ctx context.Context, projectID *int64, since *ti
 // JobPlatformRows returns job durations in the window for platform estimates.
 func (s *Store) JobPlatformRows(ctx context.Context, since time.Time) ([]model.JobPlatformRow, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT j.name, j.runner_name, j.duration_s, j.started_at
+		`SELECT j.project_id, j.name, j.runner_name, j.duration_s, j.started_at
 		 FROM ci_jobs j
 		 JOIN project_workflows w ON w.project_id = j.project_id
 		      AND w.workflow_id = j.workflow_id AND w.selected
@@ -955,7 +955,7 @@ func (s *Store) JobPlatformRows(ctx context.Context, since time.Time) ([]model.J
 	var result []model.JobPlatformRow
 	for rows.Next() {
 		var row model.JobPlatformRow
-		if err := rows.Scan(&row.Name, &row.RunnerName, &row.DurationSec, &row.StartedAt); err != nil {
+		if err := rows.Scan(&row.ProjectID, &row.Name, &row.RunnerName, &row.DurationSec, &row.StartedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, row)

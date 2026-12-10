@@ -75,13 +75,13 @@ The GitHub runs listing exposes at most about 1,000 recent runs. The MVP does no
 
 The observatory window is seven days. Readouts: runs per day, runner-hours
 per day, and the 24-hour average and peak concurrency. Concurrency is computed
-from the start and end of stored runs, with runs still in progress counted up to
-now; the pulse curve buckets the last 24
+from the start and end of stored runs, re-runs of older runs included, with runs still in progress counted up to
+now, except in archived or disabled repositories, which are no longer synced; the pulse curve buckets the last 24
 hours into ten-minute averages. Lanes sample runs from the four busiest
 workflows. Anatomy and the ledger aggregate completed runs by repository and
 workflow. Findings are generated from the top consumer, never-success
 workflows, duration regressions, cancellation share, and peak-to-average
-concurrency. Platform entries come from job names and runner names; jobs with
+concurrency; the top-consumer and top-three findings fire only when the share stands well above an even split across the workflows. Every figure, the game included, counts only the repositories of `DEMO_ORG`. Platform entries come from job names and runner names; jobs with
 no platform token default to Linux; their shares are of sampled job time. Job sampling and run concurrency are
 labeled as sampled where they are partial.
 

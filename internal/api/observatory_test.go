@@ -13,8 +13,8 @@ var obsTestNow = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
 func obsTestProjects() []model.Project {
 	return []model.Project{
-		{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo"},
-		{ID: 2, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/tool"},
+		{ID: 1, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/nsgo", Enabled: true},
+		{ID: 2, OrgLogin: "nsgo-dev", FullName: "nsgo-dev/tool", Enabled: true},
 	}
 }
 
@@ -26,7 +26,7 @@ func obsRun(project, workflow int64, name, conclusion string, start time.Time, d
 }
 
 func obsBuild(days int, rows []model.MetricRow, jobs []model.JobPlatformRow) observatory {
-	return buildObservatory(obsTestNow, days, "", obsTestProjects(), rows, jobs, nil, nil, nil)
+	return buildObservatory(obsTestNow, days, "", obsTestProjects(), rows, jobs, nil, rows, nil)
 }
 
 func findingWithTitle(findings []observatoryFinding, part string) *observatoryFinding {
@@ -179,7 +179,7 @@ func TestPulseIncludesInProgressRuns(t *testing.T) {
 func TestPlatformSharesAreOfSampledJobTime(t *testing.T) {
 	rows := []model.MetricRow{obsRun(1, 1, "CI", "success", obsTestNow.Add(-time.Hour), 10*time.Minute)}
 	jobs := []model.JobPlatformRow{
-		{Name: "test", DurationSec: 600}, {Name: "lint", DurationSec: 600}, {Name: "build", DurationSec: 600},
+		{ProjectID: 1, Name: "test", DurationSec: 600}, {ProjectID: 1, Name: "lint", DurationSec: 600}, {ProjectID: 1, Name: "build", DurationSec: 600},
 	}
 	result := obsBuild(7, rows, jobs)
 	for _, entry := range result.Ledger {
