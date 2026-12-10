@@ -246,6 +246,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if newest == nil || run.StartedAt.After(newest.StartedAt) || (run.StartedAt.Equal(newest.StartedAt) && run.ID > newest.ID) {
 			newest = &run
 		}
+		// A repository without selected workflows finishes its pass without calling GitHub, so the pass says nothing about whether ingestion works and must not outvote the passes that did fail.
+		if run.Status == "no_workflows" && run.Requests == 0 {
+			continue
+		}
 		if now.Sub(run.StartedAt) <= maxAge {
 			fresh++
 			if run.Status == "failed" {
@@ -840,8 +844,9 @@ func queryInt(r *http.Request, key string, fallback, min, max int) int {
 	if raw == "" {
 		return fallback
 	}
+	// An out-of-range number comes back clamped to the int range with ErrRange, so it is clamped below like any other value outside [min, max].
 	value, err := strconv.Atoi(raw)
-	if err != nil {
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return fallback
 	}
 	if value < min {

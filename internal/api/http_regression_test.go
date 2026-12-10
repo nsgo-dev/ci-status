@@ -363,3 +363,67 @@ func TestExistingFileWithTrailingSlashRedirects(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryIntClampsValuesThatOverflowInt(t *testing.T) {
+	now := time.Now()
+	runs := make([]model.RunRow, 0, 120)
+	for i := 0; i < 120; i++ {
+		runs = append(runs, model.RunRow{RunID: int64(i + 1), ProjectID: 2, Project: "nsgo-dev/kiln-app", Workflow: "Build", Conclusion: "success", CreatedAt: now.Add(-time.Duration(i) * time.Minute)})
+	}
+	store := &fakeStore{
+		projects: []model.Project{{ID: 2, FullName: "nsgo-dev/kiln-app"}},
+		runs:     map[int64][]model.RunRow{2: runs},
+	}
+	server := newServer(store, "")
+	defer server.Close()
+
+	for query, want := range map[string]int{"99999999999999999999": 90, "-99999999999999999999": 1} {
+		var status struct {
+			WindowDays int `json:"window_days"`
+		}
+		if code := getJSON(t, server, "/api/status?days="+query, &status); code != http.StatusOK {
+			t.Fatalf("status code = %d", code)
+		}
+		if status.WindowDays != want {
+			t.Errorf("days=%s: window_days = %d, want %d", query, status.WindowDays, want)
+		}
+	}
+
+	var page struct {
+		Runs []struct {
+			RunID int64 `json:"run_id"`
+		} `json:"runs"`
+	}
+	if code := getJSON(t, server, "/api/projects/2/runs?limit=99999999999999999999", &page); code != http.StatusOK {
+		t.Fatalf("runs status code = %d", code)
+	}
+	if len(page.Runs) != 100 {
+		t.Errorf("limit overflow: %d runs, want the maximum 100", len(page.Runs))
+	}
+	page.Runs = nil
+	if code := getJSON(t, server, "/api/projects/2/runs?offset=99999999999999999999", &page); code != http.StatusOK {
+		t.Fatalf("runs status code = %d", code)
+	}
+	if len(page.Runs) != 0 {
+		t.Errorf("offset overflow: %d runs, want an empty page at the maximum offset", len(page.Runs))
+	}
+}
+
+func TestStatusHealthIgnoresPassesWithoutGitHubRequests(t *testing.T) {
+	now := time.Now()
+	latest := map[int64]model.SyncRun{}
+	// Ten repositories: the four with workflows fail because the token was revoked, the six without workflows record no_workflows without calling GitHub.
+	for id := int64(1); id <= 10; id++ {
+		project := id
+		run := model.SyncRun{ID: id, ProjectID: &project, Kind: "project", Status: "no_workflows", StartedAt: now.Add(-time.Duration(id) * time.Second)}
+		if id <= 4 {
+			run.Status, run.Requests, run.Error = "failed", 1, "github: 401 Bad credentials"
+		}
+		latest[id] = run
+	}
+	server := newServer(&fakeStore{latest: latest}, "")
+	defer server.Close()
+	if healthy, _ := statusHealth(t, server); healthy {
+		t.Error("ingestion_healthy = true while every pass that called GitHub failed")
+	}
+}
