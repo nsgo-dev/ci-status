@@ -34,7 +34,7 @@
 
 ## Run locally
 
-Requires Go 1.27.4 or newer and Docker. Node is not needed; the first build downloads the pinned NSGo module.
+Requires Go 1.27.5 or newer and Docker. Node is not needed; the first build downloads the pinned NSGo module.
 
 From the repository root:
 

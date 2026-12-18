@@ -1,4 +1,4 @@
-ARG GO_IMAGE=mirror.gcr.io/library/golang:1.27.4-alpine
+ARG GO_IMAGE=mirror.gcr.io/library/golang:1.27.5-alpine
 ARG RUNTIME_IMAGE=mirror.gcr.io/library/alpine:3.22
 
 FROM ${GO_IMAGE} AS web
