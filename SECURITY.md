@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-ci-status has no tagged release yet. Fixes land on `main`, and the latest
-commit on `main` is the supported version.
+ci-status has no tagged release yet. Fixes land on `master`, and the latest
+commit on `master` is the supported version.
 
 ## Reporting a vulnerability
 
