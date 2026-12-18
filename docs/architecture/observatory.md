@@ -47,4 +47,4 @@ The page is one full-screen construction site: an isometric building per reposit
 
 The page's description, share image and canonical URL come from `web` in `web/nsgo.yaml`. `robots.txt` and `sitemap.xml` read the site URL from the canonical link `nsgo build` writes into `index.html`. A deployment on another domain therefore changes `web.url` alone, and without it the sitemap is not served.
 
-The web build is about 30 MB, mostly WebAssembly, and the browser downloads it once. NSGo's web target is an app platform rather than a static site generator, which fits a single-page dashboard.
+The web build is about 37 MB, mostly WebAssembly, and the browser downloads it once. NSGo's web target is an app platform rather than a static site generator, which fits a single-page dashboard.
