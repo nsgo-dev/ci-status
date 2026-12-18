@@ -5,7 +5,7 @@ following in addition to the shared checklist.
 
 - GitHub token handling: the token comes from the environment; it must never
   be logged, stored, or written into the repository.
-- SQL: every query is parameterized. Migration files only create schema.
+- SQL: every query is parameterized.
 - Sync budgets: page, project, and time limits must be enforced; a sync must
   never block API reads.
 - GitHub input is untrusted: validate response sizes, handle 403/429, and do
