@@ -2,7 +2,7 @@ module github.com/nsgo-dev/ci-status/web
 
 go 1.27.5
 
-require github.com/nsgo-dev/nsgo v0.7.0
+require github.com/nsgo-dev/nsgo v0.8.0
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect

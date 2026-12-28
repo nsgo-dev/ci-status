@@ -340,9 +340,9 @@ func TestTreeStandsOnItsOwnTile(t *testing.T) {
 
 func drawnTexts(d *core.Drawing) []string {
 	var out []string
-	for _, op := range d.Ops {
-		if op.Text != "" {
-			out = append(out, op.Text)
+	for i := range d.Ops {
+		if text := d.OpText(&d.Ops[i]); text != "" {
+			out = append(out, text)
 		}
 	}
 	return out

@@ -9,14 +9,14 @@ import (
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
-// cityOps returns the city canvas's last drawing.
-func cityOps(t *testing.T, app *nsgotest.App) []core.DrawOp {
+// cityDrawing returns the city canvas's last drawing.
+func cityDrawing(t *testing.T, app *nsgotest.App) *core.Drawing {
 	t.Helper()
 	scene := app.Find("id:city-scene")
-	if scene == nil || len(scene.Ops) == 0 {
+	if scene == nil || scene.Drawing == nil || len(scene.Drawing.Ops) == 0 {
 		t.Fatal("city scene not drawn")
 	}
-	return scene.Ops
+	return scene.Drawing
 }
 
 // B03: the boss tag of a focused site stays inside the clipped viewport all the way round its orbit.
@@ -36,8 +36,8 @@ func TestFocusZoomKeepsTheBossTagInside(t *testing.T) {
 			d := core.NewDrawing(nil)
 			drawCity(d, core.Size{Width: core.Points(c.w), Height: core.Points(c.h)}, game, game.Repos[0].ID, anim, false, 0, 1.15, nil,
 				false, true, true, true, true, 0, fixtureNow)
-			for _, op := range d.Ops {
-				if op.Text == game.Boss.Name {
+			for i, op := range d.Ops {
+				if d.OpText(&d.Ops[i]) == game.Boss.Name {
 					highest = min(highest, op.Y-11)
 				}
 			}
@@ -59,8 +59,9 @@ func TestCityViewportClearsTheBossBanner(t *testing.T) {
 		openFocus(t, app, "nsgo")
 		app.Advance(100 * time.Millisecond)
 		found := false
-		for _, op := range cityOps(t, app) {
-			if op.Text == "nsgo" {
+		city := cityDrawing(t, app)
+		for i, op := range city.Ops {
+			if city.OpText(&city.Ops[i]) == "nsgo" {
 				found = true
 				if top := op.Y - 11; top < bottom {
 					t.Errorf("%v: focused tag top %g under the banner ending at %g", size, top, bottom)
@@ -83,9 +84,11 @@ func TestCityViewportClearsTheBossBanner(t *testing.T) {
 		app.Advance(4 * time.Second)
 		banner := app.Find("id:boss-banner").WindowFrame()
 		bottom := float32(banner.Origin.Y + banner.Size.Height)
-		for _, op := range cityOps(t, app) {
+		city := cityDrawing(t, app)
+		for i, op := range city.Ops {
+			text := city.OpText(&city.Ops[i])
 			for _, repo := range game.Repos {
-				if op.Text == repo.Name && op.Y-11 < bottom {
+				if text == repo.Name && op.Y-11 < bottom {
 					t.Errorf("%v: overview tag %s top %g under the banner ending at %g", size, repo.Name, op.Y-11, bottom)
 				}
 			}
@@ -159,9 +162,9 @@ func TestReducedMotionCityProgressMoves(t *testing.T) {
 	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:org-card") && strings.Contains(app.Dump(), "构建虫") })
 	texts := func() string {
 		var out []string
-		for _, op := range cityOps(t, app) {
-			if strings.HasSuffix(op.Text, "%") || strings.HasPrefix(op.Text, "HP ") {
-				out = append(out, op.Text)
+		for _, text := range drawnTexts(cityDrawing(t, app)) {
+			if strings.HasSuffix(text, "%") || strings.HasPrefix(text, "HP ") {
+				out = append(out, text)
 			}
 		}
 		return strings.Join(out, " ")

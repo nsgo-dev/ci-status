@@ -1524,7 +1524,8 @@ func segText(label, value string, color core.Color) core.Node {
 
 func hexColor(s string) core.Color {
 	c, err := core.ParseColor(s)
-	if err != nil {
+	// shade reads the channels, so refuse currentColor and mixes of it, which have none yet.
+	if err != nil || c.IsDeferred() {
 		return gMuted
 	}
 	return c
