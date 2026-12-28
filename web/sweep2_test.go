@@ -266,8 +266,8 @@ func TestFocusZoomKeepsTheTagInside(t *testing.T) {
 		drawCity(d, core.Size{Width: core.Points(c.w), Height: core.Points(c.h)}, game, game.Repos[0].ID, 0, true, 0, 1.15, nil,
 			false, true, true, true, true, 0, fixtureNow)
 		found := false
-		for _, op := range d.Ops {
-			if op.Text == game.Repos[0].Name {
+		for i, op := range d.Ops {
+			if d.OpText(&d.Ops[i]) == game.Repos[0].Name {
 				found = true
 				if top := op.Y - 11; top < vy {
 					t.Errorf("%gx%g level %d: tag top %g above the clip at %g", c.w, c.h, c.level, top, vy)
@@ -327,7 +327,7 @@ func TestAnimationClockKeepsPrecision(t *testing.T) {
 		drawCity(d, core.Size{Width: 1440, Height: 900}, game, "", anim, false, 0, 1.15, nil, false, true, true, true, true, 0, fixtureNow)
 		out := make([]string, 0, len(d.Ops))
 		for _, op := range d.Ops {
-			out = append(out, fmt.Sprint(op.X, op.Y, op.X1, op.Y1, op.W, op.H, op.R))
+			out = append(out, fmt.Sprint(op.X, op.Y, op.X1, op.Y1, op.W, op.H))
 		}
 		return out
 	}

@@ -738,16 +738,16 @@ func drawHQ(d *core.Drawing, p iso, game Game, t float32, reduced bool) {
 			if floor == 0 && wx == 0 {
 				continue
 			}
-			faceQuad(d, p, wx-0.3, y-0.29, wx+0.3, y+0.29, p.zFace*1.51, true, alphaColor(win, 0.35))
+			faceQuad(d, p, wx-0.3, y-0.29, wx+0.3, y+0.29, p.zFace*1.51, true, win.WithAlpha(0.35))
 			faceQuad(d, p, wx-0.23, y-0.22, wx+0.23, y+0.22, p.zFace*1.52, true, win)
 		}
 		for _, wz := range []float32{-0.88, 0, 0.88} {
-			faceQuad(d, p, wz-0.3, y-0.29, wz+0.3, y+0.29, p.xFace*1.51, false, alphaColor(win, 0.3))
+			faceQuad(d, p, wz-0.3, y-0.29, wz+0.3, y+0.29, p.xFace*1.51, false, win.WithAlpha(0.3))
 			faceQuad(d, p, wz-0.23, y-0.22, wz+0.23, y+0.22, p.xFace*1.52, false, shade(win, 0.92))
 		}
 	}
 	for _, wx := range []float32{-0.42, 0.42} {
-		faceQuad(d, p, wx-0.19, base+3.0, wx+0.19, base+3.6, p.zFace*0.81, true, alphaColor(win, 0.35))
+		faceQuad(d, p, wx-0.19, base+3.0, wx+0.19, base+3.6, p.zFace*0.81, true, win.WithAlpha(0.35))
 		faceQuad(d, p, wx-0.16, base+3.03, wx+0.16, base+3.57, p.zFace*0.815, true, win)
 	}
 	faceQuad(d, p, -0.35, base+0.4, 0.35, base+1.3, p.zFace*1.53, true, blue)
@@ -848,11 +848,11 @@ func drawBuilding(d *core.Drawing, p iso, b cityBuilding, game Game, selected bo
 			if floor == 0 && wx == 0 {
 				continue
 			}
-			faceQuad(d, p, b.bx+wx-0.21, winY-0.24, b.bx+wx+0.21, winY+0.24, b.bz+p.zFace*0.955, true, alphaColor(win, 0.42))
+			faceQuad(d, p, b.bx+wx-0.21, winY-0.24, b.bx+wx+0.21, winY+0.24, b.bz+p.zFace*0.955, true, win.WithAlpha(0.42))
 			faceQuad(d, p, b.bx+wx-0.16, winY-0.19, b.bx+wx+0.16, winY+0.19, b.bz+p.zFace*0.96, true, win)
 		}
 		for _, wz := range []float32{-0.55, 0, 0.55} {
-			faceQuad(d, p, b.bz+wz-0.21, winY-0.24, b.bz+wz+0.21, winY+0.24, b.bx+p.xFace*0.955, false, alphaColor(win, 0.36))
+			faceQuad(d, p, b.bz+wz-0.21, winY-0.24, b.bz+wz+0.21, winY+0.24, b.bx+p.xFace*0.955, false, win.WithAlpha(0.36))
 			faceQuad(d, p, b.bz+wz-0.16, winY-0.19, b.bz+wz+0.16, winY+0.19, b.bx+p.xFace*0.96, false, shade(win, 0.9))
 		}
 		if floor == 0 {
@@ -1115,7 +1115,7 @@ func drawFire(d *core.Drawing, p iso, b cityBuilding, base, t float32) {
 		w := r * 0.22
 		poly(d, [][2]float32{
 			{cx + ox, cy + oy - h}, {cx + ox + w, cy + oy - h*0.2}, {cx + ox, cy + oy + r*0.08}, {cx + ox - w, cy + oy - h*0.2},
-		}, core.RGBA(uint32(col)>>8, alpha))
+		}, col.WithAlpha(alpha))
 	}
 	// Bright core.
 	poly(d, [][2]float32{
@@ -1703,7 +1703,7 @@ func drawEffects(d *core.Drawing, p iso, effects []cityEffect, anim int) {
 				speed := float64(22 + hash01(effect.seed+i*5)*34)
 				px := sx + float32(math.Cos(ang))*float32(speed)*elapsed
 				py := sy + float32(math.Sin(ang))*float32(speed)*elapsed - 42*elapsed + 34*elapsed*elapsed
-				d.SetFillColor(alphaColor(effect.color, alpha))
+				d.SetFillColor(effect.color.WithAlpha(alpha))
 				d.BeginPath()
 				d.Arc(px, py, 2.2, 0, 6.2832, false)
 				d.Fill()
@@ -1722,11 +1722,11 @@ func drawEffects(d *core.Drawing, p iso, effects []cityEffect, anim int) {
 				speed := float64(12 + hash01(effect.seed+i*13)*22)
 				px := sx + float32(math.Cos(ang))*float32(speed)*elapsed
 				py := sy - 40*elapsed + 58*elapsed*elapsed + float32(math.Sin(ang))*8*elapsed
-				d.SetFillColor(alphaColor(gYellow, alpha))
+				d.SetFillColor(gYellow.WithAlpha(alpha))
 				d.BeginPath()
 				d.Arc(px, py, 3.2, 0, 6.2832, false)
 				d.Fill()
-				d.SetStrokeColor(alphaColor(core.RGB(0x9E6A03), alpha))
+				d.SetStrokeColor(core.RGB(0x9E6A03).WithAlpha(alpha))
 				d.SetLineWidth(1)
 				d.BeginPath()
 				d.Arc(px, py, 1.5, 0, 6.2832, false)
@@ -1753,7 +1753,7 @@ func drawEffects(d *core.Drawing, p iso, effects []cityEffect, anim int) {
 			d.SetLineWidth(3.5)
 			d.SetStrokeColor(core.RGBA(0x010409, alpha*0.9))
 			d.StrokeText(effect.text, px, py, font)
-			d.SetFillColor(alphaColor(effect.color, alpha))
+			d.SetFillColor(effect.color.WithAlpha(alpha))
 			d.FillText(effect.text, px, py, font)
 		case effectRing:
 			if elapsed > effectRingLife {
@@ -1762,7 +1762,7 @@ func drawEffects(d *core.Drawing, p iso, effects []cityEffect, anim int) {
 			s := elapsed / effectRingLife
 			rx := (0.8 + 2.4*s) * isoA * p.s
 			ry := (0.8 + 2.4*s) * isoB * p.s
-			d.SetStrokeColor(alphaColor(effect.color, (1-s)*0.8))
+			d.SetStrokeColor(effect.color.WithAlpha((1 - s) * 0.8))
 			d.SetLineWidth(2)
 			d.BeginPath()
 			d.Ellipse(sx, sy, rx, ry)
@@ -1923,9 +1923,9 @@ func drawGlow(d *core.Drawing, x, y, r float32, c core.Color, alpha float32) {
 		return
 	}
 	g := core.CanvasRadial(x, y, 0, x, y, r,
-		core.GradientStop{Offset: 0, Color: alphaColor(c, alpha)},
-		core.GradientStop{Offset: 0.55, Color: alphaColor(c, alpha*0.35)},
-		core.GradientStop{Offset: 1, Color: alphaColor(c, 0)})
+		core.GradientStop{Offset: 0, Color: c.WithAlpha(alpha)},
+		core.GradientStop{Offset: 0.55, Color: c.WithAlpha(alpha * 0.35)},
+		core.GradientStop{Offset: 1, Color: c.WithAlpha(0)})
 	d.SetFillGradient(g)
 	d.FillRect(x-r, y-r, 2*r, 2*r)
 }
@@ -1944,10 +1944,6 @@ func roundRectStroke(d *core.Drawing, x, y, w, h, r float32) {
 	d.BeginPath()
 	d.RoundRect(x, y, w, h, r)
 	d.Stroke()
-}
-
-func alphaColor(c core.Color, alpha float32) core.Color {
-	return core.RGBA(uint32(c)>>8, alpha)
 }
 
 func hash01(i int) float32 {
